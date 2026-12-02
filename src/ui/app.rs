@@ -3,6 +3,7 @@ use crate::fs_ops::{
     self, ClipboardOp, FileClipboard, FileItem, ItemProperties, format_timestamp,
 };
 use crate::indexer::IndexManager;
+use crate::jobs::{self, JobKind, JobManager, PendingDirRead, PendingProperties};
 use crate::search::{self, SearchQuery, SearchResponse, SearchTypeFilter};
 use crate::settings::{
     AppSettings, Language, RowDensity, SearchScope, SortField, StartView, ThemeMode, ViewMode,
@@ -24,7 +25,6 @@ pub enum Location {
     Folder(PathBuf),
 }
 
-#[derive(Debug, Clone)]
 struct TabState {
     location: Location,
     history: Vec<Location>,
@@ -37,6 +37,8 @@ struct TabState {
     last_search_key: String,
     last_index_gen: u64,
     last_dir_error: Option<String>,
+    pending_read: Option<PendingDirRead>,
+    is_loading: bool,
 }
 
 impl TabState {
@@ -53,6 +55,8 @@ impl TabState {
             last_search_key: String::new(),
             last_index_gen: 0,
             last_dir_error: None,
+            pending_read: None,
+            is_loading: false,
         }
     }
 
@@ -88,6 +92,8 @@ enum ModalState {
 pub struct VektorApp {
     settings: AppSettings,
     index_mgr: IndexManager,
+    job_mgr: JobManager,
+    pending_props: Option<PendingProperties>,
     tabs: Vec<TabState>,
     active_tab: usize,
     drives: Vec<DriveInfo>,
@@ -147,6 +153,8 @@ impl VektorApp {
         Self {
             settings,
             index_mgr,
+            job_mgr: JobManager::new(),
+            pending_props: None,
             tabs: vec![first_tab],
             active_tab: 0,
             drives: drives::list_drives(),
@@ -190,6 +198,7 @@ impl VektorApp {
             tab.history.push(loc.clone());
             tab.history_idx = tab.history.len() - 1;
             tab.location = loc.clone();
+            tab.items.clear();
         }
         tab.selected.clear();
         tab.search_query.clear();
@@ -219,6 +228,7 @@ impl VektorApp {
         if tab.history_idx > 0 {
             tab.history_idx -= 1;
             tab.location = tab.history[tab.history_idx].clone();
+            tab.items.clear();
             tab.selected.clear();
             tab.search_query.clear();
             tab.search_response = None;
@@ -235,6 +245,7 @@ impl VektorApp {
         if tab.history_idx + 1 < tab.history.len() {
             tab.history_idx += 1;
             tab.location = tab.history[tab.history_idx].clone();
+            tab.items.clear();
             tab.selected.clear();
             tab.search_query.clear();
             tab.search_response = None;
@@ -334,22 +345,105 @@ impl VektorApp {
         let Some(clip) = self.clipboard.clone() else {
             return;
         };
-        match fs_ops::paste_items(&clip, &dest) {
-            Ok(created) => {
-                if clip.op == ClipboardOp::Cut {
-                    self.clipboard = None;
-                }
-                self.refresh_active_tab();
-                let tab = &mut self.tabs[self.active_tab];
-                tab.selected = created.iter().cloned().collect();
-                let msg = if self.is_ru() {
-                    format!("Вставлено объектов: {}", created.len())
+        let is_cut = clip.op == ClipboardOp::Cut;
+        self.job_mgr.spawn_paste(clip, dest);
+        if is_cut {
+            self.clipboard = None;
+        }
+    }
+
+    fn request_properties(&mut self, path: PathBuf) {
+        self.pending_props = Some(jobs::spawn_inspect_properties(path));
+    }
+
+    fn poll_background_work(&mut self, ctx: &Context) {
+        let mut any_pending = false;
+
+        for tab in &mut self.tabs {
+            if let Some(ref pr) = tab.pending_read {
+                if pr.done.load(Ordering::Acquire) {
+                    if let Ok(mut guard) = pr.result.lock()
+                        && let Some(res) = guard.take()
+                    {
+                        match res {
+                            Ok(items) => {
+                                tab.items = items;
+                                tab.last_dir_error = None;
+                            }
+                            Err(e) => {
+                                tab.items.clear();
+                                tab.last_dir_error = Some(e);
+                            }
+                        }
+                    }
+                    tab.pending_read = None;
+                    tab.is_loading = false;
                 } else {
-                    format!("Pasted {} item(s)", created.len())
-                };
-                self.set_notice(msg, false);
+                    any_pending = true;
+                }
             }
-            Err(e) => self.set_notice(e, true),
+        }
+
+        let mut finished_props = None;
+        if let Some(ref pp) = self.pending_props {
+            if pp.done.load(Ordering::Acquire) {
+                if let Ok(mut guard) = pp.result.lock() {
+                    finished_props = guard.take();
+                }
+                self.pending_props = None;
+            } else {
+                any_pending = true;
+            }
+        }
+        if let Some(res) = finished_props {
+            match res {
+                Ok(props) => self.modal = ModalState::Properties(props),
+                Err(e) => self.set_notice(e, true),
+            }
+        }
+
+        let completed = self.job_mgr.take_completed();
+        if !completed.is_empty() {
+            let is_ru = self.is_ru();
+            self.refresh_all_folder_tabs();
+            for job in completed {
+                let err_opt = job.error.lock().ok().and_then(|mut g| g.take());
+                if let Some(err) = err_opt {
+                    let msg = if err == "Cancelled" {
+                        if is_ru {
+                            format!("Отменено: {}", job.label)
+                        } else {
+                            format!("Cancelled: {}", job.label)
+                        }
+                    } else {
+                        err
+                    };
+                    self.set_notice(msg, true);
+                } else {
+                    if let Some(ref dest) = job.dest_dir
+                        && self.active_folder_path().as_ref() == Some(dest)
+                        && let Ok(created) = job.created_paths.lock()
+                        && !created.is_empty()
+                    {
+                        self.tabs[self.active_tab].selected = created.iter().cloned().collect();
+                    }
+                    let verb = match (job.kind, is_ru) {
+                        (JobKind::Copy, true) => "Скопировано",
+                        (JobKind::Copy, false) => "Copied",
+                        (JobKind::Move, true) => "Перемещено",
+                        (JobKind::Move, false) => "Moved",
+                        (JobKind::Trash, true) => "Перемещено в корзину",
+                        (JobKind::Trash, false) => "Moved to trash",
+                        (JobKind::Delete, true) => "Удалено",
+                        (JobKind::Delete, false) => "Deleted",
+                    };
+                    self.set_notice(format!("{verb}: {}", job.label), false);
+                }
+            }
+        }
+
+        if any_pending || self.job_mgr.has_active() {
+            ctx.request_repaint_after(Duration::from_millis(60));
         }
     }
 
@@ -586,6 +680,7 @@ impl eframe::App for VektorApp {
         }
 
         self.handle_shortcuts(&ctx);
+        self.poll_background_work(&ctx);
         self.update_search_if_needed();
 
         if self.index_mgr.is_scanning.load(Ordering::Relaxed) {
@@ -594,6 +689,7 @@ impl eframe::App for VektorApp {
 
         self.render_top_panels(ui, &palette);
         self.render_status_bar(ui, &palette);
+        self.render_jobs_bar(ui, &palette);
         self.render_sidebar(ui, &palette);
         self.render_main_content(ui, &palette);
         self.render_modals(&ctx, &palette);
@@ -1378,6 +1474,84 @@ impl VektorApp {
             });
     }
 
+    fn render_jobs_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        if self.job_mgr.jobs.is_empty() {
+            return;
+        }
+        let is_ru = self.is_ru();
+        egui::Panel::bottom("jobs_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(p.toolbar_bg)
+                    .inner_margin(egui::Margin::symmetric(12, 6)),
+            )
+            .show(ui, |ui| {
+                let panel_rect = ui.max_rect();
+                ui.painter().hline(
+                    panel_rect.left() - 12.0..=panel_rect.right() + 12.0,
+                    panel_rect.top() - 6.0,
+                    Stroke::new(1.0, p.border),
+                );
+                for job in &self.job_mgr.jobs {
+                    ui.horizontal(|ui| {
+                        let verb = match (job.kind, is_ru) {
+                            (JobKind::Copy, true) => "Копирование",
+                            (JobKind::Copy, false) => "Copying",
+                            (JobKind::Move, true) => "Перемещение",
+                            (JobKind::Move, false) => "Moving",
+                            (JobKind::Trash, true) => "Корзина",
+                            (JobKind::Trash, false) => "Trashing",
+                            (JobKind::Delete, true) => "Удаление",
+                            (JobKind::Delete, false) => "Deleting",
+                        };
+                        let bt = job.bytes_total.load(Ordering::Relaxed);
+                        let bd = job.bytes_done.load(Ordering::Relaxed);
+                        let info = if bt > 0 {
+                            format!(
+                                "{verb}: {} ({} / {})",
+                                job.label,
+                                format_bytes_localized(bd, is_ru),
+                                format_bytes_localized(bt, is_ru)
+                            )
+                        } else {
+                            let id = job.items_done.load(Ordering::Relaxed);
+                            let it = job.items_total.load(Ordering::Relaxed);
+                            if it > 0 {
+                                format!("{verb}: {} ({id}/{it})", job.label)
+                            } else {
+                                format!("{verb}: {}...", job.label)
+                            }
+                        };
+                        ui.label(RichText::new(info).size(12.0).color(p.text_primary));
+
+                        let frac = job.progress_fraction().unwrap_or(0.0);
+                        let (bar_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(140.0, 6.0), Sense::hover());
+                        ui.painter()
+                            .rect_filled(bar_rect, CornerRadius::same(3), p.drive_bar_bg);
+                        let mut fill = bar_rect;
+                        fill.set_width(bar_rect.width() * frac);
+                        ui.painter()
+                            .rect_filled(fill, CornerRadius::same(3), p.drive_bar_fill);
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let cancelling = job.cancelled.load(Ordering::Relaxed);
+                            let btn_lbl = if cancelling {
+                                if is_ru { "Отмена..." } else { "Cancelling..." }
+                            } else if is_ru {
+                                "Отмена"
+                            } else {
+                                "Cancel"
+                            };
+                            if ui.add_enabled(!cancelling, egui::Button::new(btn_lbl)).clicked() {
+                                job.cancelled.store(true, Ordering::Relaxed);
+                            }
+                        });
+                    });
+                }
+            });
+    }
+
     fn render_main_content(&mut self, ui: &mut egui::Ui, p: &Palette) {
         egui::CentralPanel::default()
             .frame(
@@ -1606,26 +1780,36 @@ impl VektorApp {
         }
 
         let items = self.tabs[self.active_tab].items.clone();
-        if items.is_empty() {
-            ui.label(
-                RichText::new(self.t("Папка пуста", "Folder is empty"))
-                    .size(13.5)
-                    .color(p.text_secondary),
-            );
-            return;
-        }
+        let is_loading = self.tabs[self.active_tab].is_loading;
 
         let mut open_dir: Option<PathBuf> = None;
         let mut open_file: Option<PathBuf> = None;
         let mut open_new_tab: Option<PathBuf> = None;
         let mut click_select: Option<(PathBuf, bool)> = None;
         let mut modal_req: Option<ModalState> = None;
+        let mut props_req: Option<PathBuf> = None;
         let mut copy_req: Option<(ClipboardOp, PathBuf)> = None;
         let mut pin_req: Option<PathBuf> = None;
         let mut copy_path_req: Option<PathBuf> = None;
         let mut term_req: Option<PathBuf> = None;
 
-        match self.settings.view_mode {
+        if is_loading && items.is_empty() {
+            ui.label(
+                RichText::new(self.t("Загрузка...", "Loading..."))
+                    .size(13.5)
+                    .color(p.text_secondary),
+            );
+            return;
+        }
+
+        if items.is_empty() {
+            ui.label(
+                RichText::new(self.t("Папка пуста", "Folder is empty"))
+                    .size(13.5)
+                    .color(p.text_secondary),
+            );
+        } else {
+            match self.settings.view_mode {
             ViewMode::List => {
                 // Header row
                 let avail_w = ui.available_width();
@@ -1862,9 +2046,7 @@ impl VektorApp {
                             }
                             ui.separator();
                             if ui.button(if is_ru { "Свойства" } else { "Properties" }).clicked() {
-                                if let Ok(props) = fs_ops::inspect_properties(&it.path) {
-                                    modal_req = Some(ModalState::Properties(props));
-                                }
+                                props_req = Some(it.path.clone());
                                 ui.close();
                             }
                         });
@@ -1977,15 +2159,14 @@ impl VektorApp {
                                     ui.close();
                                 }
                                 if ui.button(if is_ru { "Свойства" } else { "Properties" }).clicked() {
-                                    if let Ok(props) = fs_ops::inspect_properties(&it.path) {
-                                        modal_req = Some(ModalState::Properties(props));
-                                    }
+                                    props_req = Some(it.path.clone());
                                     ui.close();
                                 }
                             });
                         }
                     });
                 });
+            }
             }
         }
 
@@ -2080,6 +2261,9 @@ impl VektorApp {
         }
         if let Some(m) = modal_req {
             self.modal = m;
+        }
+        if let Some(pr) = props_req {
+            self.request_properties(pr);
         }
     }
 
@@ -2185,7 +2369,7 @@ impl VektorApp {
         let mut reveal_parent: Option<(PathBuf, PathBuf)> = None;
         let mut click_select: Option<PathBuf> = None;
         let mut copy_path_req: Option<PathBuf> = None;
-        let mut modal_req: Option<ModalState> = None;
+        let mut props_req: Option<PathBuf> = None;
 
         ScrollArea::vertical().show_rows(ui, row_h, total, |ui, range| {
             for idx in range {
@@ -2320,9 +2504,7 @@ impl VektorApp {
                         ui.close();
                     }
                     if ui.button(if is_ru { "Свойства" } else { "Properties" }).clicked() {
-                        if let Ok(props) = fs_ops::inspect_properties(&hit.full_path) {
-                            modal_req = Some(ModalState::Properties(props));
-                        }
+                        props_req = Some(hit.full_path.clone());
                         ui.close();
                     }
                 });
@@ -2349,8 +2531,8 @@ impl VektorApp {
             ui.ctx().copy_text(cp.to_string_lossy().to_string());
             self.set_notice(self.t("Путь скопирован", "Path copied"), false);
         }
-        if let Some(m) = modal_req {
-            self.modal = m;
+        if let Some(pr) = props_req {
+            self.request_properties(pr);
         }
     }
 
@@ -2495,15 +2677,7 @@ impl VektorApp {
                                 .button(RichText::new(btn_lbl).color(p.danger))
                                 .clicked()
                             {
-                                let res = if permanent {
-                                    fs_ops::delete_permanently(&paths)
-                                } else {
-                                    fs_ops::move_to_trash(&paths)
-                                };
-                                match res {
-                                    Ok(()) => self.refresh_active_tab(),
-                                    Err(e) => self.set_notice(e, true),
-                                }
+                                self.job_mgr.spawn_delete(paths, permanent);
                                 next_modal = Some(ModalState::None);
                             } else if ui.button(if is_ru { "Отмена" } else { "Cancel" }).clicked() {
                                 next_modal = Some(ModalState::None);
@@ -2780,24 +2954,26 @@ fn reload_tab_dir(tab: &mut TabState, settings: &AppSettings) {
         Location::Home => {
             tab.items.clear();
             tab.last_dir_error = None;
+            tab.pending_read = None;
+            tab.is_loading = false;
         }
         Location::Folder(path) => {
-            match fs_ops::read_directory(
+            if tab
+                .pending_read
+                .as_ref()
+                .is_some_and(|p| p.path != *path)
+            {
+                tab.items.clear();
+            }
+            tab.last_dir_error = None;
+            tab.is_loading = true;
+            tab.pending_read = Some(jobs::spawn_read_directory(
                 path,
                 settings.show_hidden,
                 settings.sort_by,
                 settings.sort_asc,
                 settings.folders_first,
-            ) {
-                Ok(items) => {
-                    tab.items = items;
-                    tab.last_dir_error = None;
-                }
-                Err(e) => {
-                    tab.items.clear();
-                    tab.last_dir_error = Some(e);
-                }
-            }
+            ));
         }
     }
 }

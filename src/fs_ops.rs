@@ -440,9 +440,24 @@ pub fn delete_permanently(paths: &[PathBuf]) -> Result<(), String> {
 }
 
 pub fn paste_items(clipboard: &FileClipboard, dest_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    paste_items_with_progress(clipboard, dest_dir, None, None, None)
+}
+
+pub fn paste_items_with_progress(
+    clipboard: &FileClipboard,
+    dest_dir: &Path,
+    bytes_done: Option<&std::sync::atomic::AtomicU64>,
+    items_done: Option<&std::sync::atomic::AtomicUsize>,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Vec<PathBuf>, String> {
+    use std::sync::atomic::Ordering;
+
     let dest_canon = fs::canonicalize(dest_dir).unwrap_or_else(|_| dest_dir.to_path_buf());
     let mut created = Vec::new();
     for src in &clipboard.paths {
+        if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(String::from("Cancelled"));
+        }
         let Some(file_name) = src.file_name() else {
             continue;
         };
@@ -465,11 +480,11 @@ pub fn paste_items(clipboard: &FileClipboard, dest_dir: &Path) -> Result<Vec<Pat
 
         match clipboard.op {
             ClipboardOp::Copy => {
-                copy_recursive(src, &target)?;
+                copy_recursive_with_progress(src, &target, bytes_done, items_done, cancelled)?;
             }
             ClipboardOp::Cut => {
                 if fs::rename(src, &target).is_err() {
-                    copy_recursive(src, &target)?;
+                    copy_recursive_with_progress(src, &target, bytes_done, items_done, cancelled)?;
                     if src.is_dir() {
                         fs::remove_dir_all(src)
                             .map_err(|e| format!("Copied, but failed to remove source: {e}"))?;
@@ -477,6 +492,8 @@ pub fn paste_items(clipboard: &FileClipboard, dest_dir: &Path) -> Result<Vec<Pat
                         fs::remove_file(src)
                             .map_err(|e| format!("Copied, but failed to remove source: {e}"))?;
                     }
+                } else if let Some(it) = items_done {
+                    it.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -505,7 +522,20 @@ fn unique_target_path(dir: &Path, orig_name: &str) -> PathBuf {
     dir.join(format!("{orig_name}_copy"))
 }
 
-fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+fn copy_recursive_with_progress(
+    src: &Path,
+    dst: &Path,
+    bytes_done: Option<&std::sync::atomic::AtomicU64>,
+    items_done: Option<&std::sync::atomic::AtomicUsize>,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::sync::atomic::Ordering;
+
+    if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(String::from("Cancelled"));
+    }
+
     let meta = fs::symlink_metadata(src)
         .map_err(|e| format!("Cannot read {}: {e}", src.display()))?;
     if meta.file_type().is_symlink() {
@@ -515,6 +545,9 @@ fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
                 .map_err(|e| format!("Cannot read symlink {}: {e}", src.display()))?;
             std::os::unix::fs::symlink(target, dst)
                 .map_err(|e| format!("Cannot copy symlink {}: {e}", dst.display()))?;
+            if let Some(it) = items_done {
+                it.fetch_add(1, Ordering::Relaxed);
+            }
             return Ok(());
         }
         #[cfg(not(unix))]
@@ -525,18 +558,75 @@ fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     if meta.is_dir() {
         fs::create_dir_all(dst)
             .map_err(|e| format!("Cannot create dir {}: {e}", dst.display()))?;
+        if let Some(it) = items_done {
+            it.fetch_add(1, Ordering::Relaxed);
+        }
         let entries = fs::read_dir(src)
             .map_err(|e| format!("Cannot read dir {}: {e}", src.display()))?;
         for entry in entries.flatten() {
             let child_src = entry.path();
             let child_dst = dst.join(entry.file_name());
-            copy_recursive(&child_src, &child_dst)?;
+            copy_recursive_with_progress(&child_src, &child_dst, bytes_done, items_done, cancelled)?;
         }
     } else {
-        fs::copy(src, dst)
-            .map_err(|e| format!("Cannot copy {} to {}: {e}", src.display(), dst.display()))?;
+        let mut reader = fs::File::open(src)
+            .map_err(|e| format!("Cannot open {}: {e}", src.display()))?;
+        let mut writer = fs::File::create(dst)
+            .map_err(|e| format!("Cannot create {}: {e}", dst.display()))?;
+        let mut buf = vec![0u8; 512 * 1024];
+        loop {
+            if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                drop(writer);
+                let _ = fs::remove_file(dst);
+                return Err(String::from("Cancelled"));
+            }
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("Read error on {}: {e}", src.display()))?;
+            if n == 0 {
+                break;
+            }
+            if let Err(e) = writer.write_all(&buf[..n]) {
+                drop(writer);
+                let _ = fs::remove_file(dst);
+                return Err(format!("Write error on {}: {e}", dst.display()));
+            }
+            if let Some(bd) = bytes_done {
+                bd.fetch_add(n as u64, Ordering::Relaxed);
+            }
+        }
+        let _ = fs::set_permissions(dst, meta.permissions());
+        if let Some(it) = items_done {
+            it.fetch_add(1, Ordering::Relaxed);
+        }
     }
     Ok(())
+}
+
+/// Estimates total items and bytes for a set of paths (used by background jobs).
+pub fn estimate_workload(paths: &[PathBuf]) -> (usize, u64) {
+    let mut stack = paths.to_vec();
+    let mut items = 0usize;
+    let mut bytes = 0u64;
+    while let Some(p) = stack.pop() {
+        let Ok(m) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        items += 1;
+        if m.file_type().is_symlink() {
+            continue;
+        }
+        if m.is_dir() {
+            if let Ok(rd) = fs::read_dir(&p) {
+                for e in rd.flatten() {
+                    stack.push(e.path());
+                }
+            }
+        } else {
+            bytes = bytes.saturating_add(m.len());
+        }
+    }
+    (items, bytes)
 }
 
 pub fn open_with_system(path: &Path) -> Result<(), String> {
