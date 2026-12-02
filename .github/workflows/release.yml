@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Release tag (e.g. v0.2.0)"
         required: true
-        default: "v0.1.0"
+        default: "v0.2.0"
 
 permissions:
   contents: write
@@ -78,15 +78,16 @@ jobs:
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }}
 
-      - name: Package macOS release
+      - name: Package macOS release (.dmg and .zip)
         if: runner.os == 'macOS'
         shell: bash
         run: |
           TAG="${{ needs.create_release.outputs.tag }}"
+          VER="${TAG#v}"
           mkdir -p dist/Vektor.app/Contents/MacOS dist/Vektor.app/Contents/Resources
           cp "target/${{ matrix.target }}/release/vektor" dist/Vektor.app/Contents/MacOS/Vektor
           chmod +x dist/Vektor.app/Contents/MacOS/Vektor
-          cat > dist/Vektor.app/Contents/Info.plist << 'EOF'
+          cat > dist/Vektor.app/Contents/Info.plist << EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -98,9 +99,9 @@ jobs:
               <key>CFBundleIdentifier</key>
               <string>dev.vektor.files</string>
               <key>CFBundleVersion</key>
-              <string>0.1.0</string>
+              <string>${VER}</string>
               <key>CFBundleShortVersionString</key>
-              <string>0.1.0</string>
+              <string>${VER}</string>
               <key>CFBundleExecutable</key>
               <string>Vektor</string>
               <key>CFBundlePackageType</key>
@@ -114,6 +115,11 @@ jobs:
           cp README.md dist/README.md
           (cd dist && zip -r "../vektor-${TAG}-${{ matrix.artifact_name }}.zip" Vektor.app vektor README.md)
 
+          mkdir -p dmg_stage
+          cp -R dist/Vektor.app dmg_stage/Vektor.app
+          ln -s /Applications dmg_stage/Applications
+          hdiutil create -volname "Vektor" -srcfolder dmg_stage -ov -format UDZO "vektor-${TAG}-${{ matrix.artifact_name }}.dmg"
+
       - name: Package Linux release
         if: runner.os == 'Linux'
         shell: bash
@@ -126,16 +132,26 @@ jobs:
           cp README.md dist/README.md
           tar -czf "vektor-${TAG}-${{ matrix.artifact_name }}.tar.gz" -C dist .
 
-      - name: Package Windows release
+      - name: Package Windows release (.zip and setup .exe)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $tag = "${{ needs.create_release.outputs.tag }}"
+          $ver = $tag.TrimStart('v')
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/vektor.exe" dist/vektor.exe
           Copy-Item "integrations/windows/register_context.reg" dist/register_context.reg
           Copy-Item "README.md" dist/README.md
           Compress-Archive -Path dist/* -DestinationPath "vektor-$tag-${{ matrix.artifact_name }}.zip"
+
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if ($iscc) {
+            & $iscc "/DAppVersion=$ver" "integrations\windows\vektor.iss"
+            Move-Item "dist\vektor-v$ver-windows-x86_64-setup.exe" "vektor-$tag-${{ matrix.artifact_name }}-setup.exe"
+          }
 
       - name: Upload release assets
         env:
@@ -143,4 +159,4 @@ jobs:
         shell: bash
         run: |
           TAG="${{ needs.create_release.outputs.tag }}"
-          gh release upload "$TAG" vektor-${TAG}-${{ matrix.artifact_name }}.* --repo "${{ github.repository }}" --clobber
+          gh release upload "$TAG" vektor-${TAG}-${{ matrix.artifact_name }}* --repo "${{ github.repository }}" --clobber

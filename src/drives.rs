@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use sysinfo::Disks;
 
 #[derive(Debug, Clone)]
@@ -134,6 +134,38 @@ pub fn standard_folders() -> Vec<StandardFolder> {
             }
         })
         .collect()
+}
+
+/// Returns a localized display name for standard user directories (Desktop,
+/// Downloads, etc.) and falls back to the folder's actual name.
+pub fn localized_folder_name(path: &Path, is_ru: bool) -> String {
+    if is_ru {
+        if dirs::home_dir().as_deref() == Some(path) {
+            return String::from("Домашняя");
+        }
+        if dirs::desktop_dir().as_deref() == Some(path) {
+            return String::from("Рабочий стол");
+        }
+        if dirs::download_dir().as_deref() == Some(path) {
+            return String::from("Загрузки");
+        }
+        if dirs::document_dir().as_deref() == Some(path) {
+            return String::from("Документы");
+        }
+        if dirs::picture_dir().as_deref() == Some(path) {
+            return String::from("Фото");
+        }
+        if dirs::video_dir().as_deref() == Some(path) {
+            return String::from("Видео");
+        }
+        if dirs::audio_dir().as_deref() == Some(path) {
+            return String::from("Музыка");
+        }
+    }
+    path.file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| path.to_string_lossy().to_string())
 }
 
 pub fn format_bytes(bytes: u64) -> String {

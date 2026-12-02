@@ -30,10 +30,10 @@ Vektor is a lightweight desktop replacement for bloated system file managers (Fi
   - Persistent binary cache (`index.bin`) so subsequent startups load in milliseconds.
   - Real-time filesystem updates via `notify` (`FSEvents` on macOS, `ReadDirectoryChangesW` on Windows, `inotify` on Linux).
 - **Practical Desktop UI (`eframe` / `egui`)**
-  - Tabs, breadcrumb/editable address bar (`~/` expansion), sidebar with Pinned folders, Standard folders, and Drives with live capacity bars.
-  - Direct toolbar toggles for **Hidden items**, **File extensions**, **Folders first**, **List / Tiles** view, and sorting (**Name / Size / Date / Type**).
-  - Complete file operations: Copy, Cut, Paste, Rename, New Folder, New File, Move to Trash, Permanent Delete, Copy Path, Open in Terminal, and Properties.
-  - Calm Light and Dark themes, Russian and English UI switchable in Settings.
+  - Tabs, Split View (`Ctrl/Cmd + \`), Quick Preview (`Space` for images up to 40 MB and text/logs up to 64 KB with background cancellation), breadcrumb/editable address bar (`~/` expansion), sidebar with localized standard folders, Pinned folders, and Drives with live capacity bars.
+  - Direct toolbar toggles for **Hidden items**, **File extensions**, **Folders first**, **List / Tiles** view, **Split**, **Preview**, and sorting (**Name / Size / Date / Type**).
+  - Asynchronous non-blocking file operations with progress & cancellation: Copy, Cut, Paste, Rename (`Ctrl/Cmd + Z` safe undo), New Folder, New File, Move to Trash, Permanent Delete, Copy Path, Open in Terminal, and Properties.
+  - Native OS titlebar theme sync (Light & Dark themes), compact toolbar option, Russian and English UI switchable in Settings.
 
 ### Measured Performance (Apple Silicon / `AArch64 NEON Assembly`)
 
@@ -46,9 +46,9 @@ Run `./target/release/vektor --bench` to reproduce on your hardware:
 
 ### Download / Prebuilt Releases
 
-Prebuilt archives are published on the [GitHub Releases](https://github.com/Quorx0028/vektor/releases) page:
-- **macOS (Apple Silicon):** download `vektor-v*-macos-arm64.zip`, extract `Vektor.app`, and drag it to `/Applications`.
-- **Windows (x86_64):** download `vektor-v*-windows-x86_64.zip` and run `vektor.exe` (optionally import `register_context.reg`).
+Prebuilt installers and archives are published on the [GitHub Releases](https://github.com/Quorx0028/vektor/releases) page:
+- **macOS (Apple Silicon):** download `vektor-v*-macos-arm64.dmg` (or `.zip`), open it, and drag `Vektor.app` to `Applications`.
+- **Windows (x86_64):** download `vektor-v*-windows-x86_64-setup.exe` (or the portable `.zip`).
 - **Linux (x86_64):** download `vektor-v*-linux-x86_64.tar.gz` and run `./install_default.sh`.
 
 ### Build from Source
@@ -78,6 +78,10 @@ sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev 
 
 | Shortcut | Action |
 |---|---|
+| `Space` | Toggle Quick Preview (images, text/code, folders) |
+| `Ctrl/Cmd + \` | Toggle Split View (two panes) |
+| `Arrow Up / Down` | Move file selection (updates Quick Preview) |
+| `Ctrl/Cmd + Z` | Undo last rename (collision-checked) |
 | `Ctrl/Cmd + F` | Focus search bar |
 | `Ctrl/Cmd + L` | Edit path manually (supports `~/...`) |
 | `Ctrl/Cmd + T` / `Ctrl/Cmd + W` | New tab / Close tab |
@@ -137,10 +141,10 @@ src/
   - Бинарный кэш на диске (`index.bin`) для мгновенного старта при следующих запусках.
   - Фоновое обновление индекса при создании, удалении или переименовании файлов (`FSEvents` / `ReadDirectoryChangesW` / `inotify`).
 - **Чистый рабочий интерфейс (`eframe` / `egui`)**
-  - Вкладки сверху, адресная строка с кликабельными сегментами и ручным вводом (`~/`), боковая панель (`Главная`, `Избранное`, стандартные папки, диски с полосками заполненности).
-  - Переключатели прямо на панели: `Скрытые`, `Расширения`, `Папки сверху`, `Список / Плитка`, сортировка (`Имя / Размер / Дата / Тип`).
-  - Операции с файлами: копирование, вырезание, вставка, переименование, создание папок и файлов, корзина и безвозвратное удаление, копирование пути, открытие в терминале, свойства.
-  - Светлая и тёмная темы, русский и английский язык интерфейса в настройках.
+  - Вкладки сверху, двухпанельный режим (`Ctrl/Cmd + \`), быстрый предпросмотр по `Пробелу` (картинки и первые 64 КБ текста/логов в фоне с отменой), адресная строка с кликабельными сегментами и ручным вводом (`~/`), боковая панель (`Главная`, локализованные стандартные папки, диски с полосками заполненности).
+  - Переключатели прямо на панели: `Скрытые`, `Расширения`, `Папки сверху`, `Список / Плитка`, `2 панели`, `Превью`, сортировка (`Имя / Размер / Дата / Тип`).
+  - Неблокирующие фоновые операции с прогрессом и отменой: копирование, вырезание, вставка, переименование (с безопасной отменой `Ctrl/Cmd + Z`), создание папок и файлов, корзина и безвозвратное удаление, копирование пути, открытие в терминале, свойства.
+  - Светлая и тёмная темы с синхронизацией системного тайтлбара, компактный режим верхних панелей, русский и английский язык интерфейса в настройках.
 
 ### Замеры скорости (`AArch64 NEON Assembly`)
 
@@ -153,9 +157,9 @@ src/
 
 ### Готовые сборки
 
-Готовые архивы публикуются в разделе [GitHub Releases](https://github.com/Quorx0028/vektor/releases):
-- **macOS (Apple Silicon):** скачайте `vektor-v*-macos-arm64.zip`, распакуйте `Vektor.app` и перенесите в `/Applications`.
-- **Windows (x86_64):** скачайте `vektor-v*-windows-x86_64.zip` и запустите `vektor.exe`.
+Готовые установщики и архивы публикуются в разделе [GitHub Releases](https://github.com/Quorx0028/vektor/releases):
+- **macOS (Apple Silicon):** скачайте `vektor-v*-macos-arm64.dmg` (или `.zip`) и перетащите `Vektor.app` в `Applications`.
+- **Windows (x86_64):** скачайте установщик `vektor-v*-windows-x86_64-setup.exe` (или портативный `.zip`).
 - **Linux (x86_64):** скачайте `vektor-v*-linux-x86_64.tar.gz` и запустите `./install_default.sh`.
 
 ### Сборка из исходников
@@ -177,6 +181,10 @@ cargo build --release
 
 | Клавиши | Действие |
 |---|---|
+| `Пробел` | Быстрый предпросмотр (картинки, текст/логи, папки) |
+| `Ctrl/Cmd + \` | Двухпанельный режим (Split View) |
+| `Стрелка Вверх / Вниз` | Перемещение выделения по списку |
+| `Ctrl/Cmd + Z` | Отменить последнее переименование |
 | `Ctrl/Cmd + F` | Фокус на поиск |
 | `Ctrl/Cmd + L` | Ручной ввод пути (поддерживает `~/...`) |
 | `Ctrl/Cmd + T` / `Ctrl/Cmd + W` | Новая / закрыть вкладку |

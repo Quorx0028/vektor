@@ -349,6 +349,7 @@ pub struct IndexManager {
     pub scanned_count: Arc<AtomicUsize>,
     pub total_count: Arc<AtomicUsize>,
     pub generation: Arc<AtomicU64>,
+    pub watcher_warning: Arc<RwLock<Option<String>>>,
     watcher: Arc<RwLock<Option<RecommendedWatcher>>>,
 }
 
@@ -360,6 +361,7 @@ impl IndexManager {
             scanned_count: Arc::new(AtomicUsize::new(0)),
             total_count: Arc::new(AtomicUsize::new(0)),
             generation: Arc::new(AtomicU64::new(0)),
+            watcher_warning: Arc::new(RwLock::new(None)),
             watcher: Arc::new(RwLock::new(None)),
         };
 
@@ -395,6 +397,7 @@ impl IndexManager {
         let gen_counter = Arc::clone(&self.generation);
         let roots_for_watch = roots.clone();
         let watcher_arc = Arc::clone(&self.watcher);
+        let warn_arc = Arc::clone(&self.watcher_warning);
 
         std::thread::spawn(move || {
             let started = Instant::now();
@@ -412,7 +415,14 @@ impl IndexManager {
             gen_counter.fetch_add(1, Ordering::Relaxed);
             scanning_flag.store(false, Ordering::SeqCst);
 
-            install_watcher(&watcher_arc, &index_arc, &total_counter, &gen_counter, &roots_for_watch);
+            install_watcher(
+                &watcher_arc,
+                &index_arc,
+                &total_counter,
+                &gen_counter,
+                &warn_arc,
+                &roots_for_watch,
+            );
         });
     }
 
@@ -422,6 +432,7 @@ impl IndexManager {
             &self.index,
             &self.total_count,
             &self.generation,
+            &self.watcher_warning,
             roots,
         );
     }
@@ -432,13 +443,14 @@ fn install_watcher(
     index_arc: &Arc<RwLock<FileIndex>>,
     total_counter: &Arc<AtomicUsize>,
     gen_counter: &Arc<AtomicU64>,
+    warn_arc: &Arc<RwLock<Option<String>>>,
     roots: &[PathBuf],
 ) {
     let idx_cb = Arc::clone(index_arc);
     let tot_cb = Arc::clone(total_counter);
     let gen_cb = Arc::clone(gen_counter);
 
-    let Ok(mut w) = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
+    let mut w = match notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
         let Ok(ev) = res else {
             return;
         };
@@ -472,14 +484,29 @@ fn install_watcher(
         }
         tot_cb.store(guard.entries.len(), Ordering::Relaxed);
         gen_cb.fetch_add(1, Ordering::Relaxed);
-    }) else {
-        return;
+    }) {
+        Ok(w) => w,
+        Err(e) => {
+            if let Ok(mut g) = warn_arc.write() {
+                *g = Some(format!("Live watcher unavailable: {e}"));
+            }
+            return;
+        }
     };
 
+    let mut warning: Option<String> = None;
     for root in roots {
-        if root.exists() {
-            let _ = w.watch(root, RecursiveMode::Recursive);
+        if root.exists()
+            && let Err(e) = w.watch(root, RecursiveMode::Recursive)
+        {
+            warning = Some(format!(
+                "Live watcher partial on '{}' ({e})",
+                root.display()
+            ));
         }
+    }
+    if let Ok(mut g) = warn_arc.write() {
+        *g = warning;
     }
 
     if let Ok(mut guard) = watcher_arc.write() {

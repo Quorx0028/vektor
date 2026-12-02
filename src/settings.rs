@@ -74,23 +74,13 @@ pub struct AppSettings {
     pub search_scope: SearchScope,
     pub search_include_hidden: bool,
     pub row_density: RowDensity,
+    pub compact_toolbar: bool,
     pub pinned_folders: Vec<PathBuf>,
     pub indexed_roots: Vec<PathBuf>,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
-        let mut pinned = Vec::new();
-        if let Some(p) = dirs::desktop_dir() {
-            pinned.push(p);
-        }
-        if let Some(p) = dirs::download_dir() {
-            pinned.push(p);
-        }
-        if let Some(p) = dirs::document_dir() {
-            pinned.push(p);
-        }
-
         Self {
             language: Language::Ru,
             theme: ThemeMode::Light,
@@ -105,7 +95,8 @@ impl Default for AppSettings {
             search_scope: SearchScope::AllIndexed,
             search_include_hidden: true,
             row_density: RowDensity::Normal,
-            pinned_folders: pinned,
+            compact_toolbar: false,
+            pinned_folders: Vec::new(),
             indexed_roots: default_index_roots(),
         }
     }

@@ -410,6 +410,29 @@ pub fn rename_item(src: &Path, new_name: &str) -> Result<PathBuf, String> {
     Ok(dst)
 }
 
+pub fn undo_rename(current_path: &Path, original_path: &Path) -> Result<PathBuf, String> {
+    if is_protected_system_path(current_path) {
+        return Err(format!(
+            "Protected system path cannot be renamed: {}",
+            current_path.display()
+        ));
+    }
+    if fs::symlink_metadata(current_path).is_err() {
+        return Err(format!(
+            "Cannot undo rename: '{}' no longer exists",
+            current_path.display()
+        ));
+    }
+    if fs::symlink_metadata(original_path).is_ok() {
+        return Err(format!(
+            "Cannot undo rename: '{}' already exists",
+            original_path.display()
+        ));
+    }
+    fs::rename(current_path, original_path).map_err(|e| format!("Failed to undo rename: {e}"))?;
+    Ok(original_path.to_path_buf())
+}
+
 pub fn move_to_trash(paths: &[PathBuf]) -> Result<(), String> {
     for p in paths {
         if is_protected_system_path(p) {
@@ -777,6 +800,14 @@ mod tests {
 
         let renamed = rename_item(&base.join("alpha.txt"), "gamma.txt").unwrap();
         assert!(renamed.exists());
+
+        // Undo rename fails safely if original name is now occupied by another file.
+        create_empty_file(&base, "alpha.txt").unwrap();
+        assert!(undo_rename(&renamed, &base.join("alpha.txt")).is_err());
+        fs::remove_file(base.join("alpha.txt")).unwrap();
+        let restored = undo_rename(&renamed, &base.join("alpha.txt")).unwrap();
+        assert!(restored.exists());
+        rename_item(&restored, "gamma.txt").unwrap();
 
         let clip = FileClipboard {
             op: ClipboardOp::Copy,

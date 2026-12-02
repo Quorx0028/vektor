@@ -1,0 +1,393 @@
+use crate::fs_ops::{self, classify_kind};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+const MAX_TEXT_PREVIEW_BYTES: usize = 64 * 1024;
+const MAX_IMAGE_FILE_BYTES: u64 = 40 * 1024 * 1024;
+const MAX_PREVIEW_DIM: u32 = 900;
+
+#[derive(Debug, Clone)]
+pub enum PreviewData {
+    Image {
+        width: u32,
+        height: u32,
+        orig_width: u32,
+        orig_height: u32,
+        rgba: Vec<u8>,
+    },
+    Text {
+        text: String,
+        truncated: bool,
+        total_bytes: u64,
+    },
+    Directory {
+        direct_items: usize,
+        size_bytes: u64,
+        capped: bool,
+    },
+    Binary {
+        size_bytes: u64,
+        kind_label: String,
+    },
+    Error(String),
+}
+
+pub struct PendingPreview {
+    pub generation: u64,
+    pub path: PathBuf,
+    pub cancel: Arc<AtomicBool>,
+    pub done: Arc<AtomicBool>,
+    pub result: Arc<Mutex<Option<PreviewData>>>,
+}
+
+pub struct PreviewManager {
+    pub open: bool,
+    generation: u64,
+    pub target_path: Option<PathBuf>,
+    pub loaded_path: Option<PathBuf>,
+    pub data: Option<PreviewData>,
+    pub texture: Option<egui::TextureHandle>,
+    pending: Option<PendingPreview>,
+}
+
+impl Default for PreviewManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PreviewManager {
+    pub fn new() -> Self {
+        Self {
+            open: false,
+            generation: 0,
+            target_path: None,
+            loaded_path: None,
+            data: None,
+            texture: None,
+            pending: None,
+        }
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        if let Some(ref p) = self.pending {
+            p.cancel.store(true, Ordering::Relaxed);
+        }
+        self.pending = None;
+        self.target_path = None;
+        self.loaded_path = None;
+        self.data = None;
+        self.texture = None;
+    }
+
+    pub fn request_for(&mut self, path: PathBuf) {
+        if self.target_path.as_ref() == Some(&path) && (self.pending.is_some() || self.loaded_path.as_ref() == Some(&path)) {
+            return;
+        }
+        if let Some(ref p) = self.pending {
+            p.cancel.store(true, Ordering::Relaxed);
+        }
+
+        self.generation += 1;
+        let generation = self.generation;
+        self.target_path = Some(path.clone());
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let result = Arc::new(Mutex::new(None));
+
+        let path_c = path.clone();
+        let cancel_c = Arc::clone(&cancel);
+        let done_c = Arc::clone(&done);
+        let res_c = Arc::clone(&result);
+
+        std::thread::spawn(move || {
+            let loaded = load_preview(&path_c, &cancel_c);
+            if !cancel_c.load(Ordering::Relaxed)
+                && let Ok(mut guard) = res_c.lock()
+            {
+                *guard = Some(loaded);
+            }
+            done_c.store(true, Ordering::Release);
+        });
+
+        self.pending = Some(PendingPreview {
+            generation,
+            path,
+            cancel,
+            done,
+            result,
+        });
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Polls background preview decoding and uploads image textures only for the
+    /// latest active generation. Returns `true` if still loading.
+    pub fn poll(&mut self, ctx: &egui::Context) -> bool {
+        let Some(ref p) = self.pending else {
+            return false;
+        };
+        if !p.done.load(Ordering::Acquire) {
+            return true;
+        }
+
+        let pending = self.pending.take().unwrap();
+        if pending.generation != self.generation || pending.cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+
+        if let Ok(mut guard) = pending.result.lock()
+            && let Some(data) = guard.take()
+        {
+            self.texture = None;
+            if let PreviewData::Image {
+                width,
+                height,
+                ref rgba,
+                ..
+            } = data
+            {
+                let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                    [width as usize, height as usize],
+                    rgba,
+                );
+                let tex = ctx.load_texture(
+                    format!("preview_{}", pending.generation),
+                    color_img,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.texture = Some(tex);
+            }
+            self.loaded_path = Some(pending.path);
+            self.data = Some(data);
+        }
+        false
+    }
+}
+
+pub fn load_preview(path: &Path, cancel: &AtomicBool) -> PreviewData {
+    if cancel.load(Ordering::Relaxed) {
+        return PreviewData::Error(String::from("Cancelled"));
+    }
+
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) => return PreviewData::Error(format!("Cannot read metadata: {e}")),
+    };
+
+    let real_meta = if meta.file_type().is_symlink() {
+        fs::metadata(path).unwrap_or(meta)
+    } else {
+        meta
+    };
+
+    if real_meta.is_dir() {
+        return preview_directory(path, cancel);
+    }
+
+    let size_bytes = real_meta.len();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let (kind_label, ext) = classify_kind(&name, false);
+
+    if is_supported_image_ext(&ext) {
+        if size_bytes > MAX_IMAGE_FILE_BYTES {
+            return PreviewData::Binary {
+                size_bytes,
+                kind_label,
+            };
+        }
+        if let Some(img_data) = try_decode_image(path, cancel) {
+            return img_data;
+        }
+    }
+
+    if is_likely_text_ext(&ext, &name) || size_bytes <= MAX_TEXT_PREVIEW_BYTES as u64 {
+        match read_text_head(path, size_bytes, cancel) {
+            Ok(Some(text_data)) => return text_data,
+            Ok(None) => {}
+            Err(e) => return PreviewData::Error(e),
+        }
+    }
+
+    let _ = fs_ops::is_hidden_meta(&name, Some(&real_meta));
+    PreviewData::Binary {
+        size_bytes,
+        kind_label,
+    }
+}
+
+fn preview_directory(path: &Path, cancel: &AtomicBool) -> PreviewData {
+    let mut direct_items = 0usize;
+    let mut stack = Vec::new();
+    if let Ok(rd) = fs::read_dir(path) {
+        for entry in rd.flatten() {
+            direct_items += 1;
+            let p = entry.path();
+            stack.push(p);
+        }
+    }
+
+    let mut visited = 0usize;
+    let mut size_bytes = 0u64;
+    let mut capped = false;
+    const MAX_SCAN: usize = 20_000;
+
+    while let Some(p) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return PreviewData::Error(String::from("Cancelled"));
+        }
+        visited += 1;
+        if visited > MAX_SCAN {
+            capped = true;
+            break;
+        }
+        let Ok(m) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if !m.file_type().is_symlink() && m.is_dir() {
+            if let Ok(rd) = fs::read_dir(&p) {
+                for e in rd.flatten() {
+                    stack.push(e.path());
+                }
+            }
+        } else {
+            size_bytes = size_bytes.saturating_add(m.len());
+        }
+    }
+
+    PreviewData::Directory {
+        direct_items,
+        size_bytes,
+        capped,
+    }
+}
+
+fn try_decode_image(path: &Path, cancel: &AtomicBool) -> Option<PreviewData> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let decoded = reader.decode().ok()?;
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let orig_width = decoded.width();
+    let orig_height = decoded.height();
+    let resized = if orig_width > MAX_PREVIEW_DIM || orig_height > MAX_PREVIEW_DIM {
+        decoded.resize(
+            MAX_PREVIEW_DIM,
+            MAX_PREVIEW_DIM,
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        decoded
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let rgba_img = resized.to_rgba8();
+    let (width, height) = rgba_img.dimensions();
+    Some(PreviewData::Image {
+        width,
+        height,
+        orig_width,
+        orig_height,
+        rgba: rgba_img.into_raw(),
+    })
+}
+
+fn read_text_head(
+    path: &Path,
+    total_bytes: u64,
+    cancel: &AtomicBool,
+) -> Result<Option<PreviewData>, String> {
+    let f = File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    let mut buf = Vec::with_capacity((total_bytes as usize).min(MAX_TEXT_PREVIEW_BYTES));
+    let mut limited = f.take(MAX_TEXT_PREVIEW_BYTES as u64);
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Read error: {e}"))?;
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(String::from("Cancelled"));
+    }
+
+    // Reject binary blobs containing NUL bytes.
+    if buf.contains(&0u8) {
+        return Ok(None);
+    }
+
+    let truncated = total_bytes > MAX_TEXT_PREVIEW_BYTES as u64;
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    Ok(Some(PreviewData::Text {
+        text,
+        truncated,
+        total_bytes,
+    }))
+}
+
+fn is_supported_image_ext(ext: &str) -> bool {
+    matches!(ext, "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico")
+}
+
+fn is_likely_text_ext(ext: &str, name: &str) -> bool {
+    if name.starts_with('.') && ext.is_empty() {
+        return true;
+    }
+    matches!(
+        ext,
+        "txt" | "md" | "log" | "json" | "toml" | "yaml" | "yml" | "xml" | "csv" | "ini" | "conf"
+            | "cfg" | "env" | "rs" | "c" | "cpp" | "h" | "hpp" | "s" | "asm" | "py" | "js"
+            | "ts" | "tsx" | "jsx" | "go" | "java" | "kt" | "swift" | "sh" | "zsh" | "bash"
+            | "html" | "css" | "scss" | "sql" | "lock" | "gitignore" | "reg" | "desktop"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_preview_caps_at_64kb_and_rejects_binary_nul() {
+        let base = std::env::temp_dir().join(format!("vektor_prev_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let big_log = base.join("huge.log");
+        fs::write(&big_log, vec![b'A'; 100 * 1024]).unwrap();
+        let cancel = AtomicBool::new(false);
+        match load_preview(&big_log, &cancel) {
+            PreviewData::Text {
+                text,
+                truncated,
+                total_bytes,
+            } => {
+                assert!(truncated);
+                assert_eq!(total_bytes, 100 * 1024);
+                assert_eq!(text.len(), MAX_TEXT_PREVIEW_BYTES);
+            }
+            other => panic!("Expected Text preview, got {:?}", other),
+        }
+
+        let bin_file = base.join("data.bin");
+        fs::write(&bin_file, b"\x7fELF\x00\x01\x02\x03").unwrap();
+        match load_preview(&bin_file, &cancel) {
+            PreviewData::Binary { size_bytes, .. } => {
+                assert_eq!(size_bytes, 8);
+            }
+            other => panic!("Expected Binary preview, got {:?}", other),
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT_DIR"
 
+VERSION="0.2.0"
 cargo build --release
 
 APP_DIR="$ROOT_DIR/target/release/Vektor.app"
@@ -13,7 +14,7 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$ROOT_DIR/target/release/vektor" "$APP_DIR/Contents/MacOS/Vektor"
 chmod +x "$APP_DIR/Contents/MacOS/Vektor"
 
-cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
+cat > "$APP_DIR/Contents/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -25,9 +26,9 @@ cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
     <key>CFBundleIdentifier</key>
     <string>dev.vektor.files</string>
     <key>CFBundleVersion</key>
-    <string>0.1.0</string>
+    <string>${VERSION}</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>${VERSION}</string>
     <key>CFBundleExecutable</key>
     <string>Vektor</string>
     <key>CFBundlePackageType</key>
@@ -39,4 +40,15 @@ cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
 EOF
 
 echo "Built $APP_DIR"
-echo "To install: cp -R \"$APP_DIR\" /Applications/"
+
+if command -v hdiutil >/dev/null 2>&1; then
+    DMG_STAGE="$ROOT_DIR/target/release/dmg_stage"
+    DMG_PATH="$ROOT_DIR/target/release/vektor-v${VERSION}-macos-arm64.dmg"
+    rm -rf "$DMG_STAGE" "$DMG_PATH"
+    mkdir -p "$DMG_STAGE"
+    cp -R "$APP_DIR" "$DMG_STAGE/Vektor.app"
+    ln -s /Applications "$DMG_STAGE/Applications"
+    hdiutil create -volname "Vektor" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH" >/dev/null
+    rm -rf "$DMG_STAGE"
+    echo "Built $DMG_PATH"
+fi

@@ -85,6 +85,10 @@ impl Palette {
 }
 
 pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) -> Palette {
+    ctx.set_theme(match mode {
+        ThemeMode::Light => egui::ThemePreference::Light,
+        ThemeMode::Dark => egui::ThemePreference::Dark,
+    });
     let p = Palette::from_mode(mode);
     let mut visuals = match mode {
         ThemeMode::Light => Visuals::light(),
