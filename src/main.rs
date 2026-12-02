@@ -52,7 +52,7 @@ fn run_bench() {
     if let Some(home) = dirs::home_dir() {
         let t0 = Instant::now();
         let counter = AtomicUsize::new(0);
-        let idx = build_index_parallel(&[home.clone()], &counter);
+        let idx = build_index_parallel(std::slice::from_ref(&home), &counter);
         let scan_ms = t0.elapsed().as_millis();
         println!(
             "Indexed home ({}) -> {} entries in {} ms",

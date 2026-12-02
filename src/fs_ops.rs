@@ -278,10 +278,10 @@ fn compute_dir_size_bounded(root: &Path, max_entries: usize) -> u64 {
             if visited > max_entries {
                 return total;
             }
-            let Ok(m) = entry.metadata() else {
+            let Ok(m) = fs::symlink_metadata(entry.path()) else {
                 continue;
             };
-            if m.is_dir() {
+            if !m.file_type().is_symlink() && m.is_dir() {
                 stack.push(entry.path());
             } else {
                 total = total.saturating_add(m.len());
@@ -461,10 +461,21 @@ pub fn paste_items_with_progress(
         let Some(file_name) = src.file_name() else {
             continue;
         };
-        if clipboard.op == ClipboardOp::Cut && is_protected_system_path(src) {
-            return Err(format!("Protected system path cannot be moved: {}", src.display()));
+        if clipboard.op == ClipboardOp::Cut {
+            if is_protected_system_path(src) {
+                return Err(format!("Protected system path cannot be moved: {}", src.display()));
+            }
+            if let Some(src_parent) = src.parent() {
+                let src_parent_canon =
+                    fs::canonicalize(src_parent).unwrap_or_else(|_| src_parent.to_path_buf());
+                if src_parent_canon == dest_canon {
+                    continue;
+                }
+            }
         }
-        if src.is_dir() {
+        let src_meta = fs::symlink_metadata(src)
+            .map_err(|e| format!("Cannot access {}: {e}", src.display()))?;
+        if !src_meta.file_type().is_symlink() && src_meta.is_dir() {
             let src_canon = fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
             if dest_canon == src_canon || dest_canon.starts_with(&src_canon) {
                 return Err(format!(
@@ -485,7 +496,7 @@ pub fn paste_items_with_progress(
             ClipboardOp::Cut => {
                 if fs::rename(src, &target).is_err() {
                     copy_recursive_with_progress(src, &target, bytes_done, items_done, cancelled)?;
-                    if src.is_dir() {
+                    if !src_meta.file_type().is_symlink() && src_meta.is_dir() {
                         fs::remove_dir_all(src)
                             .map_err(|e| format!("Copied, but failed to remove source: {e}"))?;
                     } else {
@@ -604,11 +615,19 @@ fn copy_recursive_with_progress(
 }
 
 /// Estimates total items and bytes for a set of paths (used by background jobs).
-pub fn estimate_workload(paths: &[PathBuf]) -> (usize, u64) {
+pub fn estimate_workload(
+    paths: &[PathBuf],
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+) -> (usize, u64) {
+    use std::sync::atomic::Ordering;
+
     let mut stack = paths.to_vec();
     let mut items = 0usize;
     let mut bytes = 0u64;
     while let Some(p) = stack.pop() {
+        if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            break;
+        }
         let Ok(m) = fs::symlink_metadata(&p) else {
             continue;
         };
@@ -629,21 +648,32 @@ pub fn estimate_workload(paths: &[PathBuf]) -> (usize, u64) {
     (items, bytes)
 }
 
+fn ensure_absolute_for_exec(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
 pub fn open_with_system(path: &Path) -> Result<(), String> {
+    let abs_path = ensure_absolute_for_exec(path);
     #[cfg(target_os = "macos")]
     {
         Command::new("open")
-            .arg(path)
+            .arg(&abs_path)
             .spawn()
-            .map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
-        return Ok(());
+            .map_err(|e| format!("Failed to open {}: {e}", abs_path.display()))?;
+        Ok(())
     }
     #[cfg(target_os = "linux")]
     {
         Command::new("xdg-open")
-            .arg(path)
+            .arg(&abs_path)
             .spawn()
-            .map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+            .map_err(|e| format!("Failed to open {}: {e}", abs_path.display()))?;
         return Ok(());
     }
     #[cfg(target_os = "windows")]
@@ -659,23 +689,24 @@ pub fn open_with_system(path: &Path) -> Result<(), String> {
                 "-Command",
                 "Start-Process -LiteralPath $env:VEKTOR_OPEN_TARGET",
             ])
-            .env("VEKTOR_OPEN_TARGET", path)
+            .env("VEKTOR_OPEN_TARGET", &abs_path)
             .spawn()
-            .map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+            .map_err(|e| format!("Failed to open {}: {e}", abs_path.display()))?;
         return Ok(());
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
-        let _ = path;
+        let _ = abs_path;
         Err(String::from("Open with system is unsupported on this OS"))
     }
 }
 
 pub fn open_in_terminal(dir: &Path) -> Result<(), String> {
-    let target = if dir.is_dir() {
-        dir
+    let abs_dir = ensure_absolute_for_exec(dir);
+    let target = if abs_dir.is_dir() {
+        abs_dir.as_path()
     } else {
-        dir.parent().unwrap_or(dir)
+        abs_dir.parent().unwrap_or(abs_dir.as_path())
     };
     #[cfg(target_os = "macos")]
     {
@@ -684,7 +715,7 @@ pub fn open_in_terminal(dir: &Path) -> Result<(), String> {
             .arg(target)
             .spawn()
             .map_err(|e| format!("Failed to open Terminal: {e}"))?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "windows")]
     {
@@ -760,6 +791,16 @@ mod tests {
         assert!(rename_item(&base.join("gamma.txt"), "..").is_err());
         assert!(is_protected_system_path(Path::new("/")));
         assert!(delete_permanently(&[PathBuf::from("/")]).is_err());
+
+        // Cut + paste into the same parent directory must be a safe no-op.
+        let same_dir_cut = FileClipboard {
+            op: ClipboardOp::Cut,
+            paths: vec![base.join("gamma.txt")],
+        };
+        let created = paste_items(&same_dir_cut, &base).unwrap();
+        assert!(created.is_empty());
+        assert!(base.join("gamma.txt").exists());
+        assert!(!base.join("gamma (1).txt").exists());
 
         let _ = fs::remove_dir_all(&base);
     }

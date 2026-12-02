@@ -81,7 +81,7 @@ impl JobManager {
         let j = job.clone();
 
         std::thread::spawn(move || {
-            let (items, bytes) = fs_ops::estimate_workload(&clipboard.paths);
+            let (items, bytes) = fs_ops::estimate_workload(&clipboard.paths, Some(&j.cancelled));
             j.items_total.store(items, Ordering::Relaxed);
             j.bytes_total.store(bytes, Ordering::Relaxed);
 
@@ -178,9 +178,11 @@ impl JobManager {
     }
 }
 
+pub type SharedAsyncResult<T> = Arc<Mutex<Option<Result<T, String>>>>;
+
 pub struct PendingProperties {
     pub done: Arc<AtomicBool>,
-    pub result: Arc<Mutex<Option<Result<ItemProperties, String>>>>,
+    pub result: SharedAsyncResult<ItemProperties>,
 }
 
 pub fn spawn_inspect_properties(path: PathBuf) -> PendingProperties {
@@ -232,7 +234,7 @@ fn describe_paths(paths: &[PathBuf]) -> String {
 pub struct PendingDirRead {
     pub path: PathBuf,
     pub done: Arc<AtomicBool>,
-    pub result: Arc<Mutex<Option<Result<Vec<fs_ops::FileItem>, String>>>>,
+    pub result: SharedAsyncResult<Vec<fs_ops::FileItem>>,
 }
 
 pub fn spawn_read_directory(

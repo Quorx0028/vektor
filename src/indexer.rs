@@ -461,7 +461,7 @@ fn install_watcher(
             }
             EventKind::Modify(_) => {
                 for p in &ev.paths {
-                    if p.exists() {
+                    if fs::symlink_metadata(p).is_ok() {
                         guard.upsert_path(p);
                     } else {
                         guard.remove_path(p);

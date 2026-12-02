@@ -362,7 +362,10 @@ impl VektorApp {
         for tab in &mut self.tabs {
             if let Some(ref pr) = tab.pending_read {
                 if pr.done.load(Ordering::Acquire) {
-                    if let Ok(mut guard) = pr.result.lock()
+                    let still_same_dir =
+                        matches!(&tab.location, Location::Folder(cur) if *cur == pr.path);
+                    if still_same_dir
+                        && let Ok(mut guard) = pr.result.lock()
                         && let Some(res) = guard.take()
                     {
                         match res {
@@ -1107,7 +1110,12 @@ impl VektorApp {
             }
             let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             if enter {
-                let target = expand_tilde(&self.address_input.trim());
+                let raw = self.address_input.trim();
+                if raw.is_empty() {
+                    self.editing_address = false;
+                    return;
+                }
+                let target = expand_tilde(raw);
                 if target.is_dir() {
                     self.navigate_to(Location::Folder(target));
                 } else if target.exists() {
@@ -2031,15 +2039,25 @@ impl VektorApp {
                             }
                             ui.separator();
                             if ui.button(if is_ru { "В корзину" } else { "Move to trash" }).clicked() {
+                                let paths = if selected_set.contains(&it.path) {
+                                    selected_set.iter().cloned().collect()
+                                } else {
+                                    vec![it.path.clone()]
+                                };
                                 modal_req = Some(ModalState::ConfirmDelete {
-                                    paths: vec![it.path.clone()],
+                                    paths,
                                     permanent: false,
                                 });
                                 ui.close();
                             }
                             if ui.button(if is_ru { "Удалить навсегда" } else { "Delete permanently" }).clicked() {
+                                let paths = if selected_set.contains(&it.path) {
+                                    selected_set.iter().cloned().collect()
+                                } else {
+                                    vec![it.path.clone()]
+                                };
                                 modal_req = Some(ModalState::ConfirmDelete {
-                                    paths: vec![it.path.clone()],
+                                    paths,
                                     permanent: true,
                                 });
                                 ui.close();
@@ -2152,8 +2170,13 @@ impl VektorApp {
                                     ui.close();
                                 }
                                 if ui.button(if is_ru { "В корзину" } else { "Trash" }).clicked() {
+                                    let paths = if selected_set.contains(&it.path) {
+                                        selected_set.iter().cloned().collect()
+                                    } else {
+                                        vec![it.path.clone()]
+                                    };
                                     modal_req = Some(ModalState::ConfirmDelete {
-                                        paths: vec![it.path.clone()],
+                                        paths,
                                         permanent: false,
                                     });
                                     ui.close();
