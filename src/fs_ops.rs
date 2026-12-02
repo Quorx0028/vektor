@@ -1,0 +1,539 @@
+use crate::settings::SortField;
+use chrono::{DateTime, Local};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone)]
+pub struct FileItem {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub is_hidden: bool,
+    pub is_symlink: bool,
+    pub size: u64,
+    pub modified_secs: i64,
+    pub kind_label: String,
+    pub extension: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ItemProperties {
+    pub name: String,
+    pub full_path: String,
+    pub kind: String,
+    pub size_bytes: u64,
+    pub modified_text: String,
+    pub created_text: String,
+    pub is_hidden: bool,
+    pub is_readonly: bool,
+    pub permissions_text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardOp {
+    Copy,
+    Cut,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileClipboard {
+    pub op: ClipboardOp,
+    pub paths: Vec<PathBuf>,
+}
+
+/// Checks whether a file or directory is hidden on the current platform.
+pub fn is_hidden_meta(name: &str, meta: Option<&fs::Metadata>) -> bool {
+    if name.starts_with('.') {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(m) = meta {
+        use std::os::macos::fs::MetadataExt;
+        const UF_HIDDEN: u32 = 0x8000;
+        if (m.st_flags() & UF_HIDDEN) != 0 {
+            return true;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(m) = meta {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        if (m.file_attributes() & FILE_ATTRIBUTE_HIDDEN) != 0 {
+            return true;
+        }
+    }
+    let _ = meta;
+    false
+}
+
+pub fn system_time_to_secs(st: Option<SystemTime>) -> i64 {
+    st.and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub fn format_timestamp(secs: i64) -> String {
+    if secs <= 0 {
+        return String::from("-");
+    }
+    if let Some(dt) = DateTime::from_timestamp(secs, 0) {
+        let local: DateTime<Local> = dt.with_timezone(&Local);
+        local.format("%Y-%m-%d %H:%M").to_string()
+    } else {
+        String::from("-")
+    }
+}
+
+pub fn classify_kind(name: &str, is_dir: bool) -> (String, String) {
+    if is_dir {
+        return (String::from("Folder"), String::new());
+    }
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let label = match ext.as_str() {
+        "" => String::from("File"),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico" | "heic" => {
+            String::from("Image")
+        }
+        "mp4" | "mkv" | "mov" | "avi" | "webm" | "m4v" => String::from("Video"),
+        "mp3" | "wav" | "flac" | "ogg" | "aac" | "m4a" | "opus" => String::from("Audio"),
+        "zip" | "tar" | "gz" | "xz" | "bz2" | "7z" | "rar" | "dmg" | "iso" => {
+            String::from("Archive")
+        }
+        "rs" | "c" | "cpp" | "h" | "hpp" | "s" | "asm" | "py" | "js" | "ts" | "tsx"
+        | "jsx" | "go" | "java" | "kt" | "swift" | "sh" | "zsh" | "bash" => String::from("Code"),
+        "txt" | "md" | "log" | "json" | "toml" | "yaml" | "yml" | "xml" | "csv" | "ini" => {
+            String::from("Text")
+        }
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" => String::from("Document"),
+        "app" | "exe" | "msi" | "deb" | "rpm" | "pkg" => String::from("Application"),
+        _ => format!("{} File", ext.to_ascii_uppercase()),
+    };
+    (label, ext)
+}
+
+pub fn display_name(name: &str, is_dir: bool, show_extensions: bool) -> String {
+    if show_extensions || is_dir {
+        return name.to_string();
+    }
+    if name.starts_with('.') && name[1..].find('.').is_none() {
+        return name.to_string();
+    }
+    match Path::new(name).file_stem().and_then(|s| s.to_str()) {
+        Some(stem) if !stem.is_empty() => stem.to_string(),
+        _ => name.to_string(),
+    }
+}
+
+pub fn read_directory(
+    dir: &Path,
+    show_hidden: bool,
+    sort_by: SortField,
+    sort_asc: bool,
+    folders_first: bool,
+) -> Result<Vec<FileItem>, String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("Cannot read {}: {e}", dir.display()))?;
+    let mut items = Vec::new();
+
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().to_string();
+        let path = entry.path();
+        let sym_meta = fs::symlink_metadata(&path).ok();
+        let is_symlink = sym_meta
+            .as_ref()
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        let meta = if is_symlink {
+            fs::metadata(&path).ok().or(sym_meta)
+        } else {
+            sym_meta
+        };
+
+        let is_hidden = is_hidden_meta(&name, meta.as_ref());
+        if !show_hidden && is_hidden {
+            continue;
+        }
+
+        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+        let size = if is_dir {
+            0
+        } else {
+            meta.as_ref().map(|m| m.len()).unwrap_or(0)
+        };
+        let modified_secs = system_time_to_secs(meta.as_ref().and_then(|m| m.modified().ok()));
+        let (kind_label, extension) = classify_kind(&name, is_dir);
+
+        items.push(FileItem {
+            name,
+            path,
+            is_dir,
+            is_hidden,
+            is_symlink,
+            size,
+            modified_secs,
+            kind_label,
+            extension,
+        });
+    }
+
+    sort_items(&mut items, sort_by, sort_asc, folders_first);
+    Ok(items)
+}
+
+pub fn sort_items(
+    items: &mut [FileItem],
+    sort_by: SortField,
+    sort_asc: bool,
+    folders_first: bool,
+) {
+    items.sort_by(|a, b| {
+        if folders_first && a.is_dir != b.is_dir {
+            return b.is_dir.cmp(&a.is_dir);
+        }
+        let ord = match sort_by {
+            SortField::Name => a
+                .name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| a.name.cmp(&b.name)),
+            SortField::Size => a.size.cmp(&b.size).then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            }),
+            SortField::Modified => a.modified_secs.cmp(&b.modified_secs).then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            }),
+            SortField::Kind => a.kind_label.cmp(&b.kind_label).then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            }),
+        };
+        if sort_asc { ord } else { ord.reverse() }
+    });
+}
+
+pub fn inspect_properties(path: &Path) -> Result<ItemProperties, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("Failed to read metadata for {}: {e}", path.display()))?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.to_string_lossy().to_string());
+    let is_dir = meta.is_dir();
+    let is_hidden = is_hidden_meta(&name, Some(&meta));
+    let (kind, _) = classify_kind(&name, is_dir);
+    let size_bytes = if is_dir {
+        compute_dir_size_bounded(path, 50_000)
+    } else {
+        meta.len()
+    };
+
+    #[cfg(unix)]
+    let permissions_text = {
+        use std::os::unix::fs::PermissionsExt;
+        format!("{:o}", meta.permissions().mode() & 0o777)
+    };
+    #[cfg(not(unix))]
+    let permissions_text = if meta.permissions().readonly() {
+        String::from("Read-only")
+    } else {
+        String::from("Read/Write")
+    };
+
+    Ok(ItemProperties {
+        name,
+        full_path: path.to_string_lossy().to_string(),
+        kind,
+        size_bytes,
+        modified_text: format_timestamp(system_time_to_secs(meta.modified().ok())),
+        created_text: format_timestamp(system_time_to_secs(meta.created().ok())),
+        is_hidden,
+        is_readonly: meta.permissions().readonly(),
+        permissions_text,
+    })
+}
+
+fn compute_dir_size_bounded(root: &Path, max_entries: usize) -> u64 {
+    let mut stack = vec![root.to_path_buf()];
+    let mut total = 0u64;
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            visited += 1;
+            if visited > max_entries {
+                return total;
+            }
+            let Ok(m) = entry.metadata() else {
+                continue;
+            };
+            if m.is_dir() {
+                stack.push(entry.path());
+            } else {
+                total = total.saturating_add(m.len());
+            }
+        }
+    }
+    total
+}
+
+pub fn create_folder(parent: &Path, name: &str) -> Result<PathBuf, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(String::from("Folder name cannot be empty"));
+    }
+    let target = parent.join(trimmed);
+    fs::create_dir(&target).map_err(|e| format!("Failed to create folder: {e}"))?;
+    Ok(target)
+}
+
+pub fn create_empty_file(parent: &Path, name: &str) -> Result<PathBuf, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(String::from("File name cannot be empty"));
+    }
+    let target = parent.join(trimmed);
+    if target.exists() {
+        return Err(String::from("File already exists"));
+    }
+    fs::File::create(&target).map_err(|e| format!("Failed to create file: {e}"))?;
+    Ok(target)
+}
+
+pub fn rename_item(src: &Path, new_name: &str) -> Result<PathBuf, String> {
+    let trimmed = new_name.trim();
+    if trimmed.is_empty() {
+        return Err(String::from("Name cannot be empty"));
+    }
+    let Some(parent) = src.parent() else {
+        return Err(String::from("Cannot rename root path"));
+    };
+    let dst = parent.join(trimmed);
+    if dst == src {
+        return Ok(dst);
+    }
+    if dst.exists() {
+        return Err(format!("Target already exists: {}", dst.display()));
+    }
+    fs::rename(src, &dst).map_err(|e| format!("Failed to rename: {e}"))?;
+    Ok(dst)
+}
+
+pub fn move_to_trash(paths: &[PathBuf]) -> Result<(), String> {
+    trash::delete_all(paths).map_err(|e| format!("Failed to move to trash: {e}"))
+}
+
+pub fn delete_permanently(paths: &[PathBuf]) -> Result<(), String> {
+    for p in paths {
+        let meta = fs::symlink_metadata(p)
+            .map_err(|e| format!("Cannot access {}: {e}", p.display()))?;
+        if meta.is_dir() {
+            fs::remove_dir_all(p)
+                .map_err(|e| format!("Failed to delete folder {}: {e}", p.display()))?;
+        } else {
+            fs::remove_file(p)
+                .map_err(|e| format!("Failed to delete file {}: {e}", p.display()))?;
+        }
+    }
+    Ok(())
+}
+
+pub fn paste_items(clipboard: &FileClipboard, dest_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut created = Vec::new();
+    for src in &clipboard.paths {
+        let Some(file_name) = src.file_name() else {
+            continue;
+        };
+        let mut target = dest_dir.join(file_name);
+        if target.exists() {
+            target = unique_target_path(dest_dir, &file_name.to_string_lossy());
+        }
+
+        match clipboard.op {
+            ClipboardOp::Copy => {
+                copy_recursive(src, &target)?;
+            }
+            ClipboardOp::Cut => {
+                if fs::rename(src, &target).is_err() {
+                    copy_recursive(src, &target)?;
+                    if src.is_dir() {
+                        fs::remove_dir_all(src)
+                            .map_err(|e| format!("Copied, but failed to remove source: {e}"))?;
+                    } else {
+                        fs::remove_file(src)
+                            .map_err(|e| format!("Copied, but failed to remove source: {e}"))?;
+                    }
+                }
+            }
+        }
+        created.push(target);
+    }
+    Ok(created)
+}
+
+fn unique_target_path(dir: &Path, orig_name: &str) -> PathBuf {
+    let p = Path::new(orig_name);
+    let stem = p
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| orig_name.to_string());
+    let ext = p.extension().map(|e| e.to_string_lossy().to_string());
+    for idx in 1..10_000 {
+        let candidate_name = match &ext {
+            Some(e) if !orig_name.starts_with('.') => format!("{stem} ({idx}).{e}"),
+            _ => format!("{orig_name} ({idx})"),
+        };
+        let candidate = dir.join(candidate_name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!("{orig_name}_copy"))
+}
+
+fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(src)
+        .map_err(|e| format!("Cannot read {}: {e}", src.display()))?;
+    if meta.is_dir() {
+        fs::create_dir_all(dst)
+            .map_err(|e| format!("Cannot create dir {}: {e}", dst.display()))?;
+        let entries = fs::read_dir(src)
+            .map_err(|e| format!("Cannot read dir {}: {e}", src.display()))?;
+        for entry in entries.flatten() {
+            let child_src = entry.path();
+            let child_dst = dst.join(entry.file_name());
+            copy_recursive(&child_src, &child_dst)?;
+        }
+    } else {
+        fs::copy(src, dst)
+            .map_err(|e| format!("Cannot copy {} to {}: {e}", src.display(), dst.display()))?;
+    }
+    Ok(())
+}
+
+pub fn open_with_system(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(path)
+            .spawn()
+            .map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", ""])
+            .arg(path)
+            .spawn()
+            .map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = path;
+        Err(String::from("Open with system is unsupported on this OS"))
+    }
+}
+
+pub fn open_in_terminal(dir: &Path) -> Result<(), String> {
+    let target = if dir.is_dir() {
+        dir
+    } else {
+        dir.parent().unwrap_or(dir)
+    };
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .args(["-a", "Terminal"])
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("Failed to open Terminal: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "cmd", "/K", "cd", "/d"])
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("Failed to open terminal: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for term in ["x-terminal-emulator", "kitty", "alacritty", "gnome-terminal", "konsole", "xterm"] {
+            if Command::new(term).current_dir(target).spawn().is_ok() {
+                return Ok(());
+            }
+        }
+        return Err(String::from("No supported terminal emulator found in PATH"));
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = target;
+        Err(String::from("Open in terminal is unsupported on this OS"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_and_sorting_and_file_ops_work() {
+        let base = std::env::temp_dir().join(format!("vektor_fs_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        create_folder(&base, "beta_dir").unwrap();
+        create_folder(&base, ".hidden_dir").unwrap();
+        create_empty_file(&base, "alpha.txt").unwrap();
+        create_empty_file(&base, ".env").unwrap();
+
+        let with_hidden =
+            read_directory(&base, true, SortField::Name, true, true).unwrap();
+        assert_eq!(with_hidden.len(), 4);
+        assert!(with_hidden[0].is_dir && with_hidden[1].is_dir);
+        assert_eq!(with_hidden[0].name, ".hidden_dir");
+        assert_eq!(with_hidden[1].name, "beta_dir");
+        assert_eq!(with_hidden[2].name, ".env");
+        assert_eq!(with_hidden[3].name, "alpha.txt");
+
+        let no_hidden =
+            read_directory(&base, false, SortField::Name, true, true).unwrap();
+        assert_eq!(no_hidden.len(), 2);
+        assert_eq!(no_hidden[0].name, "beta_dir");
+        assert_eq!(no_hidden[1].name, "alpha.txt");
+
+        assert_eq!(display_name("archive.tar.gz", false, false), "archive.tar");
+        assert_eq!(display_name(".env", false, false), ".env");
+
+        let renamed = rename_item(&base.join("alpha.txt"), "gamma.txt").unwrap();
+        assert!(renamed.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

@@ -1,0 +1,2834 @@
+use crate::drives::{self, DriveInfo, StandardFolder, format_bytes_localized};
+use crate::fs_ops::{
+    self, ClipboardOp, FileClipboard, FileItem, ItemProperties, format_timestamp,
+};
+use crate::indexer::IndexManager;
+use crate::search::{self, SearchQuery, SearchResponse, SearchTypeFilter};
+use crate::settings::{
+    AppSettings, Language, RowDensity, SearchScope, SortField, StartView, ThemeMode, ViewMode,
+};
+use crate::ui::icons;
+use crate::ui::theme::{Palette, apply_theme};
+use egui::{
+    Align, Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, Key, Layout,
+    RichText, ScrollArea, Sense, Stroke, TextEdit, Vec2,
+};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Location {
+    Home,
+    Folder(PathBuf),
+}
+
+#[derive(Debug, Clone)]
+struct TabState {
+    location: Location,
+    history: Vec<Location>,
+    history_idx: usize,
+    items: Vec<FileItem>,
+    selected: HashSet<PathBuf>,
+    search_query: String,
+    search_type: SearchTypeFilter,
+    search_response: Option<SearchResponse>,
+    last_search_key: String,
+    last_index_gen: u64,
+    last_dir_error: Option<String>,
+}
+
+impl TabState {
+    fn new(loc: Location) -> Self {
+        Self {
+            history: vec![loc.clone()],
+            history_idx: 0,
+            location: loc,
+            items: Vec::new(),
+            selected: HashSet::new(),
+            search_query: String::new(),
+            search_type: SearchTypeFilter::All,
+            search_response: None,
+            last_search_key: String::new(),
+            last_index_gen: 0,
+            last_dir_error: None,
+        }
+    }
+
+    fn title(&self, is_ru: bool) -> String {
+        match &self.location {
+            Location::Home => {
+                if is_ru {
+                    String::from("Главная")
+                } else {
+                    String::from("Home")
+                }
+            }
+            Location::Folder(p) => p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| p.to_string_lossy().to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ModalState {
+    None,
+    NewFolder { parent: PathBuf, name: String },
+    NewFile { parent: PathBuf, name: String },
+    Rename { target: PathBuf, new_name: String },
+    ConfirmDelete { paths: Vec<PathBuf>, permanent: bool },
+    Properties(ItemProperties),
+    Settings,
+}
+
+pub struct VektorApp {
+    settings: AppSettings,
+    index_mgr: IndexManager,
+    tabs: Vec<TabState>,
+    active_tab: usize,
+    drives: Vec<DriveInfo>,
+    standard_folders: Vec<StandardFolder>,
+    last_drive_refresh: Instant,
+    clipboard: Option<FileClipboard>,
+    editing_address: bool,
+    address_input: String,
+    focus_search_next: bool,
+    focus_address_next: bool,
+    modal: ModalState,
+    new_root_input: String,
+    status_notice: Option<(String, bool, Instant)>,
+    fonts_configured: bool,
+}
+
+impl VektorApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<PathBuf>) -> Self {
+        configure_fonts(&cc.egui_ctx);
+        let settings = AppSettings::load();
+        apply_theme(&cc.egui_ctx, settings.theme);
+
+        let start_loc = if let Some(p) = initial_path {
+            if p.is_dir() {
+                Location::Folder(p)
+            } else {
+                Location::Home
+            }
+        } else {
+            match &settings.start_view {
+                StartView::Home => Location::Home,
+                StartView::LastFolder => settings
+                    .last_folder
+                    .clone()
+                    .filter(|p| p.is_dir())
+                    .map(Location::Folder)
+                    .unwrap_or(Location::Home),
+                StartView::Custom(p) => {
+                    if p.is_dir() {
+                        Location::Folder(p.clone())
+                    } else {
+                        Location::Home
+                    }
+                }
+            }
+        };
+
+        let index_mgr = IndexManager::new(settings.indexed_roots.clone());
+        let mut first_tab = TabState::new(start_loc);
+        reload_tab_dir(&mut first_tab, &settings);
+
+        let address_input = match &first_tab.location {
+            Location::Home => String::new(),
+            Location::Folder(p) => p.to_string_lossy().to_string(),
+        };
+
+        Self {
+            settings,
+            index_mgr,
+            tabs: vec![first_tab],
+            active_tab: 0,
+            drives: drives::list_drives(),
+            standard_folders: drives::standard_folders(),
+            last_drive_refresh: Instant::now(),
+            clipboard: None,
+            editing_address: false,
+            address_input,
+            focus_search_next: false,
+            focus_address_next: false,
+            modal: ModalState::None,
+            new_root_input: String::new(),
+            status_notice: None,
+            fonts_configured: true,
+        }
+    }
+
+    fn is_ru(&self) -> bool {
+        self.settings.language == Language::Ru
+    }
+
+    fn t<'a>(&self, ru: &'a str, en: &'a str) -> &'a str {
+        if self.is_ru() { ru } else { en }
+    }
+
+    fn set_notice(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.status_notice = Some((msg.into(), is_error, Instant::now()));
+    }
+
+    fn save_settings(&mut self) {
+        if let Err(e) = self.settings.save() {
+            self.set_notice(e, true);
+        }
+    }
+
+    fn navigate_to(&mut self, loc: Location) {
+        let idx = self.active_tab;
+        let tab = &mut self.tabs[idx];
+        if tab.location != loc {
+            tab.history.truncate(tab.history_idx + 1);
+            tab.history.push(loc.clone());
+            tab.history_idx = tab.history.len() - 1;
+            tab.location = loc.clone();
+        }
+        tab.selected.clear();
+        tab.search_query.clear();
+        tab.search_response = None;
+        tab.last_search_key.clear();
+        self.editing_address = false;
+        self.address_input = match &loc {
+            Location::Home => String::new(),
+            Location::Folder(p) => p.to_string_lossy().to_string(),
+        };
+        if let Location::Folder(ref p) = loc {
+            self.settings.last_folder = Some(p.clone());
+            let _ = self.settings.save();
+        }
+        reload_tab_dir(&mut self.tabs[idx], &self.settings);
+    }
+
+    fn navigate_and_select(&mut self, dir: PathBuf, select_target: PathBuf) {
+        self.navigate_to(Location::Folder(dir));
+        let tab = &mut self.tabs[self.active_tab];
+        tab.selected.clear();
+        tab.selected.insert(select_target);
+    }
+
+    fn go_back(&mut self) {
+        let tab = &mut self.tabs[self.active_tab];
+        if tab.history_idx > 0 {
+            tab.history_idx -= 1;
+            tab.location = tab.history[tab.history_idx].clone();
+            tab.selected.clear();
+            tab.search_query.clear();
+            tab.search_response = None;
+            self.address_input = match &tab.location {
+                Location::Home => String::new(),
+                Location::Folder(p) => p.to_string_lossy().to_string(),
+            };
+            reload_tab_dir(tab, &self.settings);
+        }
+    }
+
+    fn go_forward(&mut self) {
+        let tab = &mut self.tabs[self.active_tab];
+        if tab.history_idx + 1 < tab.history.len() {
+            tab.history_idx += 1;
+            tab.location = tab.history[tab.history_idx].clone();
+            tab.selected.clear();
+            tab.search_query.clear();
+            tab.search_response = None;
+            self.address_input = match &tab.location {
+                Location::Home => String::new(),
+                Location::Folder(p) => p.to_string_lossy().to_string(),
+            };
+            reload_tab_dir(tab, &self.settings);
+        }
+    }
+
+    fn go_up(&mut self) {
+        let next = match &self.tabs[self.active_tab].location {
+            Location::Home => None,
+            Location::Folder(p) => match p.parent() {
+                Some(parent) => Some(Location::Folder(parent.to_path_buf())),
+                None => Some(Location::Home),
+            },
+        };
+        if let Some(loc) = next {
+            self.navigate_to(loc);
+        }
+    }
+
+    fn open_new_tab(&mut self, loc: Location) {
+        let mut tab = TabState::new(loc.clone());
+        reload_tab_dir(&mut tab, &self.settings);
+        self.tabs.push(tab);
+        self.active_tab = self.tabs.len() - 1;
+        self.editing_address = false;
+        self.address_input = match &loc {
+            Location::Home => String::new(),
+            Location::Folder(p) => p.to_string_lossy().to_string(),
+        };
+    }
+
+    fn close_tab(&mut self, idx: usize) {
+        if self.tabs.len() <= 1 {
+            return;
+        }
+        self.tabs.remove(idx);
+        if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        }
+        let loc = &self.tabs[self.active_tab].location;
+        self.address_input = match loc {
+            Location::Home => String::new(),
+            Location::Folder(p) => p.to_string_lossy().to_string(),
+        };
+    }
+
+    fn refresh_active_tab(&mut self) {
+        self.drives = drives::list_drives();
+        let tab = &mut self.tabs[self.active_tab];
+        tab.last_search_key.clear();
+        reload_tab_dir(tab, &self.settings);
+    }
+
+    fn refresh_all_folder_tabs(&mut self) {
+        for tab in &mut self.tabs {
+            reload_tab_dir(tab, &self.settings);
+        }
+    }
+
+    fn active_folder_path(&self) -> Option<PathBuf> {
+        match &self.tabs[self.active_tab].location {
+            Location::Folder(p) => Some(p.clone()),
+            Location::Home => None,
+        }
+    }
+
+    fn active_selected_paths(&self) -> Vec<PathBuf> {
+        let tab = &self.tabs[self.active_tab];
+        tab.selected.iter().cloned().collect()
+    }
+
+    fn copy_selected(&mut self, op: ClipboardOp) {
+        let paths = self.active_selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        let count = paths.len();
+        self.clipboard = Some(FileClipboard { op, paths });
+        let msg = match (op, self.is_ru()) {
+            (ClipboardOp::Copy, true) => format!("Скопировано объектов: {count}"),
+            (ClipboardOp::Copy, false) => format!("Copied {count} item(s)"),
+            (ClipboardOp::Cut, true) => format!("Вырезано объектов: {count}"),
+            (ClipboardOp::Cut, false) => format!("Cut {count} item(s)"),
+        };
+        self.set_notice(msg, false);
+    }
+
+    fn paste_into_active(&mut self) {
+        let Some(dest) = self.active_folder_path() else {
+            return;
+        };
+        let Some(clip) = self.clipboard.clone() else {
+            return;
+        };
+        match fs_ops::paste_items(&clip, &dest) {
+            Ok(created) => {
+                if clip.op == ClipboardOp::Cut {
+                    self.clipboard = None;
+                }
+                self.refresh_active_tab();
+                let tab = &mut self.tabs[self.active_tab];
+                tab.selected = created.iter().cloned().collect();
+                let msg = if self.is_ru() {
+                    format!("Вставлено объектов: {}", created.len())
+                } else {
+                    format!("Pasted {} item(s)", created.len())
+                };
+                self.set_notice(msg, false);
+            }
+            Err(e) => self.set_notice(e, true),
+        }
+    }
+
+    fn toggle_pin(&mut self, path: &Path) {
+        if let Some(pos) = self.settings.pinned_folders.iter().position(|p| p == path) {
+            self.settings.pinned_folders.remove(pos);
+        } else {
+            self.settings.pinned_folders.push(path.to_path_buf());
+        }
+        self.save_settings();
+    }
+
+    fn update_search_if_needed(&mut self) {
+        let current_gen = self.index_mgr.generation.load(Ordering::Relaxed);
+        let tab = &mut self.tabs[self.active_tab];
+        let trimmed = tab.search_query.trim();
+        if trimmed.is_empty() {
+            tab.search_response = None;
+            tab.last_search_key.clear();
+            return;
+        }
+
+        let scope_dir = match self.settings.search_scope {
+            SearchScope::AllIndexed => None,
+            SearchScope::CurrentFolder => match &tab.location {
+                Location::Folder(p) => Some(p.clone()),
+                Location::Home => None,
+            },
+        };
+        let include_hidden = if self.settings.search_include_hidden {
+            true
+        } else {
+            self.settings.show_hidden
+        };
+
+        let key = format!(
+            "{}|{}|{}|{:?}|{:?}",
+            trimmed,
+            include_hidden,
+            current_gen,
+            tab.search_type,
+            scope_dir.as_ref().map(|p| p.to_string_lossy().to_string())
+        );
+
+        if key == tab.last_search_key && tab.last_index_gen == current_gen {
+            return;
+        }
+
+        let query = SearchQuery {
+            raw: trimmed.to_string(),
+            include_hidden,
+            type_filter: tab.search_type,
+            scope_dir,
+            max_results: 500,
+        };
+
+        if let Ok(guard) = self.index_mgr.index.try_read() {
+            tab.search_response = Some(search::execute_search(&guard, &query));
+            tab.last_search_key = key;
+            tab.last_index_gen = current_gen;
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &Context) {
+        if !matches!(self.modal, ModalState::None) {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.modal = ModalState::None;
+            }
+            return;
+        }
+
+        let wants_kb = ctx.egui_wants_keyboard_input();
+
+        ctx.input(|i| {
+            let cmd = i.modifiers.command;
+            if cmd && i.key_pressed(Key::F) {
+                self.focus_search_next = true;
+            }
+            if cmd && i.key_pressed(Key::L) {
+                self.editing_address = true;
+                self.focus_address_next = true;
+            }
+            if cmd && i.key_pressed(Key::T) {
+                // Handled after closure via flag or direct? Defer safely.
+            }
+        });
+
+        let (cmd_t, cmd_w, cmd_h, cmd_r, cmd_c, cmd_x, cmd_v, cmd_shift_n, f2, f5, esc, backspace, del_shift, del_only) =
+            ctx.input(|i| {
+                let cmd = i.modifiers.command;
+                let shift = i.modifiers.shift;
+                (
+                    cmd && i.key_pressed(Key::T),
+                    cmd && i.key_pressed(Key::W),
+                    cmd && (i.key_pressed(Key::H) || i.key_pressed(Key::Period)),
+                    cmd && i.key_pressed(Key::R),
+                    !wants_kb && cmd && i.key_pressed(Key::C),
+                    !wants_kb && cmd && i.key_pressed(Key::X),
+                    !wants_kb && cmd && i.key_pressed(Key::V),
+                    cmd && shift && i.key_pressed(Key::N),
+                    !wants_kb && i.key_pressed(Key::F2),
+                    i.key_pressed(Key::F5),
+                    i.key_pressed(Key::Escape),
+                    !wants_kb && i.key_pressed(Key::Backspace),
+                    !wants_kb && shift && i.key_pressed(Key::Delete),
+                    !wants_kb && !shift && i.key_pressed(Key::Delete),
+                )
+            });
+
+        if cmd_t {
+            self.open_new_tab(Location::Home);
+        }
+        if cmd_w {
+            self.close_tab(self.active_tab);
+        }
+        if cmd_h {
+            self.settings.show_hidden = !self.settings.show_hidden;
+            self.save_settings();
+            self.refresh_all_folder_tabs();
+        }
+        if cmd_r || f5 {
+            self.refresh_active_tab();
+        }
+        if cmd_c {
+            self.copy_selected(ClipboardOp::Copy);
+        }
+        if cmd_x {
+            self.copy_selected(ClipboardOp::Cut);
+        }
+        if cmd_v {
+            self.paste_into_active();
+        }
+        if cmd_shift_n
+            && let Some(parent) = self.active_folder_path()
+        {
+            self.modal = ModalState::NewFolder {
+                parent,
+                name: String::from(self.t("Новая папка", "New Folder")),
+            };
+        }
+        if f2 {
+            let sel = self.active_selected_paths();
+            if sel.len() == 1 {
+                let target = sel[0].clone();
+                let new_name = target
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                self.modal = ModalState::Rename { target, new_name };
+            }
+        }
+        if esc {
+            if self.editing_address {
+                self.editing_address = false;
+            } else if !self.tabs[self.active_tab].search_query.is_empty() {
+                self.tabs[self.active_tab].search_query.clear();
+                self.tabs[self.active_tab].search_response = None;
+            }
+        }
+        if backspace {
+            self.go_up();
+        }
+        if del_shift {
+            let sel = self.active_selected_paths();
+            if !sel.is_empty() {
+                self.modal = ModalState::ConfirmDelete {
+                    paths: sel,
+                    permanent: true,
+                };
+            }
+        } else if del_only {
+            let sel = self.active_selected_paths();
+            if !sel.is_empty() {
+                self.modal = ModalState::ConfirmDelete {
+                    paths: sel,
+                    permanent: false,
+                };
+            }
+        }
+    }
+}
+
+impl eframe::App for VektorApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if !self.fonts_configured {
+            configure_fonts(&ctx);
+            self.fonts_configured = true;
+        }
+        let palette = apply_theme(&ctx, self.settings.theme);
+
+        if self.last_drive_refresh.elapsed() >= Duration::from_secs(5) {
+            self.drives = drives::list_drives();
+            self.last_drive_refresh = Instant::now();
+        }
+
+        if let Some((_, _, at)) = &self.status_notice
+            && at.elapsed() >= Duration::from_secs(4)
+        {
+            self.status_notice = None;
+        }
+
+        self.handle_shortcuts(&ctx);
+        self.update_search_if_needed();
+
+        if self.index_mgr.is_scanning.load(Ordering::Relaxed) {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+
+        self.render_top_panels(ui, &palette);
+        self.render_status_bar(ui, &palette);
+        self.render_sidebar(ui, &palette);
+        self.render_main_content(ui, &palette);
+        self.render_modals(&ctx, &palette);
+    }
+}
+
+impl VektorApp {
+    fn render_top_panels(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        // 1. Tab bar
+        egui::Panel::top("tab_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(p.sidebar_bg)
+                    .inner_margin(egui::Margin::symmetric(8, 6)),
+            )
+            .show(ui, |ui| {
+                let panel_rect = ui.max_rect();
+                ui.horizontal(|ui| {
+                    let is_ru = self.is_ru();
+                    let tab_count = self.tabs.len();
+                    let mut switch_to = None;
+                    let mut close_idx = None;
+
+                    for i in 0..tab_count {
+                        let is_active = i == self.active_tab;
+                        let title = self.tabs[i].title(is_ru);
+                        let bg = if is_active { p.window_bg } else { Color32::TRANSPARENT };
+                        let border_col = if is_active { p.border } else { Color32::TRANSPARENT };
+
+                        egui::Frame::new()
+                            .fill(bg)
+                            .corner_radius(CornerRadius::same(4))
+                            .stroke(Stroke::new(1.0, border_col))
+                            .inner_margin(egui::Margin::symmetric(10, 4))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let lbl = ui.add(
+                                        egui::Button::new(
+                                            RichText::new(title).size(12.5).color(p.text_primary),
+                                        )
+                                        .frame(false),
+                                    );
+                                    if lbl.clicked() {
+                                        switch_to = Some(i);
+                                    }
+                                    if tab_count > 1 {
+                                        let x_btn = ui.add(
+                                            egui::Button::new(
+                                                RichText::new("x")
+                                                    .size(11.5)
+                                                    .color(p.text_secondary),
+                                            )
+                                            .frame(false),
+                                        );
+                                        if x_btn.clicked() {
+                                            close_idx = Some(i);
+                                        }
+                                    }
+                                });
+                            });
+                    }
+
+                    if let Some(i) = switch_to {
+                        self.active_tab = i;
+                        self.editing_address = false;
+                        self.address_input = match &self.tabs[i].location {
+                            Location::Home => String::new(),
+                            Location::Folder(path) => path.to_string_lossy().to_string(),
+                        };
+                    }
+                    if let Some(i) = close_idx {
+                        self.close_tab(i);
+                    }
+
+                    if ui
+                        .button(RichText::new("+").size(13.5))
+                        .on_hover_text(self.t("Новая вкладка (Ctrl/Cmd+T)", "New tab (Ctrl/Cmd+T)"))
+                        .clicked()
+                    {
+                        self.open_new_tab(Location::Home);
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let settings_lbl = self.t("Настройки", "Settings");
+                        if ui.button(settings_lbl).clicked() {
+                            self.modal = ModalState::Settings;
+                        }
+                    });
+                });
+                let y = panel_rect.bottom() + 6.0;
+                ui.painter().hline(
+                    panel_rect.left() - 8.0..=panel_rect.right() + 8.0,
+                    y,
+                    Stroke::new(1.0, p.border),
+                );
+            });
+
+        // 2. Navigation & Search bar
+        egui::Panel::top("nav_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(p.toolbar_bg)
+                    .inner_margin(egui::Margin::symmetric(8, 6)),
+            )
+            .show(ui, |ui| {
+                let panel_rect = ui.max_rect();
+                ui.horizontal(|ui| {
+                    let can_back = self.tabs[self.active_tab].history_idx > 0;
+                    let can_fwd = self.tabs[self.active_tab].history_idx + 1
+                        < self.tabs[self.active_tab].history.len();
+                    let can_up = !matches!(self.tabs[self.active_tab].location, Location::Home);
+
+                    if icon_button(ui, p, can_back, self.t("Назад", "Back"), icons::draw_arrow_left) {
+                        self.go_back();
+                    }
+                    if icon_button(ui, p, can_fwd, self.t("Вперед", "Forward"), icons::draw_arrow_right) {
+                        self.go_forward();
+                    }
+                    if icon_button(
+                        ui,
+                        p,
+                        can_up,
+                        self.t("Вверх (Backspace)", "Up (Backspace)"),
+                        icons::draw_arrow_up,
+                    ) {
+                        self.go_up();
+                    }
+                    if icon_button(
+                        ui,
+                        p,
+                        true,
+                        self.t("Обновить (F5)", "Refresh (F5)"),
+                        icons::draw_refresh_icon,
+                    ) {
+                        self.refresh_active_tab();
+                    }
+
+                    // Address bar (takes middle space)
+                    let total_avail = ui.available_width();
+                    let search_area_w = (total_avail * 0.36).clamp(240.0, 420.0);
+                    let addr_w = (total_avail - search_area_w - 16.0).max(180.0);
+
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(addr_w, 26.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            self.render_address_bar(ui, p, addr_w);
+                        },
+                    );
+
+                    // Search box + Scope + Type filter
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let scope_lbl = match (self.settings.search_scope, self.is_ru()) {
+                            (SearchScope::AllIndexed, true) => "Везде",
+                            (SearchScope::AllIndexed, false) => "All",
+                            (SearchScope::CurrentFolder, true) => "В папке",
+                            (SearchScope::CurrentFolder, false) => "Folder",
+                        };
+                        if ui
+                            .button(scope_lbl)
+                            .on_hover_text(self.t(
+                                "Область поиска: все диски или текущая папка",
+                                "Search scope: all indexed drives or current folder",
+                            ))
+                            .clicked()
+                        {
+                            self.settings.search_scope = match self.settings.search_scope {
+                                SearchScope::AllIndexed => SearchScope::CurrentFolder,
+                                SearchScope::CurrentFolder => SearchScope::AllIndexed,
+                            };
+                            self.save_settings();
+                            self.tabs[self.active_tab].last_search_key.clear();
+                        }
+
+                        let type_lbl = match (self.tabs[self.active_tab].search_type, self.is_ru()) {
+                            (SearchTypeFilter::All, true) => "Все",
+                            (SearchTypeFilter::All, false) => "All",
+                            (SearchTypeFilter::FilesOnly, true) => "Файлы",
+                            (SearchTypeFilter::FilesOnly, false) => "Files",
+                            (SearchTypeFilter::FoldersOnly, true) => "Папки",
+                            (SearchTypeFilter::FoldersOnly, false) => "Dirs",
+                        };
+                        if ui.button(type_lbl).clicked() {
+                            let tab = &mut self.tabs[self.active_tab];
+                            tab.search_type = match tab.search_type {
+                                SearchTypeFilter::All => SearchTypeFilter::FilesOnly,
+                                SearchTypeFilter::FilesOnly => SearchTypeFilter::FoldersOnly,
+                                SearchTypeFilter::FoldersOnly => SearchTypeFilter::All,
+                            };
+                            tab.last_search_key.clear();
+                        }
+
+                        if !self.tabs[self.active_tab].search_query.is_empty()
+                            && ui.button("x").clicked()
+                        {
+                            let tab = &mut self.tabs[self.active_tab];
+                            tab.search_query.clear();
+                            tab.search_response = None;
+                            tab.last_search_key.clear();
+                        }
+
+                        let hint = self.t("Поиск...", "Search...");
+                        let tip = self.t(
+                            "Поиск по имени (Ctrl/Cmd+F). ^имя — строгое начало, *.ext — маска",
+                            "Search by name (Ctrl/Cmd+F). ^name = starts with, *.ext = wildcard",
+                        );
+                        let search_w = ui.available_width().max(130.0);
+                        let resp = ui
+                            .add_sized(
+                                Vec2::new(search_w, 24.0),
+                                TextEdit::singleline(&mut self.tabs[self.active_tab].search_query)
+                                    .hint_text(hint),
+                            )
+                            .on_hover_text(tip);
+                        if self.focus_search_next {
+                            resp.request_focus();
+                            self.focus_search_next = false;
+                        }
+                    });
+                });
+                let y = panel_rect.bottom() + 6.0;
+                ui.painter().hline(
+                    panel_rect.left() - 8.0..=panel_rect.right() + 8.0,
+                    y,
+                    Stroke::new(1.0, p.border),
+                );
+            });
+
+        // 3. View & Actions bar (single clean non-wrapping row)
+        egui::Panel::top("action_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(p.window_bg)
+                    .inner_margin(egui::Margin::symmetric(8, 6)),
+            )
+            .show(ui, |ui| {
+                let panel_rect = ui.max_rect();
+                let is_ru = self.is_ru();
+                ui.horizontal(|ui| {
+                    let mut changed_view_opts = false;
+
+                    if ui
+                        .checkbox(
+                            &mut self.settings.show_hidden,
+                            if is_ru { "Скрытые" } else { "Hidden" },
+                        )
+                        .changed()
+                    {
+                        changed_view_opts = true;
+                    }
+                    if ui
+                        .checkbox(
+                            &mut self.settings.show_extensions,
+                            if is_ru { "Расширения" } else { "Extensions" },
+                        )
+                        .changed()
+                    {
+                        changed_view_opts = true;
+                    }
+                    if ui
+                        .checkbox(
+                            &mut self.settings.folders_first,
+                            if is_ru { "Папки сверху" } else { "Folders first" },
+                        )
+                        .changed()
+                    {
+                        changed_view_opts = true;
+                    }
+
+                    if changed_view_opts {
+                        self.save_settings();
+                        self.refresh_all_folder_tabs();
+                    }
+
+                    ui.separator();
+
+                    let is_list = self.settings.view_mode == ViewMode::List;
+                    if ui
+                        .selectable_label(is_list, if is_ru { "Список" } else { "List" })
+                        .clicked()
+                    {
+                        self.settings.view_mode = ViewMode::List;
+                        self.save_settings();
+                    }
+                    if ui
+                        .selectable_label(!is_list, if is_ru { "Плитка" } else { "Tiles" })
+                        .clicked()
+                    {
+                        self.settings.view_mode = ViewMode::Tiles;
+                        self.save_settings();
+                    }
+
+                    ui.separator();
+
+                    let sort_label = match (self.settings.sort_by, is_ru) {
+                        (SortField::Name, true) => "Имя",
+                        (SortField::Name, false) => "Name",
+                        (SortField::Size, true) => "Размер",
+                        (SortField::Size, false) => "Size",
+                        (SortField::Modified, true) => "Дата",
+                        (SortField::Modified, false) => "Date",
+                        (SortField::Kind, true) => "Тип",
+                        (SortField::Kind, false) => "Type",
+                    };
+                    let dir_mark = if self.settings.sort_asc { "^" } else { "v" };
+                    egui::ComboBox::from_id_salt("sort_combo")
+                        .selected_text(format!("{sort_label} {dir_mark}"))
+                        .width(90.0)
+                        .show_ui(ui, |ui| {
+                            for (field, ru_name, en_name) in [
+                                (SortField::Name, "Имя", "Name"),
+                                (SortField::Size, "Размер", "Size"),
+                                (SortField::Modified, "Дата", "Date"),
+                                (SortField::Kind, "Тип", "Type"),
+                            ] {
+                                let label = if is_ru { ru_name } else { en_name };
+                                if ui
+                                    .selectable_label(self.settings.sort_by == field, label)
+                                    .clicked()
+                                {
+                                    if self.settings.sort_by == field {
+                                        self.settings.sort_asc = !self.settings.sort_asc;
+                                    } else {
+                                        self.settings.sort_by = field;
+                                        self.settings.sort_asc = true;
+                                    }
+                                    self.save_settings();
+                                    self.refresh_all_folder_tabs();
+                                }
+                            }
+                        });
+
+                    if let Some(cur) = self.active_folder_path() {
+                        ui.separator();
+                        let has_sel = !self.tabs[self.active_tab].selected.is_empty();
+                        let has_clip = self.clipboard.is_some();
+
+                        if ui
+                            .button(if is_ru { "+ Папка" } else { "+ Folder" })
+                            .clicked()
+                        {
+                            self.modal = ModalState::NewFolder {
+                                parent: cur.clone(),
+                                name: String::from(if is_ru { "Новая папка" } else { "New Folder" }),
+                            };
+                        }
+                        if ui
+                            .button(if is_ru { "+ Файл" } else { "+ File" })
+                            .clicked()
+                        {
+                            self.modal = ModalState::NewFile {
+                                parent: cur.clone(),
+                                name: String::from("new_file.txt"),
+                            };
+                        }
+                        if has_sel {
+                            if ui.button(if is_ru { "Копировать" } else { "Copy" }).clicked() {
+                                self.copy_selected(ClipboardOp::Copy);
+                            }
+                            if ui.button(if is_ru { "Вырезать" } else { "Cut" }).clicked() {
+                                self.copy_selected(ClipboardOp::Cut);
+                            }
+                            if ui.button(if is_ru { "В корзину" } else { "Trash" }).clicked() {
+                                let paths = self.active_selected_paths();
+                                self.modal = ModalState::ConfirmDelete {
+                                    paths,
+                                    permanent: false,
+                                };
+                            }
+                        }
+                        if has_clip && ui.button(if is_ru { "Вставить" } else { "Paste" }).clicked() {
+                            self.paste_into_active();
+                        }
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button(if is_ru { "Терминал" } else { "Terminal" }).clicked()
+                                && let Err(e) = fs_ops::open_in_terminal(&cur)
+                            {
+                                self.set_notice(e, true);
+                            }
+                            let is_pinned = self.settings.pinned_folders.contains(&cur);
+                            let pin_lbl = if is_pinned {
+                                if is_ru { "Открепить" } else { "Unpin" }
+                            } else if is_ru {
+                                "В избранное"
+                            } else {
+                                "Pin"
+                            };
+                            if ui.button(pin_lbl).clicked() {
+                                self.toggle_pin(&cur);
+                            }
+                        });
+                    }
+                });
+                let y = panel_rect.bottom() + 6.0;
+                ui.painter().hline(
+                    panel_rect.left() - 8.0..=panel_rect.right() + 8.0,
+                    y,
+                    Stroke::new(1.0, p.border),
+                );
+            });
+    }
+
+    fn render_address_bar(&mut self, ui: &mut egui::Ui, p: &Palette, width: f32) {
+        if self.editing_address {
+            let hint = self.t("Введите путь...", "Enter path...").to_string();
+            let resp = ui.add_sized(
+                Vec2::new(width, 24.0),
+                TextEdit::singleline(&mut self.address_input).hint_text(hint),
+            );
+            if self.focus_address_next {
+                resp.request_focus();
+                self.focus_address_next = false;
+            }
+            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if enter {
+                let target = expand_tilde(&self.address_input.trim());
+                if target.is_dir() {
+                    self.navigate_to(Location::Folder(target));
+                } else if target.exists() {
+                    if let Some(parent) = target.parent() {
+                        self.navigate_and_select(parent.to_path_buf(), target);
+                    }
+                } else {
+                    self.set_notice(
+                        format!(
+                            "{}: {}",
+                            self.t("Путь не найден", "Path not found"),
+                            target.display()
+                        ),
+                        true,
+                    );
+                    self.editing_address = false;
+                }
+            } else if resp.lost_focus() {
+                self.editing_address = false;
+            }
+            return;
+        }
+
+        let box_rect = egui::Frame::new()
+            .fill(p.window_bg)
+            .corner_radius(CornerRadius::same(4))
+            .stroke(Stroke::new(1.0, p.border))
+            .inner_margin(egui::Margin::symmetric(6, 2))
+            .show(ui, |ui| {
+                ui.set_min_width((width - 14.0).max(80.0));
+                ui.set_min_height(20.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    match self.tabs[self.active_tab].location.clone() {
+                        Location::Home => {
+                            ui.label(
+                                RichText::new(self.t("Главная", "Home"))
+                                    .size(12.5)
+                                    .color(p.text_primary),
+                            );
+                        }
+                        Location::Folder(path) => {
+                            let mut accum = PathBuf::new();
+                            let comps: Vec<_> = path.components().collect();
+                            for (idx, comp) in comps.iter().enumerate() {
+                                accum.push(comp.as_os_str());
+                                let label = comp.as_os_str().to_string_lossy().to_string();
+                                let label = if label.is_empty() { "/" } else { &label };
+                                if idx > 0 {
+                                    ui.label(
+                                        RichText::new(">")
+                                            .size(11.0)
+                                            .color(p.text_secondary),
+                                    );
+                                }
+                                let target = accum.clone();
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(label).size(12.5).color(p.text_primary),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    self.navigate_to(Location::Folder(target));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(self.t("Путь", "Edit"))
+                                        .size(11.0)
+                                        .color(p.text_secondary),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text(self.t("Ввести путь (Ctrl/Cmd+L)", "Edit path"))
+                            .clicked()
+                        {
+                            self.editing_address = true;
+                            self.focus_address_next = true;
+                        }
+                    });
+                });
+            });
+
+        if box_rect.response.interact(Sense::click()).double_clicked() {
+            self.editing_address = true;
+            self.focus_address_next = true;
+        }
+    }
+
+    fn render_sidebar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        egui::Panel::left("sidebar")
+            .default_size(216.0)
+            .min_size(176.0)
+            .max_size(300.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.sidebar_bg)
+                    .inner_margin(egui::Margin::symmetric(8, 12)),
+            )
+            .show(ui, |ui| {
+                let panel_rect = ui.max_rect();
+                ScrollArea::vertical().show(ui, |ui| {
+                    // Home item
+                    let is_home = matches!(self.tabs[self.active_tab].location, Location::Home)
+                        && self.tabs[self.active_tab].search_query.is_empty();
+                    if sidebar_row(
+                        ui,
+                        p,
+                        is_home,
+                        self.t("Главная", "Home"),
+                        |painter, rect| icons::draw_home_icon(painter, rect, p.accent),
+                    ) {
+                        self.navigate_to(Location::Home);
+                    }
+
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new(self.t("Избранное", "Pinned"))
+                            .size(11.5)
+                            .strong()
+                            .color(p.text_secondary),
+                    );
+                    ui.add_space(4.0);
+
+                    let pinned_clone = self.settings.pinned_folders.clone();
+                    let mut nav_target = None;
+                    let mut unpin_target = None;
+
+                    for pf in &pinned_clone {
+                        let name = pf
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| pf.to_string_lossy().to_string());
+                        let active = matches!(&self.tabs[self.active_tab].location, Location::Folder(cur) if cur == pf);
+
+                        let (rect, resp) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 24.0),
+                            Sense::click(),
+                        );
+                        if active || resp.hovered() {
+                            ui.painter().rect_filled(
+                                rect,
+                                CornerRadius::same(4),
+                                if active { p.selected_bg } else { p.card_hover },
+                            );
+                        }
+                        let icon_rect = egui::Rect::from_min_size(
+                            rect.min + Vec2::new(6.0, 4.0),
+                            Vec2::splat(16.0),
+                        );
+                        icons::draw_star_icon(ui.painter(), icon_rect, p.accent);
+                        ui.painter().text(
+                            rect.min + Vec2::new(28.0, 12.0),
+                            egui::Align2::LEFT_CENTER,
+                            &name,
+                            egui::FontId::proportional(13.0),
+                            p.text_primary,
+                        );
+                        if resp.clicked() {
+                            nav_target = Some(pf.clone());
+                        }
+                        resp.context_menu(|ui| {
+                            if ui.button(self.t("Убрать из избранного", "Unpin")).clicked() {
+                                unpin_target = Some(pf.clone());
+                                ui.close();
+                            }
+                        });
+                    }
+                    if let Some(t) = nav_target {
+                        self.navigate_to(Location::Folder(t));
+                    }
+                    if let Some(u) = unpin_target {
+                        self.toggle_pin(&u);
+                    }
+
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new(self.t("Папки", "Folders"))
+                            .size(11.5)
+                            .strong()
+                            .color(p.text_secondary),
+                    );
+                    ui.add_space(4.0);
+
+                    let std_folders = self.standard_folders.clone();
+                    for sf in std_folders {
+                        let title = match (sf.kind, self.is_ru()) {
+                            (drives::FolderKind::Home, true) => "Домашняя",
+                            (drives::FolderKind::Desktop, true) => "Рабочий стол",
+                            (drives::FolderKind::Downloads, true) => "Загрузки",
+                            (drives::FolderKind::Documents, true) => "Документы",
+                            (drives::FolderKind::Pictures, true) => "Фото",
+                            (drives::FolderKind::Videos, true) => "Видео",
+                            (drives::FolderKind::Music, true) => "Музыка",
+                            _ => sf.label,
+                        };
+                        let active = matches!(&self.tabs[self.active_tab].location, Location::Folder(cur) if cur == &sf.path);
+                        if sidebar_row(ui, p, active, title, |painter, rect| {
+                            icons::draw_standard_folder_icon(painter, rect, p, sf.kind);
+                        }) {
+                            self.navigate_to(Location::Folder(sf.path));
+                        }
+                    }
+
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new(self.t("Диски", "Drives"))
+                            .size(11.5)
+                            .strong()
+                            .color(p.text_secondary),
+                    );
+                    ui.add_space(4.0);
+
+                    let drives_clone = self.drives.clone();
+                    for d in drives_clone {
+                        let active = matches!(&self.tabs[self.active_tab].location, Location::Folder(cur) if cur == &d.mount_point);
+                        let frac = d.used_fraction();
+                        let (rect, resp) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 32.0),
+                            Sense::click(),
+                        );
+                        if active || resp.hovered() {
+                            ui.painter().rect_filled(
+                                rect,
+                                CornerRadius::same(4),
+                                if active { p.selected_bg } else { p.card_hover },
+                            );
+                        }
+                        let icon_rect = egui::Rect::from_min_size(
+                            rect.min + Vec2::new(6.0, 5.0),
+                            Vec2::splat(16.0),
+                        );
+                        icons::draw_drive_icon(ui.painter(), icon_rect, p, d.is_removable);
+                        ui.painter().text(
+                            rect.min + Vec2::new(28.0, 10.0),
+                            egui::Align2::LEFT_CENTER,
+                            &d.name,
+                            egui::FontId::proportional(12.5),
+                            p.text_primary,
+                        );
+                        // Mini capacity bar
+                        let bar_bg = egui::Rect::from_min_size(
+                            rect.min + Vec2::new(28.0, 22.0),
+                            Vec2::new((rect.width() - 36.0).max(40.0), 4.0),
+                        );
+                        ui.painter()
+                            .rect_filled(bar_bg, CornerRadius::same(2), p.drive_bar_bg);
+                        let mut bar_fill = bar_bg;
+                        bar_fill.set_width(bar_bg.width() * frac);
+                        let fill_col = if frac > 0.9 {
+                            p.drive_bar_warn
+                        } else {
+                            p.drive_bar_fill
+                        };
+                        ui.painter()
+                            .rect_filled(bar_fill, CornerRadius::same(2), fill_col);
+
+                        if resp.clicked() {
+                            self.navigate_to(Location::Folder(d.mount_point));
+                        }
+                    }
+                });
+                ui.painter().vline(
+                    panel_rect.right() + 8.0,
+                    panel_rect.top() - 12.0..=panel_rect.bottom() + 12.0,
+                    Stroke::new(1.0, p.border),
+                );
+            });
+    }
+
+    fn render_status_bar(&self, ui: &mut egui::Ui, p: &Palette) {
+        egui::Panel::bottom("status_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(p.sidebar_bg)
+                    .inner_margin(egui::Margin::symmetric(12, 4)),
+            )
+            .show(ui, |ui| {
+                let panel_rect = ui.max_rect();
+                ui.painter().hline(
+                    panel_rect.left() - 12.0..=panel_rect.right() + 12.0,
+                    panel_rect.top() - 4.0,
+                    Stroke::new(1.0, p.border),
+                );
+                ui.horizontal(|ui| {
+                    let is_ru = self.is_ru();
+                    let tab = &self.tabs[self.active_tab];
+                    let left_text = if let Some(ref resp) = tab.search_response {
+                        format!(
+                            "{}: {}",
+                            self.t("Найдено", "Found"),
+                            format_count(resp.total_matches)
+                        )
+                    } else if matches!(tab.location, Location::Home) {
+                        format!(
+                            "{}: {}",
+                            self.t("Дисков", "Drives"),
+                            self.drives.len()
+                        )
+                    } else {
+                        let sel_count = tab.selected.len();
+                        if sel_count > 0 {
+                            let sel_bytes: u64 = tab
+                                .items
+                                .iter()
+                                .filter(|it| tab.selected.contains(&it.path) && !it.is_dir)
+                                .map(|it| it.size)
+                                .sum();
+                            format!(
+                                "{}: {}, {}: {} ({})",
+                                self.t("Объектов", "Items"),
+                                format_count(tab.items.len()),
+                                self.t("выбрано", "selected"),
+                                sel_count,
+                                format_bytes_localized(sel_bytes, is_ru)
+                            )
+                        } else {
+                            format!(
+                                "{}: {}",
+                                self.t("Объектов", "Items"),
+                                format_count(tab.items.len())
+                            )
+                        }
+                    };
+                    ui.label(RichText::new(left_text).size(11.5).color(p.text_secondary));
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let scanning = self.index_mgr.is_scanning.load(Ordering::Relaxed);
+                        let index_txt = if scanning {
+                            let cnt = self.index_mgr.scanned_count.load(Ordering::Relaxed);
+                            format!("{}: {}...", self.t("Индексация", "Scanning"), format_count(cnt))
+                        } else {
+                            let cnt = self.index_mgr.total_count.load(Ordering::Relaxed);
+                            format!("{}: {}", self.t("Индекс", "Index"), format_count(cnt))
+                        };
+                        ui.label(RichText::new(index_txt).size(11.5).color(p.text_secondary));
+                    });
+                });
+            });
+    }
+
+    fn render_main_content(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(p.window_bg)
+                    .inner_margin(egui::Margin::symmetric(16, 16)),
+            )
+            .show(ui, |ui| {
+                // Notice banner if any
+                if let Some((msg, is_err, _)) = self.status_notice.clone() {
+                    let bg = if is_err {
+                        Color32::from_rgba_unmultiplied(p.danger.r(), p.danger.g(), p.danger.b(), 28)
+                    } else {
+                        p.selected_bg
+                    };
+                    let fg = if is_err { p.danger } else { p.text_primary };
+                    egui::Frame::new()
+                        .fill(bg)
+                        .corner_radius(CornerRadius::same(4))
+                        .stroke(Stroke::new(1.0, fg))
+                        .inner_margin(egui::Margin::symmetric(10, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(msg).color(fg).size(12.5));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.button("x").clicked() {
+                                        self.status_notice = None;
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(6.0);
+                }
+
+                let has_search = !self.tabs[self.active_tab].search_query.trim().is_empty();
+                if has_search {
+                    self.render_search_results(ui, p);
+                    return;
+                }
+
+                match self.tabs[self.active_tab].location.clone() {
+                    Location::Home => self.render_home_view(ui, p),
+                    Location::Folder(path) => self.render_folder_view(ui, p, &path),
+                }
+            });
+    }
+
+    fn render_home_view(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        ScrollArea::vertical().show(ui, |ui| {
+            ui.label(
+                RichText::new(self.t("Закрепленные папки", "Pinned Folders"))
+                    .size(14.5)
+                    .strong()
+                    .color(p.text_primary),
+            );
+            ui.add_space(12.0);
+
+            let pinned = self.settings.pinned_folders.clone();
+            let mut open_folder = None;
+            let mut open_tab_folder = None;
+            let mut unpin_folder = None;
+
+            if pinned.is_empty() {
+                ui.label(
+                    RichText::new(self.t(
+                        "Нет закрепленных папок.",
+                        "No pinned folders.",
+                    ))
+                    .color(p.text_secondary),
+                );
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::splat(12.0);
+                    for pf in &pinned {
+                        let name = pf
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| pf.to_string_lossy().to_string());
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(152.0, 80.0), Sense::click());
+                        let bg = if resp.hovered() { p.card_hover } else { p.card_bg };
+                        ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+                        ui.painter().rect_stroke(
+                            rect,
+                            CornerRadius::same(6),
+                            Stroke::new(1.0, p.border),
+                            egui::StrokeKind::Inside,
+                        );
+                        let icon_rect = egui::Rect::from_min_size(
+                            rect.min + Vec2::new(16.0, 12.0),
+                            Vec2::splat(32.0),
+                        );
+                        icons::draw_folder_icon(ui.painter(), icon_rect, p, false);
+                        ui.painter().text(
+                            rect.min + Vec2::new(16.0, 60.0),
+                            egui::Align2::LEFT_CENTER,
+                            truncate_text(&name, 18),
+                            egui::FontId::proportional(13.0),
+                            p.text_primary,
+                        );
+                        if resp.clicked() {
+                            open_folder = Some(pf.clone());
+                        }
+                        resp.context_menu(|ui| {
+                            if ui.button(self.t("Открыть в новой вкладке", "Open in new tab")).clicked() {
+                                open_tab_folder = Some(pf.clone());
+                                ui.close();
+                            }
+                            if ui.button(self.t("Открепить", "Unpin")).clicked() {
+                                unpin_folder = Some(pf.clone());
+                                ui.close();
+                            }
+                        });
+                    }
+                });
+            }
+
+            ui.add_space(24.0);
+            ui.label(
+                RichText::new(self.t("Диски", "Drives"))
+                    .size(14.5)
+                    .strong()
+                    .color(p.text_primary),
+            );
+            ui.add_space(12.0);
+
+            let drives_list = self.drives.clone();
+            let is_ru = self.is_ru();
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(12.0);
+                for d in &drives_list {
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(288.0, 76.0), Sense::click());
+                    let bg = if resp.hovered() { p.card_hover } else { p.card_bg };
+                    ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+                    ui.painter().rect_stroke(
+                        rect,
+                        CornerRadius::same(6),
+                        Stroke::new(1.0, p.border),
+                        egui::StrokeKind::Inside,
+                    );
+
+                    let icon_rect = egui::Rect::from_min_size(
+                        rect.min + Vec2::new(16.0, 16.0),
+                        Vec2::splat(36.0),
+                    );
+                    icons::draw_drive_icon(ui.painter(), icon_rect, p, d.is_removable);
+
+                    let title = if d.mount_point.to_string_lossy() == "/" {
+                        d.name.clone()
+                    } else {
+                        format!("{} ({})", d.name, d.mount_point.display())
+                    };
+                    ui.painter().text(
+                        rect.min + Vec2::new(64.0, 22.0),
+                        egui::Align2::LEFT_CENTER,
+                        truncate_text(&title, 28),
+                        egui::FontId::proportional(13.0),
+                        p.text_primary,
+                    );
+
+                    let bar_rect = egui::Rect::from_min_size(
+                        rect.min + Vec2::new(64.0, 36.0),
+                        Vec2::new(208.0, 6.0),
+                    );
+                    ui.painter()
+                        .rect_filled(bar_rect, CornerRadius::same(3), p.drive_bar_bg);
+                    let mut fill = bar_rect;
+                    fill.set_width(bar_rect.width() * d.used_fraction());
+                    let fill_col = if d.used_fraction() > 0.9 {
+                        p.drive_bar_warn
+                    } else {
+                        p.drive_bar_fill
+                    };
+                    ui.painter()
+                        .rect_filled(fill, CornerRadius::same(3), fill_col);
+
+                    let free_txt = if is_ru {
+                        format!(
+                            "{} свободно из {}",
+                            format_bytes_localized(d.available_bytes, true),
+                            format_bytes_localized(d.total_bytes, true),
+                        )
+                    } else {
+                        format!(
+                            "{} free of {}",
+                            format_bytes_localized(d.available_bytes, false),
+                            format_bytes_localized(d.total_bytes, false),
+                        )
+                    };
+                    ui.painter().text(
+                        rect.min + Vec2::new(64.0, 56.0),
+                        egui::Align2::LEFT_CENTER,
+                        free_txt,
+                        egui::FontId::proportional(11.5),
+                        p.text_secondary,
+                    );
+
+                    if resp.clicked() {
+                        open_folder = Some(d.mount_point.clone());
+                    }
+                    resp.context_menu(|ui| {
+                        if ui.button(self.t("Открыть в новой вкладке", "Open in new tab")).clicked() {
+                            open_tab_folder = Some(d.mount_point.clone());
+                            ui.close();
+                        }
+                    });
+                }
+            });
+
+            if let Some(target) = open_folder {
+                self.navigate_to(Location::Folder(target));
+            }
+            if let Some(target) = open_tab_folder {
+                self.open_new_tab(Location::Folder(target));
+            }
+            if let Some(target) = unpin_folder {
+                self.toggle_pin(&target);
+            }
+        });
+    }
+
+    fn render_folder_view(&mut self, ui: &mut egui::Ui, p: &Palette, dir: &Path) {
+        if let Some(err) = self.tabs[self.active_tab].last_dir_error.clone() {
+            ui.label(RichText::new(err).color(p.danger).size(13.5));
+            return;
+        }
+
+        let items = self.tabs[self.active_tab].items.clone();
+        if items.is_empty() {
+            ui.label(
+                RichText::new(self.t("Папка пуста", "Folder is empty"))
+                    .size(13.5)
+                    .color(p.text_secondary),
+            );
+            return;
+        }
+
+        let mut open_dir: Option<PathBuf> = None;
+        let mut open_file: Option<PathBuf> = None;
+        let mut open_new_tab: Option<PathBuf> = None;
+        let mut click_select: Option<(PathBuf, bool)> = None;
+        let mut modal_req: Option<ModalState> = None;
+        let mut copy_req: Option<(ClipboardOp, PathBuf)> = None;
+        let mut pin_req: Option<PathBuf> = None;
+        let mut copy_path_req: Option<PathBuf> = None;
+        let mut term_req: Option<PathBuf> = None;
+
+        match self.settings.view_mode {
+            ViewMode::List => {
+                // Header row
+                let avail_w = ui.available_width();
+                let name_w = (avail_w * 0.46).max(180.0);
+                let size_w = 95.0;
+                let date_w = 135.0;
+
+                ui.horizontal(|ui| {
+                    ui.add_space(32.0);
+                    ui.add_sized(
+                        Vec2::new(name_w - 32.0, 20.0),
+                        egui::Label::new(
+                            RichText::new(self.t("Имя", "Name"))
+                                .size(12.0)
+                                .strong()
+                                .color(p.text_secondary),
+                        ),
+                    );
+                    ui.add_sized(
+                        Vec2::new(size_w, 20.0),
+                        egui::Label::new(
+                            RichText::new(self.t("Размер", "Size"))
+                                .size(12.0)
+                                .strong()
+                                .color(p.text_secondary),
+                        ),
+                    );
+                    ui.add_sized(
+                        Vec2::new(date_w, 20.0),
+                        egui::Label::new(
+                            RichText::new(self.t("Изменен", "Modified"))
+                                .size(12.0)
+                                .strong()
+                                .color(p.text_secondary),
+                        ),
+                    );
+                    ui.label(
+                        RichText::new(self.t("Тип", "Type"))
+                            .size(12.0)
+                            .strong()
+                            .color(p.text_secondary),
+                    );
+                });
+                ui.separator();
+
+                let row_h = self.settings.row_density.row_height();
+                let total_rows = items.len();
+                let show_ext = self.settings.show_extensions;
+                let selected_set = self.tabs[self.active_tab].selected.clone();
+                let is_ru = self.is_ru();
+
+                ScrollArea::vertical().show_rows(ui, row_h, total_rows, |ui, row_range| {
+                    for idx in row_range {
+                        let it = &items[idx];
+                        let is_sel = selected_set.contains(&it.path);
+                        let (rect, resp) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), row_h),
+                            Sense::click(),
+                        );
+
+                        let bg = if is_sel {
+                            p.selected_bg
+                        } else if resp.hovered() {
+                            p.card_hover
+                        } else if idx % 2 == 1 {
+                            p.row_alt
+                        } else {
+                            p.window_bg
+                        };
+                        ui.painter().rect_filled(rect, CornerRadius::same(3), bg);
+
+                        let icon_sz = (row_h - 8.0).clamp(14.0, 22.0);
+                        let icon_rect = egui::Rect::from_min_size(
+                            Pos2_add(rect.min, Vec2::new(6.0, (row_h - icon_sz) * 0.5)),
+                            Vec2::splat(icon_sz),
+                        );
+                        if it.is_dir {
+                            icons::draw_folder_icon(ui.painter(), icon_rect, p, it.is_hidden);
+                        } else {
+                            icons::draw_file_icon(
+                                ui.painter(),
+                                icon_rect,
+                                p,
+                                &it.kind_label,
+                                it.is_hidden,
+                            );
+                        }
+
+                        let disp = fs_ops::display_name(&it.name, it.is_dir, show_ext);
+                        let name_col = if it.is_hidden {
+                            p.text_secondary
+                        } else {
+                            p.text_primary
+                        };
+                        let name_max_chars = ((name_w - 50.0) / 7.2).max(12.0) as usize;
+                        ui.painter().text(
+                            Pos2_add(rect.min, Vec2::new(32.0, row_h * 0.5)),
+                            egui::Align2::LEFT_CENTER,
+                            truncate_text(&disp, name_max_chars),
+                            egui::FontId::proportional(13.0),
+                            name_col,
+                        );
+
+                        if it.is_hidden {
+                            let badge_rect = egui::Rect::from_min_size(
+                                Pos2_add(rect.min, Vec2::new(name_w - 52.0, row_h * 0.5 - 8.0)),
+                                Vec2::new(44.0, 16.0),
+                            );
+                            ui.painter().rect_filled(
+                                badge_rect,
+                                CornerRadius::same(3),
+                                p.hidden_badge_bg,
+                            );
+                            ui.painter().text(
+                                badge_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                if is_ru { "скрыт" } else { "hidden" },
+                                egui::FontId::proportional(10.0),
+                                p.hidden_badge_fg,
+                            );
+                        }
+
+                        let size_str = if it.is_dir {
+                            String::from("-")
+                        } else {
+                            format_bytes_localized(it.size, is_ru)
+                        };
+                        ui.painter().text(
+                            Pos2_add(rect.min, Vec2::new(name_w + 4.0, row_h * 0.5)),
+                            egui::Align2::LEFT_CENTER,
+                            size_str,
+                            egui::FontId::proportional(12.0),
+                            p.text_secondary,
+                        );
+
+                        ui.painter().text(
+                            Pos2_add(rect.min, Vec2::new(name_w + size_w + 4.0, row_h * 0.5)),
+                            egui::Align2::LEFT_CENTER,
+                            format_timestamp(it.modified_secs),
+                            egui::FontId::proportional(12.0),
+                            p.text_secondary,
+                        );
+
+                        ui.painter().text(
+                            Pos2_add(
+                                rect.min,
+                                Vec2::new(name_w + size_w + date_w + 4.0, row_h * 0.5),
+                            ),
+                            egui::Align2::LEFT_CENTER,
+                            &it.kind_label,
+                            egui::FontId::proportional(12.0),
+                            p.text_secondary,
+                        );
+
+                        if resp.clicked() {
+                            let multi = ui.input(|i| i.modifiers.command);
+                            click_select = Some((it.path.clone(), multi));
+                        }
+                        if resp.double_clicked() {
+                            if it.is_dir {
+                                open_dir = Some(it.path.clone());
+                            } else {
+                                open_file = Some(it.path.clone());
+                            }
+                        }
+                        resp.context_menu(|ui| {
+                            if ui.button(if is_ru { "Открыть" } else { "Open" }).clicked() {
+                                if it.is_dir {
+                                    open_dir = Some(it.path.clone());
+                                } else {
+                                    open_file = Some(it.path.clone());
+                                }
+                                ui.close();
+                            }
+                            if it.is_dir
+                                && ui
+                                    .button(if is_ru {
+                                        "Открыть в новой вкладке"
+                                    } else {
+                                        "Open in new tab"
+                                    })
+                                    .clicked()
+                            {
+                                open_new_tab = Some(it.path.clone());
+                                ui.close();
+                            }
+                            if it.is_dir
+                                && ui
+                                    .button(if is_ru { "В избранное / Убрать" } else { "Pin / Unpin" })
+                                    .clicked()
+                            {
+                                pin_req = Some(it.path.clone());
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button(if is_ru { "Копировать" } else { "Copy" }).clicked() {
+                                copy_req = Some((ClipboardOp::Copy, it.path.clone()));
+                                ui.close();
+                            }
+                            if ui.button(if is_ru { "Вырезать" } else { "Cut" }).clicked() {
+                                copy_req = Some((ClipboardOp::Cut, it.path.clone()));
+                                ui.close();
+                            }
+                            if ui.button(if is_ru { "Копировать путь" } else { "Copy path" }).clicked() {
+                                copy_path_req = Some(it.path.clone());
+                                ui.close();
+                            }
+                            if ui.button(if is_ru { "Переименовать" } else { "Rename" }).clicked() {
+                                modal_req = Some(ModalState::Rename {
+                                    target: it.path.clone(),
+                                    new_name: it.name.clone(),
+                                });
+                                ui.close();
+                            }
+                            if ui.button(if is_ru { "Открыть в терминале" } else { "Open in terminal" }).clicked() {
+                                term_req = Some(it.path.clone());
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button(if is_ru { "В корзину" } else { "Move to trash" }).clicked() {
+                                modal_req = Some(ModalState::ConfirmDelete {
+                                    paths: vec![it.path.clone()],
+                                    permanent: false,
+                                });
+                                ui.close();
+                            }
+                            if ui.button(if is_ru { "Удалить навсегда" } else { "Delete permanently" }).clicked() {
+                                modal_req = Some(ModalState::ConfirmDelete {
+                                    paths: vec![it.path.clone()],
+                                    permanent: true,
+                                });
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button(if is_ru { "Свойства" } else { "Properties" }).clicked() {
+                                if let Ok(props) = fs_ops::inspect_properties(&it.path) {
+                                    modal_req = Some(ModalState::Properties(props));
+                                }
+                                ui.close();
+                            }
+                        });
+                    }
+                });
+            }
+            ViewMode::Tiles => {
+                let show_ext = self.settings.show_extensions;
+                let selected_set = self.tabs[self.active_tab].selected.clone();
+                let is_ru = self.is_ru();
+                ScrollArea::vertical().show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for it in &items {
+                            let is_sel = selected_set.contains(&it.path);
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(132.0, 96.0), Sense::click());
+                            let bg = if is_sel {
+                                p.selected_bg
+                            } else if resp.hovered() {
+                                p.card_hover
+                            } else {
+                                p.card_bg
+                            };
+                            ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+                            ui.painter().rect_stroke(
+                                rect,
+                                CornerRadius::same(6),
+                                Stroke::new(1.0, if is_sel { p.accent } else { p.border }),
+                                egui::StrokeKind::Inside,
+                            );
+
+                            let icon_rect = egui::Rect::from_center_size(
+                                Pos2_add(rect.min, Vec2::new(rect.width() * 0.5, 32.0)),
+                                Vec2::splat(38.0),
+                            );
+                            if it.is_dir {
+                                icons::draw_folder_icon(ui.painter(), icon_rect, p, it.is_hidden);
+                            } else {
+                                icons::draw_file_icon(
+                                    ui.painter(),
+                                    icon_rect,
+                                    p,
+                                    &it.kind_label,
+                                    it.is_hidden,
+                                );
+                            }
+
+                            let disp = fs_ops::display_name(&it.name, it.is_dir, show_ext);
+                            ui.painter().text(
+                                Pos2_add(rect.min, Vec2::new(rect.width() * 0.5, 68.0)),
+                                egui::Align2::CENTER_CENTER,
+                                truncate_text(&disp, 16),
+                                egui::FontId::proportional(12.0),
+                                if it.is_hidden { p.text_secondary } else { p.text_primary },
+                            );
+
+                            let sub = if it.is_dir {
+                                if it.is_hidden {
+                                    if is_ru { "Папка (скрыт)" } else { "Dir (hidden)" }.to_string()
+                                } else {
+                                    if is_ru { "Папка" } else { "Folder" }.to_string()
+                                }
+                            } else {
+                                format_bytes_localized(it.size, is_ru)
+                            };
+                            ui.painter().text(
+                                Pos2_add(rect.min, Vec2::new(rect.width() * 0.5, 84.0)),
+                                egui::Align2::CENTER_CENTER,
+                                sub,
+                                egui::FontId::proportional(10.5),
+                                p.text_secondary,
+                            );
+
+                            if resp.clicked() {
+                                let multi = ui.input(|i| i.modifiers.command);
+                                click_select = Some((it.path.clone(), multi));
+                            }
+                            if resp.double_clicked() {
+                                if it.is_dir {
+                                    open_dir = Some(it.path.clone());
+                                } else {
+                                    open_file = Some(it.path.clone());
+                                }
+                            }
+                            resp.context_menu(|ui| {
+                                if ui.button(if is_ru { "Открыть" } else { "Open" }).clicked() {
+                                    if it.is_dir {
+                                        open_dir = Some(it.path.clone());
+                                    } else {
+                                        open_file = Some(it.path.clone());
+                                    }
+                                    ui.close();
+                                }
+                                if ui.button(if is_ru { "Копировать" } else { "Copy" }).clicked() {
+                                    copy_req = Some((ClipboardOp::Copy, it.path.clone()));
+                                    ui.close();
+                                }
+                                if ui.button(if is_ru { "Переименовать" } else { "Rename" }).clicked() {
+                                    modal_req = Some(ModalState::Rename {
+                                        target: it.path.clone(),
+                                        new_name: it.name.clone(),
+                                    });
+                                    ui.close();
+                                }
+                                if ui.button(if is_ru { "В корзину" } else { "Trash" }).clicked() {
+                                    modal_req = Some(ModalState::ConfirmDelete {
+                                        paths: vec![it.path.clone()],
+                                        permanent: false,
+                                    });
+                                    ui.close();
+                                }
+                                if ui.button(if is_ru { "Свойства" } else { "Properties" }).clicked() {
+                                    if let Ok(props) = fs_ops::inspect_properties(&it.path) {
+                                        modal_req = Some(ModalState::Properties(props));
+                                    }
+                                    ui.close();
+                                }
+                            });
+                        }
+                    });
+                });
+            }
+        }
+
+        // Empty-space context menu helper
+        let _ = dir;
+
+        if let Some((path, multi)) = click_select {
+            let tab = &mut self.tabs[self.active_tab];
+            if multi {
+                if !tab.selected.remove(&path) {
+                    tab.selected.insert(path);
+                }
+            } else {
+                tab.selected.clear();
+                tab.selected.insert(path);
+            }
+        }
+        if let Some(d) = open_dir {
+            self.navigate_to(Location::Folder(d));
+        }
+        if let Some(f) = open_file
+            && let Err(e) = fs_ops::open_with_system(&f)
+        {
+            self.set_notice(e, true);
+        }
+        if let Some(d) = open_new_tab {
+            self.open_new_tab(Location::Folder(d));
+        }
+        if let Some((op, path)) = copy_req {
+            let tab = &mut self.tabs[self.active_tab];
+            if !tab.selected.contains(&path) {
+                tab.selected.clear();
+                tab.selected.insert(path);
+            }
+            self.copy_selected(op);
+        }
+        if let Some(p_target) = pin_req {
+            self.toggle_pin(&p_target);
+        }
+        if let Some(cp) = copy_path_req {
+            ui.ctx().copy_text(cp.to_string_lossy().to_string());
+            self.set_notice(self.t("Путь скопирован", "Path copied"), false);
+        }
+        if let Some(t) = term_req
+            && let Err(e) = fs_ops::open_in_terminal(&t)
+        {
+            self.set_notice(e, true);
+        }
+        if let Some(m) = modal_req {
+            self.modal = m;
+        }
+    }
+
+    fn render_search_results(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let Some(resp) = self.tabs[self.active_tab].search_response.clone() else {
+            ui.label(
+                RichText::new(self.t("Выполняется поиск...", "Searching..."))
+                    .color(p.text_secondary),
+            );
+            return;
+        };
+
+        let is_ru = self.is_ru();
+        ui.horizontal(|ui| {
+            let header = if resp.total_matches > resp.hits.len() {
+                if is_ru {
+                    format!(
+                        "Найдено: {} (показано {})",
+                        format_count(resp.total_matches),
+                        resp.hits.len()
+                    )
+                } else {
+                    format!(
+                        "Found: {} (showing {})",
+                        format_count(resp.total_matches),
+                        resp.hits.len()
+                    )
+                }
+            } else {
+                format!(
+                    "{}: {}",
+                    if is_ru { "Найдено" } else { "Found" },
+                    format_count(resp.total_matches)
+                )
+            };
+            ui.label(RichText::new(header).size(13.0).strong().color(p.text_primary));
+        });
+        ui.add_space(4.0);
+        ui.separator();
+
+        if resp.hits.is_empty() {
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new(self.t(
+                    "Ничего не найдено по этому имени.",
+                    "No files or folders match this name.",
+                ))
+                .size(14.0)
+                .color(p.text_secondary),
+            );
+            return;
+        }
+
+        let avail_w = ui.available_width();
+        let name_w = (avail_w * 0.28).max(160.0);
+        let path_w = (avail_w * 0.44).max(200.0);
+        let size_w = 90.0;
+
+        ui.horizontal(|ui| {
+            ui.add_space(32.0);
+            ui.add_sized(
+                Vec2::new(name_w - 32.0, 20.0),
+                egui::Label::new(
+                    RichText::new(self.t("Имя", "Name"))
+                        .size(12.0)
+                        .strong()
+                        .color(p.text_secondary),
+                ),
+            );
+            ui.add_sized(
+                Vec2::new(path_w, 20.0),
+                egui::Label::new(
+                    RichText::new(self.t("Расположение", "Location"))
+                        .size(12.0)
+                        .strong()
+                        .color(p.text_secondary),
+                ),
+            );
+            ui.add_sized(
+                Vec2::new(size_w, 20.0),
+                egui::Label::new(
+                    RichText::new(self.t("Размер", "Size"))
+                        .size(12.0)
+                        .strong()
+                        .color(p.text_secondary),
+                ),
+            );
+            ui.label(
+                RichText::new(self.t("Тип", "Type"))
+                    .size(12.0)
+                    .strong()
+                    .color(p.text_secondary),
+            );
+        });
+        ui.separator();
+
+        let row_h = self.settings.row_density.row_height();
+        let total = resp.hits.len();
+        let selected_set = self.tabs[self.active_tab].selected.clone();
+
+        let mut open_dir = None;
+        let mut open_file = None;
+        let mut reveal_parent: Option<(PathBuf, PathBuf)> = None;
+        let mut click_select: Option<PathBuf> = None;
+        let mut copy_path_req: Option<PathBuf> = None;
+        let mut modal_req: Option<ModalState> = None;
+
+        ScrollArea::vertical().show_rows(ui, row_h, total, |ui, range| {
+            for idx in range {
+                let hit = &resp.hits[idx];
+                let is_sel = selected_set.contains(&hit.full_path);
+                let (rect, item_resp) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), row_h),
+                    Sense::click(),
+                );
+                let bg = if is_sel {
+                    p.selected_bg
+                } else if item_resp.hovered() {
+                    p.card_hover
+                } else if idx % 2 == 1 {
+                    p.row_alt
+                } else {
+                    p.window_bg
+                };
+                ui.painter().rect_filled(rect, CornerRadius::same(3), bg);
+
+                let icon_sz = (row_h - 8.0).clamp(14.0, 22.0);
+                let icon_rect = egui::Rect::from_min_size(
+                    Pos2_add(rect.min, Vec2::new(6.0, (row_h - icon_sz) * 0.5)),
+                    Vec2::splat(icon_sz),
+                );
+                if hit.is_dir {
+                    icons::draw_folder_icon(ui.painter(), icon_rect, p, hit.is_hidden);
+                } else {
+                    icons::draw_file_icon(
+                        ui.painter(),
+                        icon_rect,
+                        p,
+                        &hit.kind_label,
+                        hit.is_hidden,
+                    );
+                }
+
+                let name_chars = ((name_w - 50.0) / 7.2).max(12.0) as usize;
+                ui.painter().text(
+                    Pos2_add(rect.min, Vec2::new(32.0, row_h * 0.5)),
+                    egui::Align2::LEFT_CENTER,
+                    truncate_text(&hit.name, name_chars),
+                    egui::FontId::proportional(13.0),
+                    if hit.is_hidden { p.text_secondary } else { p.text_primary },
+                );
+
+                if hit.is_hidden {
+                    let badge_rect = egui::Rect::from_min_size(
+                        Pos2_add(rect.min, Vec2::new(name_w - 50.0, row_h * 0.5 - 8.0)),
+                        Vec2::new(42.0, 16.0),
+                    );
+                    ui.painter()
+                        .rect_filled(badge_rect, CornerRadius::same(3), p.hidden_badge_bg);
+                    ui.painter().text(
+                        badge_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        if is_ru { "скрыт" } else { "hidden" },
+                        egui::FontId::proportional(10.0),
+                        p.hidden_badge_fg,
+                    );
+                }
+
+                let path_chars = ((path_w - 16.0) / 6.8).max(16.0) as usize;
+                ui.painter().text(
+                    Pos2_add(rect.min, Vec2::new(name_w + 4.0, row_h * 0.5)),
+                    egui::Align2::LEFT_CENTER,
+                    truncate_text(&hit.parent_path, path_chars),
+                    egui::FontId::proportional(12.0),
+                    p.text_secondary,
+                );
+
+                let size_str = if hit.is_dir {
+                    String::from("-")
+                } else {
+                    format_bytes_localized(hit.size, is_ru)
+                };
+                ui.painter().text(
+                    Pos2_add(rect.min, Vec2::new(name_w + path_w + 4.0, row_h * 0.5)),
+                    egui::Align2::LEFT_CENTER,
+                    size_str,
+                    egui::FontId::proportional(12.0),
+                    p.text_secondary,
+                );
+
+                ui.painter().text(
+                    Pos2_add(
+                        rect.min,
+                        Vec2::new(name_w + path_w + size_w + 4.0, row_h * 0.5),
+                    ),
+                    egui::Align2::LEFT_CENTER,
+                    &hit.kind_label,
+                    egui::FontId::proportional(12.0),
+                    p.text_secondary,
+                );
+
+                if item_resp.clicked() {
+                    click_select = Some(hit.full_path.clone());
+                }
+                if item_resp.double_clicked() {
+                    if hit.is_dir {
+                        open_dir = Some(hit.full_path.clone());
+                    } else {
+                        open_file = Some(hit.full_path.clone());
+                    }
+                }
+                item_resp.context_menu(|ui| {
+                    if ui.button(if is_ru { "Открыть" } else { "Open" }).clicked() {
+                        if hit.is_dir {
+                            open_dir = Some(hit.full_path.clone());
+                        } else {
+                            open_file = Some(hit.full_path.clone());
+                        }
+                        ui.close();
+                    }
+                    if ui
+                        .button(if is_ru {
+                            "Показать в папке"
+                        } else {
+                            "Reveal in folder"
+                        })
+                        .clicked()
+                    {
+                        reveal_parent =
+                            Some((PathBuf::from(&hit.parent_path), hit.full_path.clone()));
+                        ui.close();
+                    }
+                    if ui
+                        .button(if is_ru { "Копировать путь" } else { "Copy path" })
+                        .clicked()
+                    {
+                        copy_path_req = Some(hit.full_path.clone());
+                        ui.close();
+                    }
+                    if ui.button(if is_ru { "Свойства" } else { "Properties" }).clicked() {
+                        if let Ok(props) = fs_ops::inspect_properties(&hit.full_path) {
+                            modal_req = Some(ModalState::Properties(props));
+                        }
+                        ui.close();
+                    }
+                });
+            }
+        });
+
+        if let Some(p_sel) = click_select {
+            let tab = &mut self.tabs[self.active_tab];
+            tab.selected.clear();
+            tab.selected.insert(p_sel);
+        }
+        if let Some(d) = open_dir {
+            self.navigate_to(Location::Folder(d));
+        }
+        if let Some(f) = open_file
+            && let Err(e) = fs_ops::open_with_system(&f)
+        {
+            self.set_notice(e, true);
+        }
+        if let Some((parent, item)) = reveal_parent {
+            self.navigate_and_select(parent, item);
+        }
+        if let Some(cp) = copy_path_req {
+            ui.ctx().copy_text(cp.to_string_lossy().to_string());
+            self.set_notice(self.t("Путь скопирован", "Path copied"), false);
+        }
+        if let Some(m) = modal_req {
+            self.modal = m;
+        }
+    }
+
+    fn render_modals(&mut self, ctx: &Context, p: &Palette) {
+        let mut next_modal: Option<ModalState> = None;
+        let is_ru = self.is_ru();
+
+        match self.modal.clone() {
+            ModalState::None => {}
+            ModalState::NewFolder { parent, mut name } => {
+                egui::Window::new(if is_ru { "Новая папка" } else { "New Folder" })
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .show(ctx, |ui| {
+                        ui.label(format!(
+                            "{}: {}",
+                            if is_ru { "В папке" } else { "Parent" },
+                            parent.display()
+                        ));
+                        let resp = ui.text_edit_singleline(&mut name);
+                        resp.request_focus();
+                        let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                        ui.horizontal(|ui| {
+                            if ui.button(if is_ru { "Создать" } else { "Create" }).clicked() || enter {
+                                match fs_ops::create_folder(&parent, &name) {
+                                    Ok(created) => {
+                                        self.refresh_active_tab();
+                                        self.tabs[self.active_tab].selected.clear();
+                                        self.tabs[self.active_tab].selected.insert(created);
+                                        next_modal = Some(ModalState::None);
+                                    }
+                                    Err(e) => {
+                                        self.set_notice(e, true);
+                                        next_modal = Some(ModalState::None);
+                                    }
+                                }
+                            } else if ui.button(if is_ru { "Отмена" } else { "Cancel" }).clicked() {
+                                next_modal = Some(ModalState::None);
+                            } else {
+                                next_modal = Some(ModalState::NewFolder { parent, name });
+                            }
+                        });
+                    });
+            }
+            ModalState::NewFile { parent, mut name } => {
+                egui::Window::new(if is_ru { "Новый файл" } else { "New File" })
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .show(ctx, |ui| {
+                        let resp = ui.text_edit_singleline(&mut name);
+                        resp.request_focus();
+                        let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                        ui.horizontal(|ui| {
+                            if ui.button(if is_ru { "Создать" } else { "Create" }).clicked() || enter {
+                                match fs_ops::create_empty_file(&parent, &name) {
+                                    Ok(created) => {
+                                        self.refresh_active_tab();
+                                        self.tabs[self.active_tab].selected.clear();
+                                        self.tabs[self.active_tab].selected.insert(created);
+                                    }
+                                    Err(e) => self.set_notice(e, true),
+                                }
+                                next_modal = Some(ModalState::None);
+                            } else if ui.button(if is_ru { "Отмена" } else { "Cancel" }).clicked() {
+                                next_modal = Some(ModalState::None);
+                            } else {
+                                next_modal = Some(ModalState::NewFile { parent, name });
+                            }
+                        });
+                    });
+            }
+            ModalState::Rename {
+                target,
+                mut new_name,
+            } => {
+                egui::Window::new(if is_ru { "Переименовать" } else { "Rename" })
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .show(ctx, |ui| {
+                        let resp = ui.text_edit_singleline(&mut new_name);
+                        resp.request_focus();
+                        let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                        ui.horizontal(|ui| {
+                            if ui.button("OK").clicked() || enter {
+                                match fs_ops::rename_item(&target, &new_name) {
+                                    Ok(renamed) => {
+                                        self.refresh_active_tab();
+                                        self.tabs[self.active_tab].selected.clear();
+                                        self.tabs[self.active_tab].selected.insert(renamed);
+                                    }
+                                    Err(e) => self.set_notice(e, true),
+                                }
+                                next_modal = Some(ModalState::None);
+                            } else if ui.button(if is_ru { "Отмена" } else { "Cancel" }).clicked() {
+                                next_modal = Some(ModalState::None);
+                            } else {
+                                next_modal = Some(ModalState::Rename { target, new_name });
+                            }
+                        });
+                    });
+            }
+            ModalState::ConfirmDelete { paths, permanent } => {
+                let title = if permanent {
+                    if is_ru { "Удалить навсегда?" } else { "Delete permanently?" }
+                } else {
+                    if is_ru { "Переместить в корзину?" } else { "Move to trash?" }
+                };
+                egui::Window::new(title)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .show(ctx, |ui| {
+                        ui.label(format!(
+                            "{}: {}",
+                            if is_ru { "Объектов" } else { "Items" },
+                            paths.len()
+                        ));
+                        for path in paths.iter().take(5) {
+                            ui.label(
+                                RichText::new(path.to_string_lossy().to_string())
+                                    .size(11.5)
+                                    .color(p.text_secondary),
+                            );
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            let btn_lbl = if permanent {
+                                if is_ru { "Удалить" } else { "Delete" }
+                            } else {
+                                if is_ru { "В корзину" } else { "Trash" }
+                            };
+                            if ui
+                                .button(RichText::new(btn_lbl).color(p.danger))
+                                .clicked()
+                            {
+                                let res = if permanent {
+                                    fs_ops::delete_permanently(&paths)
+                                } else {
+                                    fs_ops::move_to_trash(&paths)
+                                };
+                                match res {
+                                    Ok(()) => self.refresh_active_tab(),
+                                    Err(e) => self.set_notice(e, true),
+                                }
+                                next_modal = Some(ModalState::None);
+                            } else if ui.button(if is_ru { "Отмена" } else { "Cancel" }).clicked() {
+                                next_modal = Some(ModalState::None);
+                            }
+                        });
+                    });
+            }
+            ModalState::Properties(props) => {
+                egui::Window::new(if is_ru { "Свойства" } else { "Properties" })
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .show(ctx, |ui| {
+                        egui::Grid::new("props_grid")
+                            .num_columns(2)
+                            .spacing([14.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label(if is_ru { "Имя:" } else { "Name:" });
+                                ui.label(&props.name);
+                                ui.end_row();
+
+                                ui.label(if is_ru { "Путь:" } else { "Path:" });
+                                ui.label(&props.full_path);
+                                ui.end_row();
+
+                                ui.label(if is_ru { "Тип:" } else { "Kind:" });
+                                ui.label(&props.kind);
+                                ui.end_row();
+
+                                ui.label(if is_ru { "Размер:" } else { "Size:" });
+                                ui.label(format!(
+                                    "{} ({} B)",
+                                    format_bytes_localized(props.size_bytes, is_ru),
+                                    props.size_bytes
+                                ));
+                                ui.end_row();
+
+                                ui.label(if is_ru { "Изменен:" } else { "Modified:" });
+                                ui.label(&props.modified_text);
+                                ui.end_row();
+
+                                ui.label(if is_ru { "Создан:" } else { "Created:" });
+                                ui.label(&props.created_text);
+                                ui.end_row();
+
+                                ui.label(if is_ru { "Скрытый:" } else { "Hidden:" });
+                                ui.label(if props.is_hidden {
+                                    if is_ru { "Да" } else { "Yes" }
+                                } else {
+                                    if is_ru { "Нет" } else { "No" }
+                                });
+                                ui.end_row();
+
+                                ui.label(if is_ru { "Права:" } else { "Permissions:" });
+                                ui.label(&props.permissions_text);
+                                ui.end_row();
+                            });
+                        ui.add_space(8.0);
+                        if ui.button(if is_ru { "Закрыть" } else { "Close" }).clicked() {
+                            next_modal = Some(ModalState::None);
+                        }
+                    });
+            }
+            ModalState::Settings => {
+                let mut open = true;
+                egui::Window::new(if is_ru { "Настройки Vektor" } else { "Vektor Settings" })
+                    .open(&mut open)
+                    .collapsible(false)
+                    .default_width(480.0)
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .show(ctx, |ui| {
+                        let mut changed = false;
+
+                        ui.label(RichText::new(if is_ru { "Внешний вид" } else { "Appearance" }).strong());
+                        ui.horizontal(|ui| {
+                            ui.label(if is_ru { "Язык:" } else { "Language:" });
+                            if ui
+                                .selectable_value(&mut self.settings.language, Language::Ru, "Русский")
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            if ui
+                                .selectable_value(&mut self.settings.language, Language::En, "English")
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(if is_ru { "Тема:" } else { "Theme:" });
+                            if ui
+                                .selectable_value(
+                                    &mut self.settings.theme,
+                                    ThemeMode::Light,
+                                    if is_ru { "Светлая" } else { "Light" },
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            if ui
+                                .selectable_value(
+                                    &mut self.settings.theme,
+                                    ThemeMode::Dark,
+                                    if is_ru { "Темная" } else { "Dark" },
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(if is_ru { "Плотность строк:" } else { "Row density:" });
+                            for (dens, ru_l, en_l) in [
+                                (RowDensity::Compact, "Компактно", "Compact"),
+                                (RowDensity::Normal, "Обычно", "Normal"),
+                                (RowDensity::Comfortable, "Крупно", "Comfortable"),
+                            ] {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.settings.row_density,
+                                        dens,
+                                        if is_ru { ru_l } else { en_l },
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                        });
+
+                        ui.separator();
+                        ui.label(RichText::new(if is_ru { "Файлы и поиск" } else { "Files & Search" }).strong());
+                        if ui
+                            .checkbox(
+                                &mut self.settings.show_hidden,
+                                if is_ru {
+                                    "Всегда показывать скрытые файлы и папки"
+                                } else {
+                                    "Always show hidden files and folders"
+                                },
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                            self.refresh_all_folder_tabs();
+                        }
+                        if ui
+                            .checkbox(
+                                &mut self.settings.search_include_hidden,
+                                if is_ru {
+                                    "Поиск проверяет скрытые файлы и папки даже если они скрыты в списке"
+                                } else {
+                                    "Search always checks hidden items"
+                                },
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .checkbox(
+                                &mut self.settings.show_extensions,
+                                if is_ru {
+                                    "Показывать расширения файлов"
+                                } else {
+                                    "Show file extensions"
+                                },
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .checkbox(
+                                &mut self.settings.folders_first,
+                                if is_ru {
+                                    "Папки всегда сверху"
+                                } else {
+                                    "Keep folders on top"
+                                },
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                            self.refresh_all_folder_tabs();
+                        }
+
+                        ui.horizontal(|ui| {
+                            ui.label(if is_ru { "При запуске открывать:" } else { "On startup open:" });
+                            if ui
+                                .selectable_label(
+                                    matches!(self.settings.start_view, StartView::Home),
+                                    if is_ru { "Главная" } else { "Home" },
+                                )
+                                .clicked()
+                            {
+                                self.settings.start_view = StartView::Home;
+                                changed = true;
+                            }
+                            if ui
+                                .selectable_label(
+                                    matches!(self.settings.start_view, StartView::LastFolder),
+                                    if is_ru { "Последнюю папку" } else { "Last folder" },
+                                )
+                                .clicked()
+                            {
+                                self.settings.start_view = StartView::LastFolder;
+                                changed = true;
+                            }
+                        });
+
+                        ui.separator();
+                        ui.label(RichText::new(if is_ru { "Индексируемые диски/папки" } else { "Indexed Roots" }).strong());
+                        let mut remove_idx = None;
+                        for (i, root) in self.settings.indexed_roots.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(root.to_string_lossy().to_string());
+                                if ui.button("x").clicked() {
+                                    remove_idx = Some(i);
+                                }
+                            });
+                        }
+                        if let Some(i) = remove_idx {
+                            self.settings.indexed_roots.remove(i);
+                            changed = true;
+                        }
+
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                TextEdit::singleline(&mut self.new_root_input)
+                                    .hint_text("/Volumes/SSD ..."),
+                            );
+                            if ui.button(if is_ru { "Добавить" } else { "Add" }).clicked() {
+                                let p = expand_tilde(self.new_root_input.trim());
+                                if p.exists() && !self.settings.indexed_roots.contains(&p) {
+                                    self.settings.indexed_roots.push(p);
+                                    self.new_root_input.clear();
+                                    changed = true;
+                                }
+                            }
+                            if ui
+                                .button(if is_ru {
+                                    "Переиндексировать сейчас"
+                                } else {
+                                    "Rebuild index now"
+                                })
+                                .clicked()
+                            {
+                                self.index_mgr
+                                    .trigger_rescan(self.settings.indexed_roots.clone());
+                            }
+                        });
+
+                        if changed {
+                            self.save_settings();
+                        }
+                    });
+                if !open {
+                    next_modal = Some(ModalState::None);
+                }
+            }
+        }
+
+        if let Some(m) = next_modal {
+            self.modal = m;
+        }
+    }
+}
+
+fn reload_tab_dir(tab: &mut TabState, settings: &AppSettings) {
+    match &tab.location {
+        Location::Home => {
+            tab.items.clear();
+            tab.last_dir_error = None;
+        }
+        Location::Folder(path) => {
+            match fs_ops::read_directory(
+                path,
+                settings.show_hidden,
+                settings.sort_by,
+                settings.sort_asc,
+                settings.folders_first,
+            ) {
+                Ok(items) => {
+                    tab.items = items;
+                    tab.last_dir_error = None;
+                }
+                Err(e) => {
+                    tab.items.clear();
+                    tab.last_dir_error = Some(e);
+                }
+            }
+        }
+    }
+}
+
+fn icon_button(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    enabled: bool,
+    tooltip: &str,
+    draw_fn: impl FnOnce(&egui::Painter, egui::Rect, Color32),
+) -> bool {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), sense);
+    if enabled && resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), p.card_hover);
+    }
+    let col = if enabled {
+        p.text_primary
+    } else {
+        Color32::from_rgba_unmultiplied(
+            p.text_secondary.r(),
+            p.text_secondary.g(),
+            p.text_secondary.b(),
+            100,
+        )
+    };
+    draw_fn(ui.painter(), rect.shrink(3.0), col);
+    let clicked = enabled && resp.clicked();
+    resp.on_hover_text(tooltip);
+    clicked
+}
+
+fn format_count(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, ch) in s.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            out.push(' ');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
+fn sidebar_row(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    active: bool,
+    label: &str,
+    draw_icon: impl FnOnce(&egui::Painter, egui::Rect),
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
+    if active || resp.hovered() {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(4),
+            if active { p.selected_bg } else { p.card_hover },
+        );
+    }
+    let icon_rect = egui::Rect::from_min_size(rect.min + Vec2::new(6.0, 4.0), Vec2::splat(16.0));
+    draw_icon(ui.painter(), icon_rect);
+    ui.painter().text(
+        rect.min + Vec2::new(28.0, 12.0),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(13.0),
+        p.text_primary,
+    );
+    resp.clicked()
+}
+
+fn expand_tilde(raw: &str) -> PathBuf {
+    if raw == "~"
+        && let Some(home) = dirs::home_dir()
+    {
+        return home;
+    }
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+fn truncate_text(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars || max_chars < 4 {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars - 3).collect();
+    out.push_str("...");
+    out
+}
+
+#[allow(non_snake_case)]
+#[inline]
+fn Pos2_add(p: egui::Pos2, v: Vec2) -> egui::Pos2 {
+    p + v
+}
+
+fn configure_fonts(ctx: &Context) {
+    let candidates: &[&str] = &[
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "C:\\Windows\\Fonts\\segoeui.ttf",
+        "C:\\Windows\\Fonts\\arial.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+    ];
+
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            let mut fonts = FontDefinitions::default();
+            fonts.font_data.insert(
+                "system_sans".to_owned(),
+                FontData::from_owned(bytes).into(),
+            );
+            fonts
+                .families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .insert(0, "system_sans".to_owned());
+            ctx.set_fonts(fonts);
+            return;
+        }
+    }
+}

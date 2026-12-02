@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Vektor
+Comment=Fast file manager with Assembly SIMD search
+Exec=vektor %f
+Terminal=false
+Type=Application
+Categories=System;FileManager;Utility;
+MimeType=inode/directory;
+StartupNotify=true

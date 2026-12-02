@@ -1,0 +1,622 @@
+use crate::fs_ops::{is_hidden_meta, system_time_to_secs};
+use crate::settings::index_cache_path;
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use rayon::prelude::*;
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
+
+const CACHE_MAGIC: &[u8; 8] = b"VKTRIDX1";
+const FLAG_DIR: u8 = 1 << 0;
+const FLAG_HIDDEN: u8 = 1 << 1;
+
+#[derive(Debug, Clone)]
+pub struct IndexedEntry {
+    pub name: Box<str>,
+    pub parent_id: u32,
+    pub flags: u8,
+    pub size: u64,
+    pub modified_secs: i64,
+}
+
+impl IndexedEntry {
+    #[inline]
+    pub fn is_dir(&self) -> bool {
+        (self.flags & FLAG_DIR) != 0
+    }
+
+    #[inline]
+    pub fn is_hidden(&self) -> bool {
+        (self.flags & FLAG_HIDDEN) != 0
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct FileIndex {
+    pub parents: Vec<Box<str>>,
+    pub parent_lookup: HashMap<Box<str>, u32>,
+    pub entries: Vec<IndexedEntry>,
+    pub last_scan_ms: u64,
+}
+
+impl FileIndex {
+    pub fn intern_parent(&mut self, parent_str: &str) -> u32 {
+        if let Some(&id) = self.parent_lookup.get(parent_str) {
+            return id;
+        }
+        let id = self.parents.len() as u32;
+        let owned: Box<str> = parent_str.into();
+        self.parents.push(owned.clone());
+        self.parent_lookup.insert(owned, id);
+        id
+    }
+
+    pub fn full_path(&self, entry: &IndexedEntry) -> PathBuf {
+        let parent = self
+            .parents
+            .get(entry.parent_id as usize)
+            .map(|s| s.as_ref())
+            .unwrap_or("");
+        if parent.is_empty() {
+            PathBuf::from(entry.name.as_ref())
+        } else {
+            Path::new(parent).join(entry.name.as_ref())
+        }
+    }
+
+    pub fn parent_path(&self, entry: &IndexedEntry) -> &str {
+        self.parents
+            .get(entry.parent_id as usize)
+            .map(|s| s.as_ref())
+            .unwrap_or("")
+    }
+
+    pub fn save_to_disk(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("Cache mkdir error: {e}"))?;
+        }
+        let tmp_path = path.with_extension("tmp");
+        let file = File::create(&tmp_path).map_err(|e| format!("Cache create error: {e}"))?;
+        let mut w = BufWriter::with_capacity(256 * 1024, file);
+
+        w.write_all(CACHE_MAGIC).map_err(|e| e.to_string())?;
+        w.write_all(&self.last_scan_ms.to_le_bytes())
+            .map_err(|e| e.to_string())?;
+
+        let parent_count = self.parents.len() as u32;
+        w.write_all(&parent_count.to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        for p in &self.parents {
+            let bytes = p.as_bytes();
+            let len = bytes.len() as u32;
+            w.write_all(&len.to_le_bytes()).map_err(|e| e.to_string())?;
+            w.write_all(bytes).map_err(|e| e.to_string())?;
+        }
+
+        let entry_count = self.entries.len() as u32;
+        w.write_all(&entry_count.to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        for e in &self.entries {
+            let nb = e.name.as_bytes();
+            let nlen = nb.len().min(u16::MAX as usize) as u16;
+            w.write_all(&nlen.to_le_bytes()).map_err(|err| err.to_string())?;
+            w.write_all(&nb[..nlen as usize])
+                .map_err(|err| err.to_string())?;
+            w.write_all(&e.parent_id.to_le_bytes())
+                .map_err(|err| err.to_string())?;
+            w.write_all(&[e.flags]).map_err(|err| err.to_string())?;
+            w.write_all(&e.size.to_le_bytes())
+                .map_err(|err| err.to_string())?;
+            w.write_all(&e.modified_secs.to_le_bytes())
+                .map_err(|err| err.to_string())?;
+        }
+
+        w.flush().map_err(|e| e.to_string())?;
+        drop(w);
+        fs::rename(&tmp_path, path).map_err(|e| format!("Cache rename error: {e}"))?;
+        Ok(())
+    }
+
+    pub fn load_from_disk(path: &Path) -> Result<Self, String> {
+        let file = File::open(path).map_err(|e| format!("Cache open error: {e}"))?;
+        let mut r = BufReader::with_capacity(256 * 1024, file);
+
+        let mut magic = [0u8; 8];
+        r.read_exact(&mut magic).map_err(|e| e.to_string())?;
+        if &magic != CACHE_MAGIC {
+            return Err(String::from("Invalid index cache header"));
+        }
+
+        let last_scan_ms = read_u64(&mut r)?;
+        let parent_count = read_u32(&mut r)? as usize;
+        let mut parents = Vec::with_capacity(parent_count);
+        let mut parent_lookup = HashMap::with_capacity(parent_count);
+
+        for idx in 0..parent_count {
+            let len = read_u32(&mut r)? as usize;
+            let mut buf = vec![0u8; len];
+            r.read_exact(&mut buf).map_err(|e| e.to_string())?;
+            let s: Box<str> = String::from_utf8_lossy(&buf).into_owned().into_boxed_str();
+            parent_lookup.insert(s.clone(), idx as u32);
+            parents.push(s);
+        }
+
+        let entry_count = read_u32(&mut r)? as usize;
+        let mut entries = Vec::with_capacity(entry_count);
+        for _ in 0..entry_count {
+            let nlen = read_u16(&mut r)? as usize;
+            let mut nbuf = vec![0u8; nlen];
+            r.read_exact(&mut nbuf).map_err(|e| e.to_string())?;
+            let name: Box<str> = String::from_utf8_lossy(&nbuf).into_owned().into_boxed_str();
+            let parent_id = read_u32(&mut r)?;
+            let mut fbuf = [0u8; 1];
+            r.read_exact(&mut fbuf).map_err(|e| e.to_string())?;
+            let size = read_u64(&mut r)?;
+            let modified_secs = read_i64(&mut r)?;
+
+            entries.push(IndexedEntry {
+                name,
+                parent_id,
+                flags: fbuf[0],
+                size,
+                modified_secs,
+            });
+        }
+
+        Ok(Self {
+            parents,
+            parent_lookup,
+            entries,
+            last_scan_ms,
+        })
+    }
+
+    pub fn upsert_path(&mut self, path: &Path) {
+        if should_skip_path(path) {
+            return;
+        }
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return;
+        };
+        let Some(name_os) = path.file_name() else {
+            return;
+        };
+        let name = name_os.to_string_lossy().to_string();
+        let parent_str = path
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let parent_id = self.intern_parent(&parent_str);
+        let is_dir = meta.is_dir();
+        let is_hidden = is_hidden_meta(&name, Some(&meta));
+        let mut flags = 0u8;
+        if is_dir {
+            flags |= FLAG_DIR;
+        }
+        if is_hidden {
+            flags |= FLAG_HIDDEN;
+        }
+        let size = if is_dir { 0 } else { meta.len() };
+        let modified_secs = system_time_to_secs(meta.modified().ok());
+
+        if let Some(existing) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.parent_id == parent_id && e.name.as_ref() == name)
+        {
+            existing.flags = flags;
+            existing.size = size;
+            existing.modified_secs = modified_secs;
+        } else {
+            self.entries.push(IndexedEntry {
+                name: name.into_boxed_str(),
+                parent_id,
+                flags,
+                size,
+                modified_secs,
+            });
+        }
+    }
+
+    pub fn remove_path(&mut self, path: &Path) {
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else {
+            return;
+        };
+        let parent_str = path
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if let Some(&pid) = self.parent_lookup.get(parent_str.as_str()) {
+            self.entries
+                .retain(|e| !(e.parent_id == pid && e.name.as_ref() == name));
+        }
+        let prefix_str = path.to_string_lossy().to_string();
+        let mut child_pids = Vec::new();
+        for (p, &id) in &self.parent_lookup {
+            if p.as_ref() == prefix_str || p.starts_with(&format!("{prefix_str}{}", std::path::MAIN_SEPARATOR)) {
+                child_pids.push(id);
+            }
+        }
+        if !child_pids.is_empty() {
+            self.entries.retain(|e| !child_pids.contains(&e.parent_id));
+        }
+    }
+}
+
+fn read_u16(r: &mut impl Read) -> Result<u16, String> {
+    let mut b = [0u8; 2];
+    r.read_exact(&mut b).map_err(|e| e.to_string())?;
+    Ok(u16::from_le_bytes(b))
+}
+
+fn read_u32(r: &mut impl Read) -> Result<u32, String> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b).map_err(|e| e.to_string())?;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn read_u64(r: &mut impl Read) -> Result<u64, String> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b).map_err(|e| e.to_string())?;
+    Ok(u64::from_le_bytes(b))
+}
+
+fn read_i64(r: &mut impl Read) -> Result<i64, String> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b).map_err(|e| e.to_string())?;
+    Ok(i64::from_le_bytes(b))
+}
+
+/// Skips OS pseudo/virtual/firmlink loop paths while keeping ALL real hidden folders.
+pub fn should_skip_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    #[cfg(target_os = "macos")]
+    {
+        const SKIP_PREFIXES: &[&str] = &[
+            "/dev",
+            "/net",
+            "/home",
+            "/System/Volumes",
+            "/.vol",
+            "/.Spotlight-V100",
+            "/.Trashes",
+            "/private/var/vm",
+        ];
+        for p in SKIP_PREFIXES {
+            if s == *p || s.starts_with(&format!("{p}/")) {
+                return true;
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        const SKIP_PREFIXES: &[&str] = &["/proc", "/sys", "/dev", "/run", "/snap"];
+        for p in SKIP_PREFIXES {
+            if s == *p || s.starts_with(&format!("{p}/")) {
+                return true;
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let lower = s.to_ascii_lowercase();
+        if lower.contains("\\$recycle.bin") || lower.contains("\\system volume information") {
+            return true;
+        }
+    }
+    let _ = s;
+    false
+}
+
+/// Manages the live in-memory file index, disk cache, background re-scans, and FS watcher.
+pub struct IndexManager {
+    pub index: Arc<RwLock<FileIndex>>,
+    pub is_scanning: Arc<AtomicBool>,
+    pub scanned_count: Arc<AtomicUsize>,
+    pub total_count: Arc<AtomicUsize>,
+    pub generation: Arc<AtomicU64>,
+    watcher: Arc<RwLock<Option<RecommendedWatcher>>>,
+}
+
+impl IndexManager {
+    pub fn new(roots: Vec<PathBuf>) -> Self {
+        let mgr = Self {
+            index: Arc::new(RwLock::new(FileIndex::default())),
+            is_scanning: Arc::new(AtomicBool::new(false)),
+            scanned_count: Arc::new(AtomicUsize::new(0)),
+            total_count: Arc::new(AtomicUsize::new(0)),
+            generation: Arc::new(AtomicU64::new(0)),
+            watcher: Arc::new(RwLock::new(None)),
+        };
+
+        let cache = index_cache_path();
+        if let Ok(loaded) = FileIndex::load_from_disk(&cache) {
+            mgr.total_count.store(loaded.entries.len(), Ordering::Relaxed);
+            if let Ok(mut guard) = mgr.index.write() {
+                *guard = loaded;
+            }
+            mgr.generation.fetch_add(1, Ordering::Relaxed);
+            mgr.start_watcher(&roots);
+        } else {
+            mgr.trigger_rescan(roots);
+        }
+
+        mgr
+    }
+
+    pub fn trigger_rescan(&self, roots: Vec<PathBuf>) {
+        if self
+            .is_scanning
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+
+        self.scanned_count.store(0, Ordering::Relaxed);
+        let index_arc = Arc::clone(&self.index);
+        let scanning_flag = Arc::clone(&self.is_scanning);
+        let scanned_counter = Arc::clone(&self.scanned_count);
+        let total_counter = Arc::clone(&self.total_count);
+        let gen_counter = Arc::clone(&self.generation);
+        let roots_for_watch = roots.clone();
+        let watcher_arc = Arc::clone(&self.watcher);
+
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let built = build_index_parallel(&roots, &scanned_counter);
+            let count = built.entries.len();
+            let mut built = built;
+            built.last_scan_ms = started.elapsed().as_millis() as u64;
+
+            let _ = built.save_to_disk(&index_cache_path());
+
+            if let Ok(mut guard) = index_arc.write() {
+                *guard = built;
+            }
+            total_counter.store(count, Ordering::Relaxed);
+            gen_counter.fetch_add(1, Ordering::Relaxed);
+            scanning_flag.store(false, Ordering::SeqCst);
+
+            install_watcher(&watcher_arc, &index_arc, &total_counter, &gen_counter, &roots_for_watch);
+        });
+    }
+
+    pub fn start_watcher(&self, roots: &[PathBuf]) {
+        install_watcher(
+            &self.watcher,
+            &self.index,
+            &self.total_count,
+            &self.generation,
+            roots,
+        );
+    }
+}
+
+fn install_watcher(
+    watcher_arc: &Arc<RwLock<Option<RecommendedWatcher>>>,
+    index_arc: &Arc<RwLock<FileIndex>>,
+    total_counter: &Arc<AtomicUsize>,
+    gen_counter: &Arc<AtomicU64>,
+    roots: &[PathBuf],
+) {
+    let idx_cb = Arc::clone(index_arc);
+    let tot_cb = Arc::clone(total_counter);
+    let gen_cb = Arc::clone(gen_counter);
+
+    let Ok(mut w) = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
+        let Ok(ev) = res else {
+            return;
+        };
+        if ev.paths.is_empty() {
+            return;
+        }
+        let Ok(mut guard) = idx_cb.write() else {
+            return;
+        };
+        match ev.kind {
+            EventKind::Create(_) => {
+                for p in &ev.paths {
+                    guard.upsert_path(p);
+                }
+            }
+            EventKind::Remove(_) => {
+                for p in &ev.paths {
+                    guard.remove_path(p);
+                }
+            }
+            EventKind::Modify(_) => {
+                for p in &ev.paths {
+                    if p.exists() {
+                        guard.upsert_path(p);
+                    } else {
+                        guard.remove_path(p);
+                    }
+                }
+            }
+            _ => return,
+        }
+        tot_cb.store(guard.entries.len(), Ordering::Relaxed);
+        gen_cb.fetch_add(1, Ordering::Relaxed);
+    }) else {
+        return;
+    };
+
+    for root in roots {
+        if root.exists() {
+            let _ = w.watch(root, RecursiveMode::Recursive);
+        }
+    }
+
+    if let Ok(mut guard) = watcher_arc.write() {
+        *guard = Some(w);
+    }
+}
+
+struct DirBatch {
+    parent_path: String,
+    items: Vec<(String, u8, u64, i64)>,
+    subdirs: Vec<PathBuf>,
+}
+
+/// Level-by-level parallel BFS directory scanner across all CPU cores.
+pub fn build_index_parallel(roots: &[PathBuf], scanned_counter: &AtomicUsize) -> FileIndex {
+    let mut index = FileIndex::default();
+    let mut frontier: Vec<PathBuf> = roots
+        .iter()
+        .filter(|p| p.exists() && !should_skip_path(p))
+        .cloned()
+        .collect();
+
+    // Index the root directories themselves if they have a filename.
+    for root in &frontier {
+        if let Some(name_os) = root.file_name() {
+            let name = name_os.to_string_lossy().to_string();
+            let parent_str = root
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let pid = index.intern_parent(&parent_str);
+            let meta = fs::symlink_metadata(root).ok();
+            let is_hidden = is_hidden_meta(&name, meta.as_ref());
+            let mut flags = FLAG_DIR;
+            if is_hidden {
+                flags |= FLAG_HIDDEN;
+            }
+            index.entries.push(IndexedEntry {
+                name: name.into_boxed_str(),
+                parent_id: pid,
+                flags,
+                size: 0,
+                modified_secs: system_time_to_secs(meta.and_then(|m| m.modified().ok())),
+            });
+        }
+    }
+
+    let mut depth = 0usize;
+    while !frontier.is_empty() && depth < 64 {
+        depth += 1;
+        let batches: Vec<DirBatch> = frontier
+            .par_iter()
+            .filter_map(|dir| {
+                if should_skip_path(dir) {
+                    return None;
+                }
+                let rd = fs::read_dir(dir).ok()?;
+                let parent_path = dir.to_string_lossy().to_string();
+                let mut items = Vec::new();
+                let mut subdirs = Vec::new();
+
+                for entry_res in rd {
+                    let Ok(entry) = entry_res else {
+                        continue;
+                    };
+                    let path = entry.path();
+                    if should_skip_path(&path) {
+                        continue;
+                    }
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    // Never follow directory symlinks during full-disk indexing to prevent cycles.
+                    let is_dir = ft.is_dir();
+                    // Avoid 1M+ per-file lstat() calls during bulk scan: dot-prefix detects
+                    // Unix hidden items directly; check OS hidden flags (UF_HIDDEN / Windows
+                    // attribute) on directories at shallow depths where OS hidden folders live.
+                    let is_hidden = if name.starts_with('.') {
+                        true
+                    } else if is_dir && depth <= 2 {
+                        let meta = fs::symlink_metadata(&path).ok();
+                        is_hidden_meta(&name, meta.as_ref())
+                    } else {
+                        false
+                    };
+                    let mut flags = 0u8;
+                    if is_dir {
+                        flags |= FLAG_DIR;
+                    }
+                    if is_hidden {
+                        flags |= FLAG_HIDDEN;
+                    }
+
+                    items.push((name, flags, 0, 0));
+                    if is_dir {
+                        subdirs.push(path);
+                    }
+                }
+                scanned_counter.fetch_add(items.len(), Ordering::Relaxed);
+                Some(DirBatch {
+                    parent_path,
+                    items,
+                    subdirs,
+                })
+            })
+            .collect();
+
+        let mut next_frontier = Vec::new();
+        for batch in batches {
+            if !batch.items.is_empty() {
+                let pid = index.intern_parent(&batch.parent_path);
+                index.entries.reserve(batch.items.len());
+                for (name, flags, size, modified_secs) in batch.items {
+                    index.entries.push(IndexedEntry {
+                        name: name.into_boxed_str(),
+                        parent_id: pid,
+                        flags,
+                        size,
+                        modified_secs,
+                    });
+                }
+            }
+            next_frontier.extend(batch.subdirs);
+        }
+        frontier = next_frontier;
+    }
+
+    index
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_cache_roundtrip_preserves_entries() {
+        let mut idx = FileIndex::default();
+        let pid1 = idx.intern_parent("/tmp/games");
+        let pid2 = idx.intern_parent("/tmp/.hidden_dir");
+        idx.entries.push(IndexedEntry {
+            name: "minecraft".into(),
+            parent_id: pid1,
+            flags: FLAG_DIR,
+            size: 0,
+            modified_secs: 1700000000,
+        });
+        idx.entries.push(IndexedEntry {
+            name: ".mineclitor".into(),
+            parent_id: pid2,
+            flags: FLAG_HIDDEN,
+            size: 4096,
+            modified_secs: 1700000123,
+        });
+        idx.last_scan_ms = 42;
+
+        let tmp = std::env::temp_dir().join("vektor_test_index.bin");
+        idx.save_to_disk(&tmp).expect("save cache");
+        let loaded = FileIndex::load_from_disk(&tmp).expect("load cache");
+        let _ = fs::remove_file(&tmp);
+
+        assert_eq!(loaded.last_scan_ms, 42);
+        assert_eq!(loaded.parents.len(), 2);
+        assert_eq!(loaded.entries.len(), 2);
+        assert_eq!(loaded.entries[0].name.as_ref(), "minecraft");
+        assert!(loaded.entries[0].is_dir());
+        assert_eq!(loaded.entries[1].name.as_ref(), ".mineclitor");
+        assert!(loaded.entries[1].is_hidden());
+    }
+}

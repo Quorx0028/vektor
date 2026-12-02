@@ -1,0 +1,16 @@
+Windows Registry Editor Version 5.00
+
+; Adds "Open in Vektor" to folder context menus on Windows.
+; Update the executable path below before importing if installed elsewhere.
+
+[HKEY_CURRENT_USER\Software\Classes\Directory\shell\Vektor]
+@="Open in Vektor"
+
+[HKEY_CURRENT_USER\Software\Classes\Directory\shell\Vektor\command]
+@="\"C:\\Program Files\\Vektor\\vektor.exe\" \"%1\""
+
+[HKEY_CURRENT_USER\Software\Classes\Directory\Background\shell\Vektor]
+@="Open in Vektor"
+
+[HKEY_CURRENT_USER\Software\Classes\Directory\Background\shell\Vektor\command]
+@="\"C:\\Program Files\\Vektor\\vektor.exe\" \"%V\""
