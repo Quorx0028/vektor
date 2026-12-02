@@ -437,27 +437,45 @@ impl VektorApp {
             }
         });
 
-        let (cmd_t, cmd_w, cmd_h, cmd_r, cmd_c, cmd_x, cmd_v, cmd_shift_n, f2, f5, esc, backspace, del_shift, del_only) =
-            ctx.input(|i| {
-                let cmd = i.modifiers.command;
-                let shift = i.modifiers.shift;
-                (
-                    cmd && i.key_pressed(Key::T),
-                    cmd && i.key_pressed(Key::W),
-                    cmd && (i.key_pressed(Key::H) || i.key_pressed(Key::Period)),
-                    cmd && i.key_pressed(Key::R),
-                    !wants_kb && cmd && i.key_pressed(Key::C),
-                    !wants_kb && cmd && i.key_pressed(Key::X),
-                    !wants_kb && cmd && i.key_pressed(Key::V),
-                    cmd && shift && i.key_pressed(Key::N),
-                    !wants_kb && i.key_pressed(Key::F2),
-                    i.key_pressed(Key::F5),
-                    i.key_pressed(Key::Escape),
-                    !wants_kb && i.key_pressed(Key::Backspace),
-                    !wants_kb && shift && i.key_pressed(Key::Delete),
-                    !wants_kb && !shift && i.key_pressed(Key::Delete),
-                )
-            });
+        let (
+            cmd_t,
+            cmd_w,
+            cmd_h,
+            cmd_r,
+            cmd_a,
+            cmd_c,
+            cmd_x,
+            cmd_v,
+            cmd_shift_n,
+            f2,
+            f5,
+            esc,
+            enter_open,
+            backspace,
+            del_shift,
+            del_only,
+        ) = ctx.input(|i| {
+            let cmd = i.modifiers.command;
+            let shift = i.modifiers.shift;
+            (
+                cmd && i.key_pressed(Key::T),
+                cmd && i.key_pressed(Key::W),
+                cmd && (i.key_pressed(Key::H) || i.key_pressed(Key::Period)),
+                cmd && i.key_pressed(Key::R),
+                !wants_kb && cmd && i.key_pressed(Key::A),
+                !wants_kb && cmd && i.key_pressed(Key::C),
+                !wants_kb && cmd && i.key_pressed(Key::X),
+                !wants_kb && cmd && i.key_pressed(Key::V),
+                cmd && shift && i.key_pressed(Key::N),
+                !wants_kb && i.key_pressed(Key::F2),
+                i.key_pressed(Key::F5),
+                i.key_pressed(Key::Escape),
+                !wants_kb && i.key_pressed(Key::Enter),
+                !wants_kb && i.key_pressed(Key::Backspace),
+                !wants_kb && shift && i.key_pressed(Key::Delete),
+                !wants_kb && !shift && i.key_pressed(Key::Delete),
+            )
+        });
 
         if cmd_t {
             self.open_new_tab(Location::Home);
@@ -472,6 +490,21 @@ impl VektorApp {
         }
         if cmd_r || f5 {
             self.refresh_active_tab();
+        }
+        if cmd_a {
+            let tab = &mut self.tabs[self.active_tab];
+            tab.selected = tab.items.iter().map(|it| it.path.clone()).collect();
+        }
+        if enter_open {
+            let sel = self.active_selected_paths();
+            if sel.len() == 1 {
+                let target = sel[0].clone();
+                if target.is_dir() {
+                    self.navigate_to(Location::Folder(target));
+                } else if let Err(e) = fs_ops::open_with_system(&target) {
+                    self.set_notice(e, true);
+                }
+            }
         }
         if cmd_c {
             self.copy_selected(ClipboardOp::Copy);
@@ -1023,17 +1056,32 @@ impl VektorApp {
                         Location::Folder(path) => {
                             let mut accum = PathBuf::new();
                             let comps: Vec<_> = path.components().collect();
+                            let mut drawn = 0usize;
                             for (idx, comp) in comps.iter().enumerate() {
                                 accum.push(comp.as_os_str());
-                                let label = comp.as_os_str().to_string_lossy().to_string();
-                                let label = if label.is_empty() { "/" } else { &label };
-                                if idx > 0 {
+                                // On Windows, combine Prefix ("C:") + RootDir ("\\") into one "C:\\" crumb.
+                                if matches!(comp, std::path::Component::Prefix(_))
+                                    && comps
+                                        .get(idx + 1)
+                                        .is_some_and(|c| matches!(c, std::path::Component::RootDir))
+                                {
+                                    continue;
+                                }
+                                let label = match comp {
+                                    std::path::Component::RootDir => {
+                                        let s = accum.to_string_lossy().to_string();
+                                        if s.is_empty() { String::from("/") } else { s }
+                                    }
+                                    _ => comp.as_os_str().to_string_lossy().to_string(),
+                                };
+                                if drawn > 0 {
                                     ui.label(
                                         RichText::new(">")
                                             .size(11.0)
                                             .color(p.text_secondary),
                                     );
                                 }
+                                drawn += 1;
                                 let target = accum.clone();
                                 if ui
                                     .add(
@@ -1672,7 +1720,8 @@ impl VektorApp {
                         } else {
                             p.text_primary
                         };
-                        let name_max_chars = ((name_w - 50.0) / 7.2).max(12.0) as usize;
+                        let reserve = if it.is_hidden { 86.0 } else { 42.0 };
+                        let name_max_chars = ((name_w - reserve) / 7.2).max(12.0) as usize;
                         ui.painter().text(
                             Pos2_add(rect.min, Vec2::new(32.0, row_h * 0.5)),
                             egui::Align2::LEFT_CENTER,
@@ -1940,8 +1989,52 @@ impl VektorApp {
             }
         }
 
-        // Empty-space context menu helper
-        let _ = dir;
+        let avail = ui.available_size();
+        if avail.x > 10.0 && avail.y > 10.0 {
+            let empty_resp = ui.allocate_response(avail, Sense::click());
+            if empty_resp.clicked() {
+                self.tabs[self.active_tab].selected.clear();
+            }
+            let is_ru = self.is_ru();
+            let has_clip = self.clipboard.is_some();
+            let mut paste_req = false;
+            let mut refresh_req = false;
+            empty_resp.context_menu(|ui| {
+                if ui.button(if is_ru { "Новая папка" } else { "New folder" }).clicked() {
+                    modal_req = Some(ModalState::NewFolder {
+                        parent: dir.to_path_buf(),
+                        name: String::from(if is_ru { "Новая папка" } else { "New Folder" }),
+                    });
+                    ui.close();
+                }
+                if ui.button(if is_ru { "Новый файл" } else { "New file" }).clicked() {
+                    modal_req = Some(ModalState::NewFile {
+                        parent: dir.to_path_buf(),
+                        name: String::from("new_file.txt"),
+                    });
+                    ui.close();
+                }
+                if has_clip && ui.button(if is_ru { "Вставить" } else { "Paste" }).clicked() {
+                    paste_req = true;
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button(if is_ru { "Открыть в терминале" } else { "Open in terminal" }).clicked() {
+                    term_req = Some(dir.to_path_buf());
+                    ui.close();
+                }
+                if ui.button(if is_ru { "Обновить" } else { "Refresh" }).clicked() {
+                    refresh_req = true;
+                    ui.close();
+                }
+            });
+            if paste_req {
+                self.paste_into_active();
+            }
+            if refresh_req {
+                self.refresh_active_tab();
+            }
+        }
 
         if let Some((path, multi)) = click_select {
             let tab = &mut self.tabs[self.active_tab];
@@ -2279,7 +2372,9 @@ impl VektorApp {
                             parent.display()
                         ));
                         let resp = ui.text_edit_singleline(&mut name);
-                        resp.request_focus();
+                        if ui.memory(|m| m.focused()).is_none() {
+                            resp.request_focus();
+                        }
                         let enter = ui.input(|i| i.key_pressed(Key::Enter));
                         ui.horizontal(|ui| {
                             if ui.button(if is_ru { "Создать" } else { "Create" }).clicked() || enter {
@@ -2310,7 +2405,9 @@ impl VektorApp {
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .show(ctx, |ui| {
                         let resp = ui.text_edit_singleline(&mut name);
-                        resp.request_focus();
+                        if ui.memory(|m| m.focused()).is_none() {
+                            resp.request_focus();
+                        }
                         let enter = ui.input(|i| i.key_pressed(Key::Enter));
                         ui.horizontal(|ui| {
                             if ui.button(if is_ru { "Создать" } else { "Create" }).clicked() || enter {
@@ -2341,7 +2438,9 @@ impl VektorApp {
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .show(ctx, |ui| {
                         let resp = ui.text_edit_singleline(&mut new_name);
-                        resp.request_focus();
+                        if ui.memory(|m| m.focused()).is_none() {
+                            resp.request_focus();
+                        }
                         let enter = ui.input(|i| i.key_pressed(Key::Enter));
                         ui.horizontal(|ui| {
                             if ui.button("OK").clicked() || enter {

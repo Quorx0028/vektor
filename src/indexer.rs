@@ -235,14 +235,22 @@ impl FileIndex {
                 .retain(|e| !(e.parent_id == pid && e.name.as_ref() == name));
         }
         let prefix_str = path.to_string_lossy().to_string();
-        let mut child_pids = Vec::new();
-        for (p, &id) in &self.parent_lookup {
-            if p.as_ref() == prefix_str || p.starts_with(&format!("{prefix_str}{}", std::path::MAIN_SEPARATOR)) {
-                child_pids.push(id);
+        if self.parent_lookup.contains_key(prefix_str.as_str()) {
+            let child_prefix = format!("{prefix_str}{}", std::path::MAIN_SEPARATOR);
+            let child_pids: std::collections::HashSet<u32> = self
+                .parent_lookup
+                .iter()
+                .filter_map(|(p, &id)| {
+                    if p.as_ref() == prefix_str || p.starts_with(&child_prefix) {
+                        Some(id)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !child_pids.is_empty() {
+                self.entries.retain(|e| !child_pids.contains(&e.parent_id));
             }
-        }
-        if !child_pids.is_empty() {
-            self.entries.retain(|e| !child_pids.contains(&e.parent_id));
         }
     }
 }

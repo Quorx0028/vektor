@@ -1,5 +1,6 @@
 // Pure x86_64 SSE2 case-insensitive ASCII substring search kernel body.
 // Expects SysV registers (rdi=haystack, rsi=hlen, rdx=needle, rcx=nlen) and rbx pushed.
+// Windows wrapper also preserves xmm6, xmm7, rsi, rdi, rbx.
 // Signature:
 //   isize vektor_asm_find_ci(
 //       const u8 *haystack_ptr,
@@ -71,20 +72,18 @@ L_vk_check_mask:
     je      L_vk_found_r11
 
     mov     esi, eax
+    lea     rbx, [rdi + r11]
     push    rcx
     mov     rcx, 1
 L_vk_verify_simd:
-    movzx   r10d, byte ptr [rdi + r11 + rcx]
+    movzx   eax, byte ptr [rbx + rcx]
+    mov     r10d, eax
     sub     r10d, 0x41
     cmp     r10d, 25
     ja      L_vk_verify_simd_nofold
-    add     r10d, 0x61
-    jmp     L_vk_verify_simd_cmp
+    add     eax, 0x20
 L_vk_verify_simd_nofold:
-    movzx   r10d, byte ptr [rdi + r11 + rcx]
-L_vk_verify_simd_cmp:
-    movzx   eax, byte ptr [rdx + rcx]
-    cmp     r10b, al
+    cmp     al, byte ptr [rdx + rcx]
     jne     L_vk_verify_simd_fail
     inc     rcx
     cmp     rcx, qword ptr [rsp]
@@ -107,33 +106,29 @@ L_vk_scalar_loop:
     jae     L_vk_not_found
 
     movzx   eax, byte ptr [rdi + r9]
-    sub     eax, 0x41
-    cmp     eax, 25
+    mov     ebx, eax
+    sub     ebx, 0x41
+    cmp     ebx, 25
     ja      L_vk_scalar_first_nofold
-    add     eax, 0x61
-    jmp     L_vk_scalar_first_cmp
+    add     eax, 0x20
 L_vk_scalar_first_nofold:
-    movzx   eax, byte ptr [rdi + r9]
-L_vk_scalar_first_cmp:
     cmp     al, r10b
     jne     L_vk_scalar_next
 
     cmp     rcx, 1
     je      L_vk_found_r9
 
+    lea     rbx, [rdi + r9]
     mov     rsi, 1
 L_vk_verify_scalar:
-    movzx   r11d, byte ptr [rdi + r9 + rsi]
+    movzx   eax, byte ptr [rbx + rsi]
+    mov     r11d, eax
     sub     r11d, 0x41
     cmp     r11d, 25
     ja      L_vk_verify_scalar_nofold
-    add     r11d, 0x61
-    jmp     L_vk_verify_scalar_cmp
+    add     eax, 0x20
 L_vk_verify_scalar_nofold:
-    movzx   r11d, byte ptr [rdi + r9 + rsi]
-L_vk_verify_scalar_cmp:
-    movzx   eax, byte ptr [rdx + rsi]
-    cmp     r11b, al
+    cmp     al, byte ptr [rdx + rsi]
     jne     L_vk_scalar_next
     inc     rsi
     cmp     rsi, rcx

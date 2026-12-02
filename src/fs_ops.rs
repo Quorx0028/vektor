@@ -353,11 +353,21 @@ pub fn delete_permanently(paths: &[PathBuf]) -> Result<(), String> {
 }
 
 pub fn paste_items(clipboard: &FileClipboard, dest_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let dest_canon = fs::canonicalize(dest_dir).unwrap_or_else(|_| dest_dir.to_path_buf());
     let mut created = Vec::new();
     for src in &clipboard.paths {
         let Some(file_name) = src.file_name() else {
             continue;
         };
+        if src.is_dir() {
+            let src_canon = fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+            if dest_canon == src_canon || dest_canon.starts_with(&src_canon) {
+                return Err(format!(
+                    "Cannot paste folder '{}' into itself or a subfolder",
+                    src.display()
+                ));
+            }
+        }
         let mut target = dest_dir.join(file_name);
         if target.exists() {
             target = unique_target_path(dest_dir, &file_name.to_string_lossy());
@@ -533,6 +543,12 @@ mod tests {
 
         let renamed = rename_item(&base.join("alpha.txt"), "gamma.txt").unwrap();
         assert!(renamed.exists());
+
+        let clip = FileClipboard {
+            op: ClipboardOp::Copy,
+            paths: vec![base.join("beta_dir")],
+        };
+        assert!(paste_items(&clip, &base.join("beta_dir")).is_err());
 
         let _ = fs::remove_dir_all(&base);
     }
