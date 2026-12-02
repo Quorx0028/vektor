@@ -131,13 +131,24 @@ impl FileIndex {
             return Err(String::from("Invalid index cache header"));
         }
 
+        const MAX_PARENTS: usize = 10_000_000;
+        const MAX_ENTRIES: usize = 50_000_000;
+        const MAX_PATH_BYTES: usize = 65_536;
+        const MAX_NAME_BYTES: usize = 4_096;
+
         let last_scan_ms = read_u64(&mut r)?;
         let parent_count = read_u32(&mut r)? as usize;
-        let mut parents = Vec::with_capacity(parent_count);
-        let mut parent_lookup = HashMap::with_capacity(parent_count);
+        if parent_count > MAX_PARENTS {
+            return Err(String::from("Corrupt index cache: parent count exceeds limit"));
+        }
+        let mut parents = Vec::with_capacity(parent_count.min(65_536));
+        let mut parent_lookup = HashMap::with_capacity(parent_count.min(65_536));
 
         for idx in 0..parent_count {
             let len = read_u32(&mut r)? as usize;
+            if len > MAX_PATH_BYTES {
+                return Err(String::from("Corrupt index cache: parent path length exceeds limit"));
+            }
             let mut buf = vec![0u8; len];
             r.read_exact(&mut buf).map_err(|e| e.to_string())?;
             let s: Box<str> = String::from_utf8_lossy(&buf).into_owned().into_boxed_str();
@@ -146,13 +157,22 @@ impl FileIndex {
         }
 
         let entry_count = read_u32(&mut r)? as usize;
-        let mut entries = Vec::with_capacity(entry_count);
+        if entry_count > MAX_ENTRIES {
+            return Err(String::from("Corrupt index cache: entry count exceeds limit"));
+        }
+        let mut entries = Vec::with_capacity(entry_count.min(65_536));
         for _ in 0..entry_count {
             let nlen = read_u16(&mut r)? as usize;
+            if nlen > MAX_NAME_BYTES {
+                return Err(String::from("Corrupt index cache: entry name length exceeds limit"));
+            }
             let mut nbuf = vec![0u8; nlen];
             r.read_exact(&mut nbuf).map_err(|e| e.to_string())?;
             let name: Box<str> = String::from_utf8_lossy(&nbuf).into_owned().into_boxed_str();
             let parent_id = read_u32(&mut r)?;
+            if parent_id as usize >= parents.len() {
+                return Err(String::from("Corrupt index cache: invalid parent_id"));
+            }
             let mut fbuf = [0u8; 1];
             r.read_exact(&mut fbuf).map_err(|e| e.to_string())?;
             let size = read_u64(&mut r)?;
@@ -292,6 +312,8 @@ pub fn should_skip_path(path: &Path) -> bool {
             "/.vol",
             "/.Spotlight-V100",
             "/.Trashes",
+            "/.MobileBackups",
+            "/Volumes/.timemachine",
             "/private/var/vm",
         ];
         for p in SKIP_PREFIXES {
@@ -626,5 +648,17 @@ mod tests {
         assert!(loaded.entries[0].is_dir());
         assert_eq!(loaded.entries[1].name.as_ref(), ".mineclitor");
         assert!(loaded.entries[1].is_hidden());
+    }
+
+    #[test]
+    fn corrupt_cache_with_huge_counts_fails_safely() {
+        let tmp = std::env::temp_dir().join("vektor_test_corrupt_index.bin");
+        let mut data = Vec::new();
+        data.extend_from_slice(CACHE_MAGIC);
+        data.extend_from_slice(&0u64.to_le_bytes());
+        data.extend_from_slice(&u32::MAX.to_le_bytes());
+        fs::write(&tmp, &data).unwrap();
+        assert!(FileIndex::load_from_disk(&tmp).is_err());
+        let _ = fs::remove_file(&tmp);
     }
 }

@@ -291,22 +291,99 @@ fn compute_dir_size_bounded(root: &Path, max_entries: usize) -> u64 {
     total
 }
 
-pub fn create_folder(parent: &Path, name: &str) -> Result<PathBuf, String> {
+fn validate_single_name(name: &str) -> Result<&str, String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
-        return Err(String::from("Folder name cannot be empty"));
+        return Err(String::from("Name cannot be empty"));
     }
-    let target = parent.join(trimmed);
+    if trimmed == "." || trimmed == ".." {
+        return Err(String::from("Invalid name '.' or '..'"));
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('\0') {
+        return Err(String::from("Name cannot contain path separators or NUL"));
+    }
+    Ok(trimmed)
+}
+
+/// Returns true for filesystem roots, the user's home directory, and core OS
+/// directories that must never be deleted, trashed, renamed, or cut-moved.
+pub fn is_protected_system_path(path: &Path) -> bool {
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if canon.parent().is_none() {
+        return true;
+    }
+    if let Some(home) = dirs::home_dir() {
+        let home_canon = fs::canonicalize(&home).unwrap_or(home);
+        if canon == home_canon {
+            return true;
+        }
+    }
+
+    let s = canon.to_string_lossy();
+    #[cfg(target_os = "macos")]
+    {
+        const PROTECTED: &[&str] = &[
+            "/System",
+            "/Library",
+            "/Applications",
+            "/Users",
+            "/bin",
+            "/sbin",
+            "/usr",
+            "/etc",
+            "/var",
+            "/private",
+            "/private/etc",
+            "/private/var",
+            "/dev",
+            "/Volumes",
+        ];
+        if PROTECTED.iter().any(|&p| s == p) {
+            return true;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        const PROTECTED: &[&str] = &[
+            "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/opt", "/proc", "/root",
+            "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr", "/var",
+        ];
+        if PROTECTED.iter().any(|&p| s == p) {
+            return true;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let lower = s.to_ascii_lowercase();
+        let trimmed = lower.trim_end_matches('\\');
+        if trimmed.len() <= 2 && trimmed.ends_with(':') {
+            return true;
+        }
+        const PROTECTED_SUFFIXES: &[&str] = &[
+            ":\\windows",
+            ":\\program files",
+            ":\\program files (x86)",
+            ":\\programdata",
+            ":\\users",
+        ];
+        if PROTECTED_SUFFIXES.iter().any(|suf| trimmed.ends_with(suf)) {
+            return true;
+        }
+    }
+    let _ = s;
+    false
+}
+
+pub fn create_folder(parent: &Path, name: &str) -> Result<PathBuf, String> {
+    let valid = validate_single_name(name)?;
+    let target = parent.join(valid);
     fs::create_dir(&target).map_err(|e| format!("Failed to create folder: {e}"))?;
     Ok(target)
 }
 
 pub fn create_empty_file(parent: &Path, name: &str) -> Result<PathBuf, String> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return Err(String::from("File name cannot be empty"));
-    }
-    let target = parent.join(trimmed);
+    let valid = validate_single_name(name)?;
+    let target = parent.join(valid);
     if target.exists() {
         return Err(String::from("File already exists"));
     }
@@ -315,14 +392,14 @@ pub fn create_empty_file(parent: &Path, name: &str) -> Result<PathBuf, String> {
 }
 
 pub fn rename_item(src: &Path, new_name: &str) -> Result<PathBuf, String> {
-    let trimmed = new_name.trim();
-    if trimmed.is_empty() {
-        return Err(String::from("Name cannot be empty"));
+    if is_protected_system_path(src) {
+        return Err(format!("Protected system path cannot be renamed: {}", src.display()));
     }
+    let valid = validate_single_name(new_name)?;
     let Some(parent) = src.parent() else {
         return Err(String::from("Cannot rename root path"));
     };
-    let dst = parent.join(trimmed);
+    let dst = parent.join(valid);
     if dst == src {
         return Ok(dst);
     }
@@ -334,10 +411,20 @@ pub fn rename_item(src: &Path, new_name: &str) -> Result<PathBuf, String> {
 }
 
 pub fn move_to_trash(paths: &[PathBuf]) -> Result<(), String> {
+    for p in paths {
+        if is_protected_system_path(p) {
+            return Err(format!("Refusing to trash protected system path: {}", p.display()));
+        }
+    }
     trash::delete_all(paths).map_err(|e| format!("Failed to move to trash: {e}"))
 }
 
 pub fn delete_permanently(paths: &[PathBuf]) -> Result<(), String> {
+    for p in paths {
+        if is_protected_system_path(p) {
+            return Err(format!("Refusing to delete protected system path: {}", p.display()));
+        }
+    }
     for p in paths {
         let meta = fs::symlink_metadata(p)
             .map_err(|e| format!("Cannot access {}: {e}", p.display()))?;
@@ -359,6 +446,9 @@ pub fn paste_items(clipboard: &FileClipboard, dest_dir: &Path) -> Result<Vec<Pat
         let Some(file_name) = src.file_name() else {
             continue;
         };
+        if clipboard.op == ClipboardOp::Cut && is_protected_system_path(src) {
+            return Err(format!("Protected system path cannot be moved: {}", src.display()));
+        }
         if src.is_dir() {
             let src_canon = fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
             if dest_canon == src_canon || dest_canon.starts_with(&src_canon) {
@@ -418,6 +508,20 @@ fn unique_target_path(dir: &Path, orig_name: &str) -> PathBuf {
 fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     let meta = fs::symlink_metadata(src)
         .map_err(|e| format!("Cannot read {}: {e}", src.display()))?;
+    if meta.file_type().is_symlink() {
+        #[cfg(unix)]
+        {
+            let target = fs::read_link(src)
+                .map_err(|e| format!("Cannot read symlink {}: {e}", src.display()))?;
+            std::os::unix::fs::symlink(target, dst)
+                .map_err(|e| format!("Cannot copy symlink {}: {e}", dst.display()))?;
+            return Ok(());
+        }
+        #[cfg(not(unix))]
+        {
+            return Err(format!("Refusing to copy symlink directly: {}", src.display()));
+        }
+    }
     if meta.is_dir() {
         fs::create_dir_all(dst)
             .map_err(|e| format!("Cannot create dir {}: {e}", dst.display()))?;
@@ -454,9 +558,18 @@ pub fn open_with_system(path: &Path) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        Command::new("cmd")
-            .args(["/C", "start", ""])
-            .arg(path)
+        // Pass path via environment variable to Start-Process -LiteralPath so filenames
+        // containing '&', '|', or '%' cannot trigger cmd.exe command injection.
+        Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "Start-Process -LiteralPath $env:VEKTOR_OPEN_TARGET",
+            ])
+            .env("VEKTOR_OPEN_TARGET", path)
             .spawn()
             .map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
         return Ok(());
@@ -486,8 +599,8 @@ pub fn open_in_terminal(dir: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         Command::new("cmd")
-            .args(["/C", "start", "cmd", "/K", "cd", "/d"])
-            .arg(target)
+            .args(["/C", "start", "cmd.exe", "/K"])
+            .current_dir(target)
             .spawn()
             .map_err(|e| format!("Failed to open terminal: {e}"))?;
         return Ok(());
@@ -549,6 +662,14 @@ mod tests {
             paths: vec![base.join("beta_dir")],
         };
         assert!(paste_items(&clip, &base.join("beta_dir")).is_err());
+
+        // Security checks: path traversal and protected root/home paths must be rejected.
+        assert!(create_folder(&base, "../escape").is_err());
+        assert!(create_empty_file(&base, "sub/file.txt").is_err());
+        assert!(rename_item(&base.join("gamma.txt"), "../bad").is_err());
+        assert!(rename_item(&base.join("gamma.txt"), "..").is_err());
+        assert!(is_protected_system_path(Path::new("/")));
+        assert!(delete_permanently(&[PathBuf::from("/")]).is_err());
 
         let _ = fs::remove_dir_all(&base);
     }
