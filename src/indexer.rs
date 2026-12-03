@@ -117,7 +117,10 @@ impl FileIndex {
 
         w.flush().map_err(|e| e.to_string())?;
         drop(w);
-        fs::rename(&tmp_path, path).map_err(|e| format!("Cache rename error: {e}"))?;
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Cache rename error: {e}"));
+        }
         Ok(())
     }
 
@@ -256,7 +259,11 @@ impl FileIndex {
         }
         let prefix_str = path.to_string_lossy().to_string();
         if self.parent_lookup.contains_key(prefix_str.as_str()) {
-            let child_prefix = format!("{prefix_str}{}", std::path::MAIN_SEPARATOR);
+            let child_prefix = if prefix_str.ends_with(std::path::MAIN_SEPARATOR) {
+                prefix_str.clone()
+            } else {
+                format!("{prefix_str}{}", std::path::MAIN_SEPARATOR)
+            };
             let child_pids: std::collections::HashSet<u32> = self
                 .parent_lookup
                 .iter()
@@ -687,5 +694,38 @@ mod tests {
         fs::write(&tmp, &data).unwrap();
         assert!(FileIndex::load_from_disk(&tmp).is_err());
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn remove_path_prunes_directory_and_nested_children() {
+        let mut idx = FileIndex::default();
+        let root_p = idx.intern_parent("/tmp/vektor_rm");
+        let sub_p = idx.intern_parent("/tmp/vektor_rm/sub");
+        let keep_p = idx.intern_parent("/tmp/vektor_rm_other");
+        idx.entries.push(IndexedEntry {
+            name: "sub".into(),
+            parent_id: root_p,
+            flags: FLAG_DIR,
+            size: 0,
+            modified_secs: 0,
+        });
+        idx.entries.push(IndexedEntry {
+            name: "nested.txt".into(),
+            parent_id: sub_p,
+            flags: 0,
+            size: 12,
+            modified_secs: 0,
+        });
+        idx.entries.push(IndexedEntry {
+            name: "keep.txt".into(),
+            parent_id: keep_p,
+            flags: 0,
+            size: 12,
+            modified_secs: 0,
+        });
+
+        idx.remove_path(Path::new("/tmp/vektor_rm/sub"));
+        let names: Vec<&str> = idx.entries.iter().map(|e| e.name.as_ref()).collect();
+        assert_eq!(names, vec!["keep.txt"]);
     }
 }

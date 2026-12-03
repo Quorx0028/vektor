@@ -97,21 +97,24 @@ pub fn classify_kind(name: &str, is_dir: bool) -> (String, String) {
         .to_ascii_lowercase();
     let label = match ext.as_str() {
         "" => String::from("File"),
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico" | "heic" => {
-            String::from("Image")
-        }
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico" | "heic" | "tiff"
+        | "tif" | "avif" => String::from("Image"),
         "mp4" | "mkv" | "mov" | "avi" | "webm" | "m4v" => String::from("Video"),
         "mp3" | "wav" | "flac" | "ogg" | "aac" | "m4a" | "opus" => String::from("Audio"),
-        "zip" | "tar" | "gz" | "xz" | "bz2" | "7z" | "rar" | "dmg" | "iso" => {
+        "zip" | "tar" | "gz" | "xz" | "bz2" | "7z" | "rar" | "zst" | "iso" => {
             String::from("Archive")
         }
-        "rs" | "c" | "cpp" | "h" | "hpp" | "s" | "asm" | "py" | "js" | "ts" | "tsx"
-        | "jsx" | "go" | "java" | "kt" | "swift" | "sh" | "zsh" | "bash" => String::from("Code"),
-        "txt" | "md" | "log" | "json" | "toml" | "yaml" | "yml" | "xml" | "csv" | "ini" => {
-            String::from("Text")
+        "dmg" | "pkg" | "exe" | "msi" | "deb" | "rpm" | "appimage" => {
+            String::from("Installer")
         }
-        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" => String::from("Document"),
-        "app" | "exe" | "msi" | "deb" | "rpm" | "pkg" => String::from("Application"),
+        "app" | "bundle" | "framework" => String::from("Application"),
+        "rs" | "c" | "cpp" | "h" | "hpp" | "s" | "asm" | "py" | "js" | "ts" | "tsx"
+        | "jsx" | "go" | "java" | "kt" | "swift" | "sh" | "zsh" | "bash" | "html" | "css"
+        | "scss" | "sql" => String::from("Code"),
+        "txt" | "md" | "log" | "json" | "toml" | "yaml" | "yml" | "xml" | "csv" | "ini"
+        | "conf" | "cfg" | "env" | "lock" => String::from("Text"),
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "rtf" | "pages"
+        | "numbers" | "key" => String::from("Document"),
         _ => format!("{} File", ext.to_ascii_uppercase()),
     };
     (label, ext)
@@ -302,6 +305,46 @@ fn validate_single_name(name: &str) -> Result<&str, String> {
     if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('\0') {
         return Err(String::from("Name cannot contain path separators or NUL"));
     }
+    #[cfg(target_os = "windows")]
+    {
+        if trimmed
+            .chars()
+            .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') || (c as u32) < 0x20)
+        {
+            return Err(String::from("Name contains characters forbidden on Windows"));
+        }
+        if trimmed.ends_with('.') || trimmed.ends_with(' ') {
+            return Err(String::from("Name cannot end with '.' or space on Windows"));
+        }
+        let stem = trimmed.split('.').next().unwrap_or(trimmed).to_ascii_uppercase();
+        if matches!(
+            stem.as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        ) {
+            return Err(format!("Reserved Windows device name: {trimmed}"));
+        }
+    }
     Ok(trimmed)
 }
 
@@ -355,7 +398,8 @@ pub fn is_protected_system_path(path: &Path) -> bool {
     #[cfg(target_os = "windows")]
     {
         let lower = s.to_ascii_lowercase();
-        let trimmed = lower.trim_end_matches('\\');
+        let no_unc = lower.strip_prefix("\\\\?\\").unwrap_or(&lower);
+        let trimmed = no_unc.trim_end_matches('\\');
         if trimmed.len() <= 2 && trimmed.ends_with(':') {
             return true;
         }
@@ -384,10 +428,14 @@ pub fn create_folder(parent: &Path, name: &str) -> Result<PathBuf, String> {
 pub fn create_empty_file(parent: &Path, name: &str) -> Result<PathBuf, String> {
     let valid = validate_single_name(name)?;
     let target = parent.join(valid);
-    if target.exists() {
+    if fs::symlink_metadata(&target).is_ok() {
         return Err(String::from("File already exists"));
     }
-    fs::File::create(&target).map_err(|e| format!("Failed to create file: {e}"))?;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target)
+        .map_err(|e| format!("Failed to create file: {e}"))?;
     Ok(target)
 }
 
@@ -403,7 +451,7 @@ pub fn rename_item(src: &Path, new_name: &str) -> Result<PathBuf, String> {
     if dst == src {
         return Ok(dst);
     }
-    if dst.exists() {
+    if fs::symlink_metadata(&dst).is_ok() {
         return Err(format!("Target already exists: {}", dst.display()));
     }
     fs::rename(src, &dst).map_err(|e| format!("Failed to rename: {e}"))?;
@@ -451,7 +499,16 @@ pub fn delete_permanently(paths: &[PathBuf]) -> Result<(), String> {
     for p in paths {
         let meta = fs::symlink_metadata(p)
             .map_err(|e| format!("Cannot access {}: {e}", p.display()))?;
-        if meta.is_dir() {
+        if meta.file_type().is_symlink() {
+            #[cfg(windows)]
+            if fs::remove_file(p).is_err() {
+                fs::remove_dir(p)
+                    .map_err(|e| format!("Failed to delete symlink {}: {e}", p.display()))?;
+            }
+            #[cfg(not(windows))]
+            fs::remove_file(p)
+                .map_err(|e| format!("Failed to delete symlink {}: {e}", p.display()))?;
+        } else if meta.is_dir() {
             fs::remove_dir_all(p)
                 .map_err(|e| format!("Failed to delete folder {}: {e}", p.display()))?;
         } else {
@@ -475,6 +532,9 @@ pub fn paste_items_with_progress(
 ) -> Result<Vec<PathBuf>, String> {
     use std::sync::atomic::Ordering;
 
+    if !dest_dir.is_dir() {
+        return Err(format!("Destination is not a directory: {}", dest_dir.display()));
+    }
     let dest_canon = fs::canonicalize(dest_dir).unwrap_or_else(|_| dest_dir.to_path_buf());
     let mut created = Vec::new();
     for src in &clipboard.paths {
@@ -508,18 +568,42 @@ pub fn paste_items_with_progress(
             }
         }
         let mut target = dest_dir.join(file_name);
-        if target.exists() {
+        if fs::symlink_metadata(&target).is_ok() {
             target = unique_target_path(dest_dir, &file_name.to_string_lossy());
         }
 
         match clipboard.op {
             ClipboardOp::Copy => {
-                copy_recursive_with_progress(src, &target, bytes_done, items_done, cancelled)?;
+                if let Err(e) =
+                    copy_recursive_with_progress(src, &target, bytes_done, items_done, cancelled)
+                {
+                    cleanup_incomplete_target(&target);
+                    return Err(e);
+                }
             }
             ClipboardOp::Cut => {
                 if fs::rename(src, &target).is_err() {
-                    copy_recursive_with_progress(src, &target, bytes_done, items_done, cancelled)?;
-                    if !src_meta.file_type().is_symlink() && src_meta.is_dir() {
+                    if let Err(e) = copy_recursive_with_progress(
+                        src,
+                        &target,
+                        bytes_done,
+                        items_done,
+                        cancelled,
+                    ) {
+                        cleanup_incomplete_target(&target);
+                        return Err(e);
+                    }
+                    if src_meta.file_type().is_symlink() {
+                        #[cfg(windows)]
+                        if fs::remove_file(src).is_err() {
+                            fs::remove_dir(src).map_err(|e| {
+                                format!("Copied, but failed to remove source: {e}")
+                            })?;
+                        }
+                        #[cfg(not(windows))]
+                        fs::remove_file(src)
+                            .map_err(|e| format!("Copied, but failed to remove source: {e}"))?;
+                    } else if src_meta.is_dir() {
                         fs::remove_dir_all(src)
                             .map_err(|e| format!("Copied, but failed to remove source: {e}"))?;
                     } else {
@@ -536,6 +620,16 @@ pub fn paste_items_with_progress(
     Ok(created)
 }
 
+fn cleanup_incomplete_target(target: &Path) {
+    if let Ok(m) = fs::symlink_metadata(target) {
+        if !m.file_type().is_symlink() && m.is_dir() {
+            let _ = fs::remove_dir_all(target);
+        } else {
+            let _ = fs::remove_file(target);
+        }
+    }
+}
+
 fn unique_target_path(dir: &Path, orig_name: &str) -> PathBuf {
     let p = Path::new(orig_name);
     let stem = p
@@ -549,7 +643,7 @@ fn unique_target_path(dir: &Path, orig_name: &str) -> PathBuf {
             _ => format!("{orig_name} ({idx})"),
         };
         let candidate = dir.join(candidate_name);
-        if !candidate.exists() {
+        if fs::symlink_metadata(&candidate).is_err() {
             return candidate;
         }
     }
@@ -597,15 +691,22 @@ fn copy_recursive_with_progress(
         }
         let entries = fs::read_dir(src)
             .map_err(|e| format!("Cannot read dir {}: {e}", src.display()))?;
-        for entry in entries.flatten() {
+        for entry_res in entries {
+            let entry = entry_res
+                .map_err(|e| format!("Cannot read entry in {}: {e}", src.display()))?;
             let child_src = entry.path();
             let child_dst = dst.join(entry.file_name());
             copy_recursive_with_progress(&child_src, &child_dst, bytes_done, items_done, cancelled)?;
         }
+    } else if !meta.is_file() {
+        return Err(format!("Refusing to copy special/device file: {}", src.display()));
     } else {
         let mut reader = fs::File::open(src)
             .map_err(|e| format!("Cannot open {}: {e}", src.display()))?;
-        let mut writer = fs::File::create(dst)
+        let mut writer = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dst)
             .map_err(|e| format!("Cannot create {}: {e}", dst.display()))?;
         let mut buf = vec![0u8; 512 * 1024];
         loop {
@@ -797,6 +898,11 @@ mod tests {
 
         assert_eq!(display_name("archive.tar.gz", false, false), "archive.tar");
         assert_eq!(display_name(".env", false, false), ".env");
+        assert_eq!(classify_kind("setup.dmg", false), (String::from("Installer"), String::from("dmg")));
+        assert_eq!(classify_kind("pack.zip", false), (String::from("Archive"), String::from("zip")));
+        assert_eq!(classify_kind("report.pdf", false), (String::from("Document"), String::from("pdf")));
+        assert_eq!(classify_kind("photo.png", false), (String::from("Image"), String::from("png")));
+        assert_eq!(classify_kind("Plugin.bundle", false), (String::from("Application"), String::from("bundle")));
 
         let renamed = rename_item(&base.join("alpha.txt"), "gamma.txt").unwrap();
         assert!(renamed.exists());
@@ -832,6 +938,15 @@ mod tests {
         assert!(created.is_empty());
         assert!(base.join("gamma.txt").exists());
         assert!(!base.join("gamma (1).txt").exists());
+
+        #[cfg(unix)]
+        {
+            let broken_link = base.join("broken_link.txt");
+            std::os::unix::fs::symlink(base.join("nonexistent_target.txt"), &broken_link).unwrap();
+            assert!(create_empty_file(&base, "broken_link.txt").is_err());
+            delete_permanently(std::slice::from_ref(&broken_link)).unwrap();
+            assert!(fs::symlink_metadata(&broken_link).is_err());
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -113,9 +113,18 @@ pub fn default_index_roots() -> Vec<PathBuf> {
     }
     #[cfg(target_os = "windows")]
     {
+        use std::collections::HashSet;
         use sysinfo::Disks;
+        let mut seen = HashSet::new();
         let mut roots: Vec<PathBuf> = Disks::new_with_refreshed_list()
-            .map(|disks| disks.iter().map(|d| d.mount_point().to_path_buf()).collect())
+            .map(|disks| {
+                disks
+                    .iter()
+                    .filter(|d| d.total_space() > 0)
+                    .map(|d| d.mount_point().to_path_buf())
+                    .filter(|mp| seen.insert(mp.clone()))
+                    .collect()
+            })
             .unwrap_or_default();
         if roots.is_empty() {
             roots.push(PathBuf::from("C:\\"));
@@ -161,6 +170,11 @@ impl AppSettings {
         }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("Failed to serialize settings: {e}"))?;
+        let tmp_path = path.with_extension("json.tmp");
+        if fs::write(&tmp_path, &json).is_ok() && fs::rename(&tmp_path, &path).is_ok() {
+            return Ok(());
+        }
+        let _ = fs::remove_file(&tmp_path);
         fs::write(&path, json).map_err(|e| format!("Failed to write settings: {e}"))
     }
 }

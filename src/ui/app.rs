@@ -4,7 +4,7 @@ use crate::fs_ops::{
 };
 use crate::indexer::IndexManager;
 use crate::jobs::{self, JobKind, JobManager, PendingDirRead, PendingProperties};
-use crate::preview::{PreviewData, PreviewManager};
+use crate::preview::{PreviewData, PreviewManager, PreviewMeta};
 use crate::search::{self, SearchQuery, SearchResponse, SearchTypeFilter};
 use crate::settings::{
     AppSettings, Language, RowDensity, SearchScope, SortField, StartView, ThemeMode, ViewMode,
@@ -198,6 +198,8 @@ pub struct VektorApp {
     address_input: String,
     focus_search_next: bool,
     focus_address_next: bool,
+    focus_modal_next: bool,
+    scroll_to_selected_next: bool,
     modal: ModalState,
     new_root_input: String,
     status_notice: Option<(String, bool, Instant)>,
@@ -210,9 +212,26 @@ impl VektorApp {
         let settings = AppSettings::load();
         apply_theme(&cc.egui_ctx, settings.theme);
 
-        let start_loc = if let Some(p) = initial_path {
+        let mut initial_select: Option<PathBuf> = None;
+        let start_loc = if let Some(raw_p) = initial_path {
+            let p = std::fs::canonicalize(&raw_p).unwrap_or_else(|_| {
+                if raw_p.is_absolute() {
+                    raw_p
+                } else {
+                    std::env::current_dir()
+                        .map(|cwd| cwd.join(&raw_p))
+                        .unwrap_or(raw_p)
+                }
+            });
             if p.is_dir() {
                 Location::Folder(p)
+            } else if p.exists() {
+                if let Some(parent) = p.parent() {
+                    initial_select = Some(p.clone());
+                    Location::Folder(parent.to_path_buf())
+                } else {
+                    Location::Home
+                }
             } else {
                 Location::Home
             }
@@ -237,6 +256,9 @@ impl VektorApp {
 
         let index_mgr = IndexManager::new(settings.indexed_roots.clone());
         let mut first_tab = TabState::new(start_loc);
+        if let Some(sel) = initial_select {
+            first_tab.left.selected.insert(sel);
+        }
         reload_pane_dir(&mut first_tab.left, &settings);
 
         let address_input = match &first_tab.left.location {
@@ -262,6 +284,8 @@ impl VektorApp {
             address_input,
             focus_search_next: false,
             focus_address_next: false,
+            focus_modal_next: false,
+            scroll_to_selected_next: false,
             modal: ModalState::None,
             new_root_input: String::new(),
             status_notice: None,
@@ -419,6 +443,36 @@ impl VektorApp {
         }
     }
 
+    fn resort_all_folder_tabs(&mut self) {
+        for tab in &mut self.tabs {
+            fs_ops::sort_items(
+                &mut tab.left.items,
+                self.settings.sort_by,
+                self.settings.sort_asc,
+                self.settings.folders_first,
+            );
+            if let Some(ref mut right) = tab.right {
+                fs_ops::sort_items(
+                    &mut right.items,
+                    self.settings.sort_by,
+                    self.settings.sort_asc,
+                    self.settings.folders_first,
+                );
+            }
+        }
+    }
+
+    fn toggle_sort_column(&mut self, field: SortField) {
+        if self.settings.sort_by == field {
+            self.settings.sort_asc = !self.settings.sort_asc;
+        } else {
+            self.settings.sort_by = field;
+            self.settings.sort_asc = !matches!(field, SortField::Modified | SortField::Size);
+        }
+        self.save_settings();
+        self.resort_all_folder_tabs();
+    }
+
     fn active_folder_path(&self) -> Option<PathBuf> {
         match &self.tabs[self.active_tab].active().location {
             Location::Folder(p) => Some(p.clone()),
@@ -557,11 +611,20 @@ impl VektorApp {
             }
         }
 
-        if let Some(p) = newly_selected
-            && self.preview.open
-        {
-            self.preview.request_for(p);
+        if let Some(p) = newly_selected {
+            self.scroll_to_selected_next = true;
+            if self.preview.open {
+                self.preview.request_for(p);
+            }
         }
+    }
+
+    fn open_modal(&mut self, modal: ModalState) {
+        self.focus_modal_next = matches!(
+            modal,
+            ModalState::NewFolder { .. } | ModalState::NewFile { .. } | ModalState::Rename { .. }
+        );
+        self.modal = modal;
     }
 
     fn poll_background_work(&mut self, ctx: &Context) {
@@ -614,7 +677,11 @@ impl VektorApp {
         if !completed.is_empty() {
             let is_ru = self.is_ru();
             self.refresh_all_folder_tabs();
+            let mut had_delete = false;
             for job in completed {
+                if matches!(job.kind, JobKind::Delete | JobKind::Trash) {
+                    had_delete = true;
+                }
                 let err_opt = job.error.lock().ok().and_then(|mut g| g.take());
                 if let Some(err) = err_opt {
                     let msg = if err == "Cancelled" {
@@ -647,6 +714,36 @@ impl VektorApp {
                         (JobKind::Delete, false) => "Deleted",
                     };
                     self.set_notice(format!("{verb}: {}", job.label), false);
+                }
+            }
+            if had_delete {
+                let tab = &mut self.tabs[self.active_tab];
+                if tab
+                    .search_selected
+                    .as_ref()
+                    .is_some_and(|p| std::fs::symlink_metadata(p).is_err())
+                {
+                    tab.search_selected = None;
+                }
+                if !tab.search_query.trim().is_empty() {
+                    tab.last_search_key.clear();
+                }
+                if self.preview.open
+                    && self
+                        .preview
+                        .target_path
+                        .as_ref()
+                        .is_some_and(|p| std::fs::symlink_metadata(p).is_err())
+                {
+                    if let Some(next_p) = self.current_preview_candidate() {
+                        self.preview.request_for(next_p);
+                    } else {
+                        self.preview.data = None;
+                        self.preview.meta = None;
+                        self.preview.texture = None;
+                        self.preview.target_path = None;
+                        self.preview.loaded_path = None;
+                    }
                 }
             }
         }
@@ -805,7 +902,8 @@ impl VektorApp {
         if cmd_split {
             self.toggle_split_view();
         }
-        if cmd_a {
+        let search_active = !self.tabs[self.active_tab].search_query.trim().is_empty();
+        if cmd_a && !search_active {
             let pane = self.tabs[self.active_tab].active_mut();
             pane.selected = pane.items.iter().map(|it| it.path.clone()).collect();
         }
@@ -815,19 +913,20 @@ impl VektorApp {
         if cmd_x {
             self.copy_selected(ClipboardOp::Cut);
         }
-        if cmd_v {
+        if cmd_v && !search_active {
             self.paste_into_active();
         }
         if cmd_z {
             self.undo_last_rename();
         }
         if cmd_shift_n
+            && !search_active
             && let Some(parent) = self.active_folder_path()
         {
-            self.modal = ModalState::NewFolder {
+            self.open_modal(ModalState::NewFolder {
                 parent,
                 name: String::from(self.t("Новая папка", "New Folder")),
-            };
+            });
         }
         if f2 {
             let sel = self.active_selected_paths();
@@ -837,7 +936,7 @@ impl VektorApp {
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_default();
-                self.modal = ModalState::Rename { target, new_name };
+                self.open_modal(ModalState::Rename { target, new_name });
             }
         }
         if space_preview {
@@ -871,7 +970,7 @@ impl VektorApp {
                 self.tabs[self.active_tab].search_selected = None;
             }
         }
-        if backspace {
+        if backspace && !search_active {
             self.go_up();
         }
         if del_shift {
@@ -1245,40 +1344,44 @@ impl VektorApp {
                                     .selectable_label(self.settings.sort_by == field, label)
                                     .clicked()
                                 {
-                                    if self.settings.sort_by == field {
-                                        self.settings.sort_asc = !self.settings.sort_asc;
-                                    } else {
-                                        self.settings.sort_by = field;
-                                        self.settings.sort_asc = true;
-                                    }
-                                    self.save_settings();
-                                    self.refresh_all_folder_tabs();
+                                    self.toggle_sort_column(field);
                                 }
                             }
                         });
 
-                    if let Some(cur) = self.active_folder_path() {
-                        ui.separator();
-                        let has_sel = !self.tabs[self.active_tab].active().selected.is_empty();
+                    let search_active = !self.tabs[self.active_tab].search_query.trim().is_empty();
+                    if self.active_folder_path().is_some() || search_active {
+                        let has_sel = !self.active_selected_paths().is_empty();
                         let has_clip = self.clipboard.is_some();
 
-                        if ui
-                            .button(if is_ru { "+ Папка" } else { "+ Folder" })
-                            .clicked()
+                        if !search_active
+                            && let Some(cur) = self.active_folder_path()
                         {
-                            self.modal = ModalState::NewFolder {
-                                parent: cur.clone(),
-                                name: String::from(if is_ru { "Новая папка" } else { "New Folder" }),
-                            };
-                        }
-                        if ui
-                            .button(if is_ru { "+ Файл" } else { "+ File" })
-                            .clicked()
-                        {
-                            self.modal = ModalState::NewFile {
-                                parent: cur.clone(),
-                                name: String::from("new_file.txt"),
-                            };
+                            ui.separator();
+                            if ui
+                                .button(if is_ru { "+ Папка" } else { "+ Folder" })
+                                .clicked()
+                            {
+                                self.open_modal(ModalState::NewFolder {
+                                    parent: cur.clone(),
+                                    name: String::from(if is_ru {
+                                        "Новая папка"
+                                    } else {
+                                        "New Folder"
+                                    }),
+                                });
+                            }
+                            if ui
+                                .button(if is_ru { "+ Файл" } else { "+ File" })
+                                .clicked()
+                            {
+                                self.open_modal(ModalState::NewFile {
+                                    parent: cur.clone(),
+                                    name: String::from("new_file.txt"),
+                                });
+                            }
+                        } else if has_sel {
+                            ui.separator();
                         }
                         if has_sel {
                             if ui.button(if is_ru { "Копировать" } else { "Copy" }).clicked() {
@@ -1289,13 +1392,17 @@ impl VektorApp {
                             }
                             if ui.button(if is_ru { "В корзину" } else { "Trash" }).clicked() {
                                 let paths = self.active_selected_paths();
-                                self.modal = ModalState::ConfirmDelete {
+                                self.open_modal(ModalState::ConfirmDelete {
                                     paths,
                                     permanent: false,
-                                };
+                                });
                             }
                         }
-                        if has_clip && ui.button(if is_ru { "Вставить" } else { "Paste" }).clicked() {
+                        if !search_active
+                            && self.active_folder_path().is_some()
+                            && has_clip
+                            && ui.button(if is_ru { "Вставить" } else { "Paste" }).clicked()
+                        {
                             self.paste_into_active();
                         }
                     }
@@ -1337,14 +1444,37 @@ impl VektorApp {
                                 self.set_notice(e, true);
                             }
                             let is_pinned = self.settings.pinned_folders.contains(&cur);
-                            let pin_lbl = if is_pinned {
-                                if is_ru { "Открепить" } else { "Unpin" }
+                            let pin_tip = if is_pinned {
+                                if is_ru {
+                                    "Убрать из избранного"
+                                } else {
+                                    "Remove from pinned"
+                                }
                             } else if is_ru {
-                                "В избранное"
+                                "Добавить в избранное"
                             } else {
-                                "Pin"
+                                "Pin folder"
                             };
-                            if ui.button(pin_lbl).clicked() {
+                            let (star_btn_rect, star_resp) =
+                                ui.allocate_exact_size(Vec2::new(26.0, 22.0), Sense::click());
+                            if star_resp.hovered() || is_pinned {
+                                ui.painter().rect_filled(
+                                    star_btn_rect,
+                                    CornerRadius::same(4),
+                                    if star_resp.hovered() { p.card_hover } else { p.card_bg },
+                                );
+                            }
+                            let star_rect = egui::Rect::from_center_size(
+                                star_btn_rect.center(),
+                                Vec2::splat(15.0),
+                            );
+                            let star_col = if is_pinned {
+                                p.folder_fill
+                            } else {
+                                p.text_secondary
+                            };
+                            icons::draw_star_toggle(ui.painter(), star_rect, star_col, is_pinned);
+                            if star_resp.on_hover_text(pin_tip).clicked() {
                                 self.toggle_pin(&cur);
                             }
                         }
@@ -1401,6 +1531,7 @@ impl VektorApp {
             return;
         }
 
+        let mut nav_target: Option<Location> = None;
         let box_rect = egui::Frame::new()
             .fill(p.window_bg)
             .corner_radius(CornerRadius::same(4))
@@ -1409,72 +1540,31 @@ impl VektorApp {
             .show(ui, |ui| {
                 ui.set_min_width((width - 14.0).max(80.0));
                 ui.set_min_height(18.0);
+                let is_ru = self.is_ru();
+                let loc = self.tabs[self.active_tab].active().location.clone();
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
-                    match self.tabs[self.active_tab].active().location.clone() {
-                        Location::Home => {
-                            ui.label(
-                                RichText::new(self.t("Главная", "Home"))
-                                    .size(12.5)
-                                    .color(p.text_primary),
-                            );
-                        }
-                        Location::Folder(path) => {
-                            let mut accum = PathBuf::new();
-                            let comps: Vec<_> = path.components().collect();
-                            let mut drawn = 0usize;
-                            for (idx, comp) in comps.iter().enumerate() {
-                                accum.push(comp.as_os_str());
-                                if matches!(comp, std::path::Component::Prefix(_))
-                                    && comps
-                                        .get(idx + 1)
-                                        .is_some_and(|c| matches!(c, std::path::Component::RootDir))
-                                {
-                                    continue;
-                                }
-                                let label = match comp {
-                                    std::path::Component::RootDir => {
-                                        let s = accum.to_string_lossy().to_string();
-                                        if s.is_empty() { String::from("/") } else { s }
-                                    }
-                                    _ => comp.as_os_str().to_string_lossy().to_string(),
-                                };
-                                if drawn > 0 {
-                                    ui.label(
-                                        RichText::new(">")
-                                            .size(11.0)
-                                            .color(p.text_secondary),
-                                    );
-                                }
-                                drawn += 1;
-                                let target = accum.clone();
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(label).size(12.5).color(p.text_primary),
-                                        )
-                                        .frame(false),
-                                    )
-                                    .clicked()
-                                {
-                                    self.navigate_to(Location::Folder(target));
-                                    break;
-                                }
-                            }
-                        }
+                    if let Some(target) =
+                        render_breadcrumbs_tail(ui, p, is_ru, true, &loc, 5, 24)
+                    {
+                        nav_target = Some(target);
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new(self.t("Путь", "Edit"))
+                                    RichText::new(if is_ru { "Путь" } else { "Edit" })
                                         .size(11.0)
                                         .color(p.text_secondary),
                                 )
                                 .frame(false),
                             )
-                            .on_hover_text(self.t("Ввести путь (Ctrl/Cmd+L)", "Edit path"))
+                            .on_hover_text(if is_ru {
+                                "Ввести путь (Ctrl/Cmd+L)"
+                            } else {
+                                "Edit path (Ctrl/Cmd+L)"
+                            })
                             .clicked()
                         {
                             self.editing_address = true;
@@ -1484,7 +1574,9 @@ impl VektorApp {
                 });
             });
 
-        if box_rect.response.interact(Sense::click()).double_clicked() {
+        if let Some(target) = nav_target {
+            self.navigate_to(target);
+        } else if box_rect.response.interact(Sense::click()).double_clicked() {
             self.editing_address = true;
             self.focus_address_next = true;
         }
@@ -1667,9 +1759,12 @@ impl VektorApp {
             return;
         }
         let is_ru = self.is_ru();
+        let mut open_path_req: Option<PathBuf> = None;
+        let mut copy_path_req: Option<PathBuf> = None;
+
         egui::Panel::right("preview_panel")
-            .default_size(300.0)
-            .min_size(220.0)
+            .default_size(310.0)
+            .min_size(230.0)
             .max_size(480.0)
             .frame(
                 egui::Frame::new()
@@ -1729,6 +1824,7 @@ impl VektorApp {
                     );
                     return;
                 };
+                let meta_opt = self.preview.meta.clone();
 
                 match data {
                     PreviewData::Image {
@@ -1740,9 +1836,9 @@ impl VektorApp {
                             let avail = ui.available_size();
                             let max_sz = Vec2::new(
                                 (avail.x - 4.0).max(80.0),
-                                (avail.y - 36.0).max(80.0),
+                                (avail.y - 150.0).max(80.0),
                             );
-                            ui.centered_and_justified(|ui| {
+                            ui.vertical_centered(|ui| {
                                 ui.add(
                                     egui::Image::from_texture(tex)
                                         .max_size(max_sz)
@@ -1750,113 +1846,173 @@ impl VektorApp {
                                 );
                             });
                         }
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(format!("{orig_width} x {orig_height}"))
-                                .size(11.5)
-                                .color(p.text_secondary),
-                        );
+                        ui.add_space(10.0);
+                        let res_val = format!("{orig_width} x {orig_height} px");
+                        let extra = vec![(
+                            if is_ru { "Разрешение" } else { "Resolution" },
+                            res_val,
+                        )];
+                        if let Some(ref meta) = meta_opt {
+                            render_preview_meta_card(
+                                ui,
+                                p,
+                                is_ru,
+                                meta,
+                                &extra,
+                                &mut open_path_req,
+                                &mut copy_path_req,
+                            );
+                        }
                     }
                     PreviewData::Text {
                         text,
                         truncated,
                         total_bytes,
+                        encoding,
+                        line_count,
                     } => {
+                        let line_lbl = if *truncated {
+                            format!("{}+", format_count(*line_count))
+                        } else {
+                            format_count(*line_count)
+                        };
+                        let summary = if let Some(ref meta) = meta_opt {
+                            format!(
+                                "{}  |  {}: {line_lbl}  |  {}  |  {}",
+                                encoding,
+                                if is_ru { "Строк" } else { "Lines" },
+                                format_bytes_localized(*total_bytes, is_ru),
+                                format_timestamp(meta.modified_secs),
+                            )
+                        } else {
+                            format!(
+                                "{}  |  {}: {line_lbl}",
+                                encoding,
+                                if is_ru { "Строк" } else { "Lines" },
+                            )
+                        };
+                        ui.label(RichText::new(summary).size(11.0).color(p.text_secondary));
                         if *truncated {
                             ui.label(
                                 RichText::new(if is_ru {
                                     format!(
-                                        "Первые 64 КБ из {}",
+                                        "Показаны первые 64 КБ из {}",
                                         format_bytes_localized(*total_bytes, true)
                                     )
                                 } else {
                                     format!(
-                                        "First 64 KB of {}",
+                                        "Showing first 64 KB of {}",
                                         format_bytes_localized(*total_bytes, false)
                                     )
                                 })
-                                .size(11.5)
+                                .size(11.0)
                                 .color(p.text_secondary),
                             );
-                            ui.add_space(4.0);
                         }
-                        ScrollArea::both().show(ui, |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(text)
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(p.text_primary),
-                                )
-                                .wrap_mode(egui::TextWrapMode::Extend),
+                        ui.add_space(4.0);
+                        let text_h = (ui.available_height() - 62.0).max(80.0);
+                        ScrollArea::both()
+                            .max_height(text_h)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(text)
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(p.text_primary),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                );
+                            });
+                        if let Some(ref meta) = meta_opt {
+                            ui.add_space(6.0);
+                            render_preview_path_footer(
+                                ui,
+                                p,
+                                is_ru,
+                                &meta.path,
+                                &mut open_path_req,
+                                &mut copy_path_req,
                             );
-                        });
+                        }
                     }
                     PreviewData::Directory {
                         direct_items,
                         size_bytes,
                         capped,
                     } => {
-                        ui.add_space(12.0);
+                        ui.add_space(10.0);
                         let (icon_rect, _) =
                             ui.allocate_exact_size(Vec2::splat(48.0), Sense::hover());
                         icons::draw_folder_icon(ui.painter(), icon_rect, p, false);
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "{}: {direct_items}",
-                                if is_ru { "Объектов в папке" } else { "Direct items" }
-                            ))
-                            .size(12.5)
-                            .color(p.text_primary),
-                        );
+                        ui.add_space(10.0);
                         let suffix = if *capped { "+" } else { "" };
-                        ui.label(
-                            RichText::new(format!(
-                                "{}: {}{suffix}",
-                                if is_ru { "Размер" } else { "Size" },
-                                format_bytes_localized(*size_bytes, is_ru)
-                            ))
-                            .size(12.0)
-                            .color(p.text_secondary),
-                        );
+                        let extra = vec![
+                            (
+                                if is_ru { "Внутри" } else { "Direct items" },
+                                format_count(*direct_items),
+                            ),
+                            (
+                                if is_ru { "Объем" } else { "Scanned size" },
+                                format!("{}{suffix}", format_bytes_localized(*size_bytes, is_ru)),
+                            ),
+                        ];
+                        if let Some(ref meta) = meta_opt {
+                            render_preview_meta_card(
+                                ui,
+                                p,
+                                is_ru,
+                                meta,
+                                &extra,
+                                &mut open_path_req,
+                                &mut copy_path_req,
+                            );
+                        }
                     }
                     PreviewData::Binary {
                         size_bytes,
                         kind_label,
                     } => {
-                        ui.add_space(12.0);
+                        ui.add_space(10.0);
                         let (icon_rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
-                        icons::draw_file_icon(ui.painter(), icon_rect, p, kind_label, false);
+                            ui.allocate_exact_size(Vec2::splat(46.0), Sense::hover());
+                        let ext = meta_opt
+                            .as_ref()
+                            .map(|m| m.extension.as_str())
+                            .unwrap_or("");
+                        icons::draw_file_icon(ui.painter(), icon_rect, p, kind_label, ext, false);
                         ui.add_space(8.0);
                         ui.label(
-                            RichText::new(format!(
-                                "{}: {kind_label}",
-                                if is_ru { "Тип" } else { "Kind" }
-                            ))
-                            .size(12.5)
-                            .color(p.text_primary),
-                        );
-                        ui.label(
-                            RichText::new(format!(
-                                "{}: {}",
-                                if is_ru { "Размер" } else { "Size" },
-                                format_bytes_localized(*size_bytes, is_ru)
-                            ))
-                            .size(12.0)
-                            .color(p.text_secondary),
-                        );
-                        ui.add_space(6.0);
-                        ui.label(
                             RichText::new(if is_ru {
-                                "Предпросмотр недоступен для этого формата"
+                                "Встроенный предпросмотр недоступен для этого формата"
                             } else {
-                                "Preview unavailable for this file type"
+                                "Inline preview unavailable for this file format"
                             })
                             .size(11.5)
                             .color(p.text_secondary),
                         );
+                        ui.add_space(8.0);
+                        if let Some(ref meta) = meta_opt {
+                            render_preview_meta_card(
+                                ui,
+                                p,
+                                is_ru,
+                                meta,
+                                &[],
+                                &mut open_path_req,
+                                &mut copy_path_req,
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}: {kind_label} ({})",
+                                    if is_ru { "Тип" } else { "Kind" },
+                                    format_bytes_localized(*size_bytes, is_ru)
+                                ))
+                                .size(12.0)
+                                .color(p.text_secondary),
+                            );
+                        }
                     }
                     PreviewData::Error(err) => {
                         ui.add_space(12.0);
@@ -1864,6 +2020,16 @@ impl VektorApp {
                     }
                 }
             });
+
+        if let Some(path) = open_path_req
+            && let Err(e) = fs_ops::open_with_system(&path)
+        {
+            self.set_notice(e, true);
+        }
+        if let Some(path) = copy_path_req {
+            ui.ctx().copy_text(path.to_string_lossy().to_string());
+            self.set_notice(self.t("Путь скопирован", "Path copied"), false);
+        }
     }
 
     fn render_status_bar(&self, ui: &mut egui::Ui, p: &Palette) {
@@ -2098,32 +2264,66 @@ impl VektorApp {
     ) {
         let is_active = self.tabs[self.active_tab].active_pane == side;
         let is_ru = self.is_ru();
-        let loc = self.tabs[self.active_tab].pane(side).location.clone();
+        let mut loc = self.tabs[self.active_tab].pane(side).location.clone();
 
         if in_split {
-            let pane_title = self.tabs[self.active_tab].pane(side).title(is_ru);
+            let mut switch_and_nav: Option<Location> = None;
+            let mut activate_only = false;
             let bar_col = if is_active { p.accent } else { p.border };
-            let (hdr_rect, hdr_resp) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
-            ui.painter().rect_filled(
-                hdr_rect,
-                CornerRadius::same(3),
-                if is_active { p.card_hover } else { p.card_bg },
-            );
+            let bg_col = if is_active { p.card_hover } else { p.card_bg };
+
+            let frame_resp = egui::Frame::new()
+                .fill(bg_col)
+                .corner_radius(CornerRadius::same(3))
+                .inner_margin(egui::Margin::symmetric(6, 4))
+                .show(ui, |ui| {
+                    ui.set_min_width((ui.available_width() - 12.0).max(80.0));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        if let Some(target) =
+                            render_breadcrumbs_tail(ui, p, is_ru, is_active, &loc, 3, 18)
+                        {
+                            switch_and_nav = Some(target);
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let can_up = matches!(loc, Location::Folder(_));
+                            if can_up
+                                && icon_button(
+                                    ui,
+                                    p,
+                                    true,
+                                    if is_ru { "Вверх" } else { "Up" },
+                                    icons::draw_arrow_up,
+                                )
+                            {
+                                let next_loc = match &loc {
+                                    Location::Folder(path) => match path.parent() {
+                                        Some(parent) => Location::Folder(parent.to_path_buf()),
+                                        None => Location::Home,
+                                    },
+                                    Location::Home => Location::Home,
+                                };
+                                switch_and_nav = Some(next_loc);
+                            }
+                        });
+                    });
+                });
+
+            let hdr_rect = frame_resp.response.rect;
             let top_strip = egui::Rect::from_min_size(
                 hdr_rect.min,
                 Vec2::new(hdr_rect.width(), if is_active { 2.0 } else { 1.0 }),
             );
             ui.painter()
                 .rect_filled(top_strip, CornerRadius::ZERO, bar_col);
-            ui.painter().text(
-                hdr_rect.min + Vec2::new(8.0, 13.0),
-                egui::Align2::LEFT_CENTER,
-                truncate_text(&pane_title, 34),
-                egui::FontId::proportional(12.0),
-                if is_active { p.text_primary } else { p.text_secondary },
-            );
-            if hdr_resp.clicked() {
+            if frame_resp.response.interact(Sense::click()).clicked() {
+                activate_only = true;
+            }
+            if let Some(target_loc) = switch_and_nav {
+                self.tabs[self.active_tab].active_pane = side;
+                self.navigate_to(target_loc);
+                loc = self.tabs[self.active_tab].pane(side).location.clone();
+            } else if activate_only {
                 self.tabs[self.active_tab].active_pane = side;
                 self.sync_address_from_active();
             }
@@ -2372,6 +2572,8 @@ impl VektorApp {
         let mut copy_path_req: Option<PathBuf> = None;
         let mut term_req: Option<PathBuf> = None;
 
+        let mut sort_req: Option<SortField> = None;
+
         if items.is_empty() {
             ui.label(
                 RichText::new(if is_ru { "Папка пуста" } else { "Folder is empty" })
@@ -2385,45 +2587,55 @@ impl VektorApp {
                     let name_w = (avail_w * 0.46).max(160.0);
                     let size_w = 88.0;
                     let date_w = 130.0;
+                    let cur_sort = self.settings.sort_by;
+                    let cur_asc = self.settings.sort_asc;
 
                     ui.horizontal(|ui| {
                         ui.add_space(32.0);
-                        ui.add_sized(
-                            Vec2::new((name_w - 32.0).max(60.0), 20.0),
-                            egui::Label::new(
-                                RichText::new(if is_ru { "Имя" } else { "Name" })
-                                    .size(12.0)
-                                    .strong()
-                                    .color(p.text_secondary),
-                            ),
-                        );
-                        ui.add_sized(
-                            Vec2::new(size_w, 20.0),
-                            egui::Label::new(
-                                RichText::new(if is_ru { "Размер" } else { "Size" })
-                                    .size(12.0)
-                                    .strong()
-                                    .color(p.text_secondary),
-                            ),
-                        );
-                        if avail_w > 460.0 {
-                            ui.add_sized(
-                                Vec2::new(date_w, 20.0),
-                                egui::Label::new(
-                                    RichText::new(if is_ru { "Изменен" } else { "Modified" })
-                                        .size(12.0)
-                                        .strong()
-                                        .color(p.text_secondary),
-                                ),
-                            );
+                        if render_sort_header(
+                            ui,
+                            p,
+                            (name_w - 32.0).max(60.0),
+                            if is_ru { "Имя" } else { "Name" },
+                            cur_sort == SortField::Name,
+                            cur_asc,
+                        ) {
+                            sort_req = Some(SortField::Name);
+                        }
+                        if render_sort_header(
+                            ui,
+                            p,
+                            size_w,
+                            if is_ru { "Размер" } else { "Size" },
+                            cur_sort == SortField::Size,
+                            cur_asc,
+                        ) {
+                            sort_req = Some(SortField::Size);
+                        }
+                        if avail_w > 460.0
+                            && render_sort_header(
+                                ui,
+                                p,
+                                date_w,
+                                if is_ru { "Изменен" } else { "Modified" },
+                                cur_sort == SortField::Modified,
+                                cur_asc,
+                            )
+                        {
+                            sort_req = Some(SortField::Modified);
                         }
                         if avail_w > 560.0 {
-                            ui.label(
-                                RichText::new(if is_ru { "Тип" } else { "Type" })
-                                    .size(12.0)
-                                    .strong()
-                                    .color(p.text_secondary),
-                            );
+                            let kind_w = ui.available_width().max(52.0);
+                            if render_sort_header(
+                                ui,
+                                p,
+                                kind_w,
+                                if is_ru { "Тип" } else { "Type" },
+                                cur_sort == SortField::Kind,
+                                cur_asc,
+                            ) {
+                                sort_req = Some(SortField::Kind);
+                            }
                         }
                     });
                     ui.separator();
@@ -2431,8 +2643,17 @@ impl VektorApp {
                     let row_h = self.settings.row_density.row_height();
                     let total_rows = items.len();
                     let show_ext = self.settings.show_extensions;
+                    let want_scroll = self.tabs[self.active_tab].active_pane == side
+                        && self.scroll_to_selected_next;
+                    let sel_row_idx = if want_scroll {
+                        self.scroll_to_selected_next = false;
+                        items.iter().position(|it| selected_set.contains(&it.path))
+                    } else {
+                        None
+                    };
 
-                    ScrollArea::vertical().show_rows(ui, row_h, total_rows, |ui, row_range| {
+                    list_scroll_area(ui, "folder_list_scroll", sel_row_idx, row_h)
+                        .show_rows(ui, row_h, total_rows, |ui, row_range| {
                         for idx in row_range {
                             let it = &items[idx];
                             let is_sel = selected_set.contains(&it.path);
@@ -2465,6 +2686,7 @@ impl VektorApp {
                                     icon_rect,
                                     p,
                                     &it.kind_label,
+                                    &it.extension,
                                     it.is_hidden,
                                 );
                             }
@@ -2475,17 +2697,25 @@ impl VektorApp {
                             } else {
                                 p.text_primary
                             };
-                            let reserve = if it.is_hidden { 86.0 } else { 42.0 };
-                            let name_max_chars = ((name_w - reserve) / 7.2).max(10.0) as usize;
-                            ui.painter().text(
+                            let has_badge = it.is_hidden && name_w > 130.0;
+                            let name_right = if has_badge {
+                                rect.min.x + name_w - 56.0
+                            } else {
+                                rect.min.x + name_w - 6.0
+                            };
+                            let name_clip = egui::Rect::from_min_max(
+                                egui::Pos2::new(rect.min.x + 30.0, rect.min.y),
+                                egui::Pos2::new(name_right.max(rect.min.x + 34.0), rect.max.y),
+                            );
+                            ui.painter().with_clip_rect(name_clip).text(
                                 Pos2_add(rect.min, Vec2::new(32.0, row_h * 0.5)),
                                 egui::Align2::LEFT_CENTER,
-                                truncate_text(&disp, name_max_chars),
+                                &disp,
                                 egui::FontId::proportional(13.0),
                                 name_col,
                             );
 
-                            if it.is_hidden && name_w > 130.0 {
+                            if has_badge {
                                 let badge_rect = egui::Rect::from_min_size(
                                     Pos2_add(
                                         rect.min,
@@ -2512,16 +2742,33 @@ impl VektorApp {
                             } else {
                                 format_bytes_localized(it.size, is_ru)
                             };
-                            ui.painter().text(
-                                Pos2_add(rect.min, Vec2::new(name_w + 4.0, row_h * 0.5)),
-                                egui::Align2::LEFT_CENTER,
-                                size_str,
-                                egui::FontId::proportional(12.0),
-                                p.text_secondary,
+                            let size_clip = egui::Rect::from_min_max(
+                                egui::Pos2::new(rect.min.x + name_w, rect.min.y),
+                                egui::Pos2::new(
+                                    (rect.min.x + name_w + size_w - 4.0).min(rect.max.x),
+                                    rect.max.y,
+                                ),
                             );
+                            if size_clip.width() > 6.0 {
+                                ui.painter().with_clip_rect(size_clip).text(
+                                    Pos2_add(rect.min, Vec2::new(name_w + 4.0, row_h * 0.5)),
+                                    egui::Align2::LEFT_CENTER,
+                                    size_str,
+                                    egui::FontId::proportional(12.0),
+                                    p.text_secondary,
+                                );
+                            }
 
                             if avail_w > 460.0 {
-                                ui.painter().text(
+                                let date_clip = egui::Rect::from_min_max(
+                                    egui::Pos2::new(rect.min.x + name_w + size_w, rect.min.y),
+                                    egui::Pos2::new(
+                                        (rect.min.x + name_w + size_w + date_w - 4.0)
+                                            .min(rect.max.x),
+                                        rect.max.y,
+                                    ),
+                                );
+                                ui.painter().with_clip_rect(date_clip).text(
                                     Pos2_add(
                                         rect.min,
                                         Vec2::new(name_w + size_w + 4.0, row_h * 0.5),
@@ -2534,7 +2781,14 @@ impl VektorApp {
                             }
 
                             if avail_w > 560.0 {
-                                ui.painter().text(
+                                let kind_clip = egui::Rect::from_min_max(
+                                    egui::Pos2::new(
+                                        rect.min.x + name_w + size_w + date_w,
+                                        rect.min.y,
+                                    ),
+                                    rect.max,
+                                );
+                                ui.painter().with_clip_rect(kind_clip).text(
                                     Pos2_add(
                                         rect.min,
                                         Vec2::new(name_w + size_w + date_w + 4.0, row_h * 0.5),
@@ -2711,6 +2965,7 @@ impl VektorApp {
                                         icon_rect,
                                         p,
                                         &it.kind_label,
+                                        &it.extension,
                                         it.is_hidden,
                                     );
                                 }
@@ -2871,6 +3126,9 @@ impl VektorApp {
             }
         }
 
+        if let Some(field) = sort_req {
+            self.toggle_sort_column(field);
+        }
         if let Some((path, multi)) = click_select {
             self.tabs[self.active_tab].active_pane = side;
             let pane = self.tabs[self.active_tab].pane_mut(side);
@@ -2921,7 +3179,7 @@ impl VektorApp {
             self.set_notice(e, true);
         }
         if let Some(m) = modal_req {
-            self.modal = m;
+            self.open_modal(m);
         }
         if let Some(pr) = props_req {
             self.request_properties(pr);
@@ -3024,6 +3282,15 @@ impl VektorApp {
         let row_h = self.settings.row_density.row_height();
         let total = resp.hits.len();
         let selected_hit = self.tabs[self.active_tab].search_selected.clone();
+        let want_scroll = self.scroll_to_selected_next;
+        let sel_row_idx = if want_scroll {
+            self.scroll_to_selected_next = false;
+            selected_hit
+                .as_ref()
+                .and_then(|sel| resp.hits.iter().position(|h| &h.full_path == sel))
+        } else {
+            None
+        };
 
         let mut open_dir = None;
         let mut open_file = None;
@@ -3032,7 +3299,8 @@ impl VektorApp {
         let mut copy_path_req: Option<PathBuf> = None;
         let mut props_req: Option<PathBuf> = None;
 
-        ScrollArea::vertical().show_rows(ui, row_h, total, |ui, range| {
+        list_scroll_area(ui, "search_list_scroll", sel_row_idx, row_h)
+            .show_rows(ui, row_h, total, |ui, range| {
             for idx in range {
                 let hit = &resp.hits[idx];
                 let is_sel = selected_hit.as_ref() == Some(&hit.full_path);
@@ -3059,26 +3327,39 @@ impl VektorApp {
                 if hit.is_dir {
                     icons::draw_folder_icon(ui.painter(), icon_rect, p, hit.is_hidden);
                 } else {
+                    let hit_ext = Path::new(&hit.name)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("");
                     icons::draw_file_icon(
                         ui.painter(),
                         icon_rect,
                         p,
                         &hit.kind_label,
+                        hit_ext,
                         hit.is_hidden,
                     );
                 }
 
-                let reserve = if hit.is_hidden { 86.0 } else { 42.0 };
-                let name_chars = ((name_w - reserve) / 7.2).max(10.0) as usize;
-                ui.painter().text(
+                let has_badge = hit.is_hidden && name_w > 130.0;
+                let name_right = if has_badge {
+                    rect.min.x + name_w - 54.0
+                } else {
+                    rect.min.x + name_w - 6.0
+                };
+                let name_clip = egui::Rect::from_min_max(
+                    egui::Pos2::new(rect.min.x + 30.0, rect.min.y),
+                    egui::Pos2::new(name_right.max(rect.min.x + 34.0), rect.max.y),
+                );
+                ui.painter().with_clip_rect(name_clip).text(
                     Pos2_add(rect.min, Vec2::new(32.0, row_h * 0.5)),
                     egui::Align2::LEFT_CENTER,
-                    truncate_text(&hit.name, name_chars),
+                    &hit.name,
                     egui::FontId::proportional(13.0),
                     if hit.is_hidden { p.text_secondary } else { p.text_primary },
                 );
 
-                if hit.is_hidden {
+                if has_badge {
                     let badge_rect = egui::Rect::from_min_size(
                         Pos2_add(rect.min, Vec2::new(name_w - 50.0, row_h * 0.5 - 8.0)),
                         Vec2::new(42.0, 16.0),
@@ -3094,11 +3375,14 @@ impl VektorApp {
                     );
                 }
 
-                let path_chars = ((path_w - 16.0) / 6.8).max(16.0) as usize;
-                ui.painter().text(
+                let path_clip = egui::Rect::from_min_max(
+                    egui::Pos2::new(rect.min.x + name_w, rect.min.y),
+                    egui::Pos2::new((rect.min.x + name_w + path_w - 6.0).min(rect.max.x), rect.max.y),
+                );
+                ui.painter().with_clip_rect(path_clip).text(
                     Pos2_add(rect.min, Vec2::new(name_w + 4.0, row_h * 0.5)),
                     egui::Align2::LEFT_CENTER,
-                    truncate_text(&hit.parent_path, path_chars),
+                    &hit.parent_path,
                     egui::FontId::proportional(12.0),
                     p.text_secondary,
                 );
@@ -3108,7 +3392,14 @@ impl VektorApp {
                 } else {
                     format_bytes_localized(hit.size, is_ru)
                 };
-                ui.painter().text(
+                let size_clip = egui::Rect::from_min_max(
+                    egui::Pos2::new(rect.min.x + name_w + path_w, rect.min.y),
+                    egui::Pos2::new(
+                        (rect.min.x + name_w + path_w + size_w - 4.0).min(rect.max.x),
+                        rect.max.y,
+                    ),
+                );
+                ui.painter().with_clip_rect(size_clip).text(
                     Pos2_add(rect.min, Vec2::new(name_w + path_w + 4.0, row_h * 0.5)),
                     egui::Align2::LEFT_CENTER,
                     size_str,
@@ -3116,7 +3407,11 @@ impl VektorApp {
                     p.text_secondary,
                 );
 
-                ui.painter().text(
+                let kind_clip = egui::Rect::from_min_max(
+                    egui::Pos2::new(rect.min.x + name_w + path_w + size_w, rect.min.y),
+                    rect.max,
+                );
+                ui.painter().with_clip_rect(kind_clip).text(
                     Pos2_add(
                         rect.min,
                         Vec2::new(name_w + path_w + size_w + 4.0, row_h * 0.5),
@@ -3217,10 +3512,11 @@ impl VektorApp {
                             parent.display()
                         ));
                         let resp = ui.text_edit_singleline(&mut name);
-                        if ui.memory(|m| m.focused()).is_none() {
+                        if self.focus_modal_next || ui.memory(|m| m.focused()).is_none() {
                             resp.request_focus();
+                            self.focus_modal_next = false;
                         }
-                        let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         ui.horizontal(|ui| {
                             if ui.button(if is_ru { "Создать" } else { "Create" }).clicked() || enter {
                                 match fs_ops::create_folder(&parent, &name) {
@@ -3251,10 +3547,11 @@ impl VektorApp {
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .show(ctx, |ui| {
                         let resp = ui.text_edit_singleline(&mut name);
-                        if ui.memory(|m| m.focused()).is_none() {
+                        if self.focus_modal_next || ui.memory(|m| m.focused()).is_none() {
                             resp.request_focus();
+                            self.focus_modal_next = false;
                         }
-                        let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         ui.horizontal(|ui| {
                             if ui.button(if is_ru { "Создать" } else { "Create" }).clicked() || enter {
                                 match fs_ops::create_empty_file(&parent, &name) {
@@ -3285,10 +3582,11 @@ impl VektorApp {
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .show(ctx, |ui| {
                         let resp = ui.text_edit_singleline(&mut new_name);
-                        if ui.memory(|m| m.focused()).is_none() {
+                        if self.focus_modal_next || ui.memory(|m| m.focused()).is_none() {
                             resp.request_focus();
+                            self.focus_modal_next = false;
                         }
-                        let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         ui.horizontal(|ui| {
                             if ui.button("OK").clicked() || enter {
                                 match fs_ops::rename_item(&target, &new_name) {
@@ -3300,7 +3598,10 @@ impl VektorApp {
                                         self.refresh_all_folder_tabs();
                                         let pane = self.tabs[self.active_tab].active_mut();
                                         pane.selected.clear();
-                                        pane.selected.insert(renamed);
+                                        pane.selected.insert(renamed.clone());
+                                        if self.preview.open {
+                                            self.preview.request_for(renamed);
+                                        }
                                     }
                                     Err(e) => self.set_notice(e, true),
                                 }
@@ -3547,7 +3848,7 @@ impl VektorApp {
                             .changed()
                         {
                             changed = true;
-                            self.refresh_all_folder_tabs();
+                            self.resort_all_folder_tabs();
                         }
 
                         ui.horizontal(|ui| {
@@ -3591,16 +3892,41 @@ impl VektorApp {
                         }
 
                         ui.horizontal(|ui| {
-                            ui.add(
-                                TextEdit::singleline(&mut self.new_root_input)
-                                    .hint_text("/Volumes/SSD ..."),
-                            );
+                            let hint = if cfg!(target_os = "windows") {
+                                "D:\\ ..."
+                            } else if cfg!(target_os = "macos") {
+                                "/Volumes/SSD ..."
+                            } else {
+                                "/mnt/data ..."
+                            };
+                            ui.add(TextEdit::singleline(&mut self.new_root_input).hint_text(hint));
                             if ui.button(if is_ru { "Добавить" } else { "Add" }).clicked() {
-                                let p = expand_tilde(self.new_root_input.trim());
-                                if p.exists() && !self.settings.indexed_roots.contains(&p) {
-                                    self.settings.indexed_roots.push(p);
-                                    self.new_root_input.clear();
-                                    changed = true;
+                                let raw = self.new_root_input.trim();
+                                if !raw.is_empty() {
+                                    let p = expand_tilde(raw);
+                                    if !p.exists() {
+                                        self.set_notice(
+                                            format!(
+                                                "{}: {}",
+                                                if is_ru { "Путь не найден" } else { "Path not found" },
+                                                p.display()
+                                            ),
+                                            true,
+                                        );
+                                    } else if self.settings.indexed_roots.contains(&p) {
+                                        self.set_notice(
+                                            if is_ru {
+                                                "Этот путь уже добавлен"
+                                            } else {
+                                                "Root already added"
+                                            },
+                                            false,
+                                        );
+                                    } else {
+                                        self.settings.indexed_roots.push(p);
+                                        self.new_root_input.clear();
+                                        changed = true;
+                                    }
                                 }
                             }
                             if ui
@@ -3654,10 +3980,13 @@ fn poll_pane_read(pane: &mut PaneState) -> bool {
     {
         match res {
             Ok(items) => {
+                pane.selected
+                    .retain(|sel| items.iter().any(|it| &it.path == sel));
                 pane.items = items;
                 pane.last_dir_error = None;
             }
             Err(e) => {
+                pane.selected.clear();
                 pane.items.clear();
                 pane.last_dir_error = Some(e);
             }
@@ -3799,6 +4128,281 @@ fn Pos2_add(p: egui::Pos2, v: Vec2) -> egui::Pos2 {
     p + v
 }
 
+fn render_sort_header(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    width: f32,
+    label: &str,
+    active: bool,
+    ascending: bool,
+) -> bool {
+    let w = width.max(44.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 20.0), Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(3), p.card_hover);
+    }
+    let text_col = if active || resp.hovered() {
+        p.text_primary
+    } else {
+        p.text_secondary
+    };
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        egui::FontId::proportional(12.0),
+        text_col,
+    );
+    let text_w = galley.size().x;
+    let text_pos = egui::Pos2::new(rect.left() + 4.0, rect.center().y - galley.size().y * 0.5);
+    ui.painter().galley(text_pos, galley, text_col);
+    if active {
+        let arrow_x = (rect.left() + 4.0 + text_w + 8.0).min(rect.right() - 6.0);
+        icons::draw_sort_arrow(
+            ui.painter(),
+            egui::Pos2::new(arrow_x, rect.center().y),
+            ascending,
+            p.accent,
+        );
+    }
+    resp.clicked()
+}
+
+fn list_scroll_area(
+    ui: &egui::Ui,
+    id_salt: &str,
+    sel_row_idx: Option<usize>,
+    row_h: f32,
+) -> ScrollArea {
+    let mut sa = ScrollArea::vertical().id_salt(id_salt);
+    if let Some(row_idx) = sel_row_idx {
+        let scroll_id = ui.make_persistent_id(id_salt);
+        if let Some(state) = egui::scroll_area::State::load(ui.ctx(), scroll_id) {
+            let cur_y = state.clamped_offset().y;
+            let view_h = ui.available_height();
+            let row_top = row_idx as f32 * row_h;
+            let row_bot = row_top + row_h;
+            if row_top < cur_y {
+                sa = sa.vertical_scroll_offset(row_top);
+            } else if view_h > 0.0 && row_bot > cur_y + view_h {
+                sa = sa.vertical_scroll_offset((row_bot - view_h).max(0.0));
+            }
+        }
+    }
+    sa
+}
+
+fn render_breadcrumbs_tail(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    is_ru: bool,
+    is_active: bool,
+    loc: &Location,
+    max_tail_crumbs: usize,
+    max_label_chars: usize,
+) -> Option<Location> {
+    let mut clicked_loc: Option<Location> = None;
+    let text_col = if is_active {
+        p.text_primary
+    } else {
+        p.text_secondary
+    };
+    match loc {
+        Location::Home => {
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(if is_ru { "Главная" } else { "Home" })
+                            .size(12.0)
+                            .color(text_col),
+                    )
+                    .frame(false),
+                )
+                .clicked()
+            {
+                clicked_loc = Some(Location::Home);
+            }
+        }
+        Location::Folder(path) => {
+            let mut accum = PathBuf::new();
+            let comps: Vec<_> = path.components().collect();
+            let mut crumbs: Vec<(String, PathBuf)> = Vec::new();
+            for (idx, comp) in comps.iter().enumerate() {
+                accum.push(comp.as_os_str());
+                if matches!(comp, std::path::Component::Prefix(_))
+                    && comps
+                        .get(idx + 1)
+                        .is_some_and(|c| matches!(c, std::path::Component::RootDir))
+                {
+                    continue;
+                }
+                let label = match comp {
+                    std::path::Component::RootDir => {
+                        let s = accum.to_string_lossy().to_string();
+                        if s.is_empty() { String::from("/") } else { s }
+                    }
+                    _ => comp.as_os_str().to_string_lossy().to_string(),
+                };
+                crumbs.push((label, accum.clone()));
+            }
+
+            let start_idx = crumbs.len().saturating_sub(max_tail_crumbs);
+            if start_idx > 0 {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("...").size(11.5).color(p.text_secondary))
+                            .frame(false),
+                    )
+                    .on_hover_text(path.to_string_lossy().to_string())
+                    .clicked()
+                    && let Some((_, target)) = crumbs.get(start_idx - 1)
+                {
+                    clicked_loc = Some(Location::Folder(target.clone()));
+                }
+                ui.label(RichText::new(">").size(10.5).color(p.text_secondary));
+            }
+
+            let tail = &crumbs[start_idx..];
+            for (offset, (label, target)) in tail.iter().enumerate() {
+                if offset > 0 {
+                    ui.label(RichText::new(">").size(10.5).color(p.text_secondary));
+                }
+                let is_last = offset + 1 == tail.len();
+                let mut rt = RichText::new(truncate_text(label, max_label_chars))
+                    .size(12.0)
+                    .color(if is_last { text_col } else { p.text_secondary });
+                if is_last && is_active {
+                    rt = rt.strong();
+                }
+                if ui.add(egui::Button::new(rt).frame(false)).clicked() {
+                    clicked_loc = Some(Location::Folder(target.clone()));
+                }
+            }
+        }
+    }
+    clicked_loc
+}
+
+fn render_preview_meta_card(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    is_ru: bool,
+    meta: &PreviewMeta,
+    extra: &[(&str, String)],
+    open_path_req: &mut Option<PathBuf>,
+    copy_path_req: &mut Option<PathBuf>,
+) {
+    egui::Frame::new()
+        .fill(p.card_bg)
+        .corner_radius(CornerRadius::same(6))
+        .stroke(Stroke::new(1.0, p.border))
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_min_width((ui.available_width() - 20.0).max(120.0));
+            egui::Grid::new("preview_meta_grid")
+                .num_columns(2)
+                .spacing(Vec2::new(10.0, 4.0))
+                .show(ui, |ui| {
+                    for (k, v) in extra {
+                        ui.label(RichText::new(*k).size(11.5).color(p.text_secondary));
+                        ui.label(RichText::new(v).size(11.5).color(p.text_primary));
+                        ui.end_row();
+                    }
+                    ui.label(
+                        RichText::new(if is_ru { "Тип" } else { "Kind" })
+                            .size(11.5)
+                            .color(p.text_secondary),
+                    );
+                    ui.label(RichText::new(&meta.kind_label).size(11.5).color(p.text_primary));
+                    ui.end_row();
+
+                    ui.label(
+                        RichText::new(if is_ru { "Размер" } else { "Size" })
+                            .size(11.5)
+                            .color(p.text_secondary),
+                    );
+                    ui.label(
+                        RichText::new(format_bytes_localized(meta.size_bytes, is_ru))
+                            .size(11.5)
+                            .color(p.text_primary),
+                    );
+                    ui.end_row();
+
+                    ui.label(
+                        RichText::new(if is_ru { "Изменен" } else { "Modified" })
+                            .size(11.5)
+                            .color(p.text_secondary),
+                    );
+                    ui.label(
+                        RichText::new(format_timestamp(meta.modified_secs))
+                            .size(11.5)
+                            .color(p.text_primary),
+                    );
+                    ui.end_row();
+                });
+
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(if is_ru { "Путь" } else { "Path" })
+                    .size(11.0)
+                    .color(p.text_secondary),
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(meta.path.to_string_lossy().as_ref())
+                        .monospace()
+                        .size(10.5)
+                        .color(p.text_secondary),
+                )
+                .wrap(),
+            );
+            ui.add_space(6.0);
+            render_preview_actions(ui, is_ru, &meta.path, open_path_req, copy_path_req);
+        });
+}
+
+fn render_preview_path_footer(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    is_ru: bool,
+    path: &Path,
+    open_path_req: &mut Option<PathBuf>,
+    copy_path_req: &mut Option<PathBuf>,
+) {
+    ui.separator();
+    ui.add(
+        egui::Label::new(
+            RichText::new(path.to_string_lossy().as_ref())
+                .monospace()
+                .size(10.5)
+                .color(p.text_secondary),
+        )
+        .truncate(),
+    )
+    .on_hover_text(path.to_string_lossy().as_ref());
+    ui.add_space(4.0);
+    render_preview_actions(ui, is_ru, path, open_path_req, copy_path_req);
+}
+
+fn render_preview_actions(
+    ui: &mut egui::Ui,
+    is_ru: bool,
+    path: &Path,
+    open_path_req: &mut Option<PathBuf>,
+    copy_path_req: &mut Option<PathBuf>,
+) {
+    ui.horizontal(|ui| {
+        if ui.button(if is_ru { "Открыть" } else { "Open" }).clicked() {
+            *open_path_req = Some(path.to_path_buf());
+        }
+        if ui
+            .button(if is_ru { "Копировать путь" } else { "Copy path" })
+            .clicked()
+        {
+            *copy_path_req = Some(path.to_path_buf());
+        }
+    });
+}
+
 fn configure_fonts(ctx: &Context) {
     let candidates: &[&str] = &[
         "/System/Library/Fonts/SFNS.ttf",
@@ -3806,7 +4410,12 @@ fn configure_fonts(ctx: &Context) {
         "C:\\Windows\\Fonts\\segoeui.ttf",
         "C:\\Windows\\Fonts\\arial.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
     ];
 
     for path in candidates {

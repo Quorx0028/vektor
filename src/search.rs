@@ -194,17 +194,32 @@ pub fn execute_search(index: &FileIndex, query: &SearchQuery) -> SearchResponse 
     }
 
     let allowed_parents: Option<Vec<bool>> = query.scope_dir.as_ref().map(|scope| {
-        let scope_str = scope.to_string_lossy();
-        let scope_prefix = if scope_str.ends_with(std::path::MAIN_SEPARATOR) {
-            scope_str.to_string()
-        } else {
-            format!("{scope_str}{}", std::path::MAIN_SEPARATOR)
-        };
-        index
-            .parents
-            .iter()
-            .map(|p| p.as_ref() == scope_str.as_ref() || p.starts_with(&scope_prefix))
-            .collect()
+        #[cfg(target_os = "windows")]
+        {
+            let scope_norm = scope.to_string_lossy().to_ascii_lowercase();
+            let scope_trim = scope_norm.trim_end_matches(['\\', '/']);
+            let scope_prefix = if scope_trim.is_empty() {
+                scope_norm.clone()
+            } else {
+                format!("{scope_trim}\\")
+            };
+            return index
+                .parents
+                .iter()
+                .map(|p| {
+                    let pl = p.to_ascii_lowercase();
+                    pl.trim_end_matches(['\\', '/']) == scope_trim || pl.starts_with(&scope_prefix)
+                })
+                .collect();
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            index
+                .parents
+                .iter()
+                .map(|p| std::path::Path::new(p.as_ref()).starts_with(scope))
+                .collect()
+        }
     });
 
     let mut matched: Vec<(u8, usize)> = index
@@ -380,5 +395,39 @@ mod tests {
         );
         assert_eq!(resp.hits.len(), 1);
         assert_eq!(resp.hits[0].name, "моя_музыка.flac");
+    }
+
+    #[test]
+    fn scope_dir_isolates_sibling_prefix_paths() {
+        let mut idx = FileIndex::default();
+        let docs = idx.intern_parent("/Users/test/Documents");
+        let doc2 = idx.intern_parent("/Users/test/Documents2");
+        idx.entries.push(IndexedEntry {
+            name: "inside.txt".into(),
+            parent_id: docs,
+            flags: 0,
+            size: 10,
+            modified_secs: 0,
+        });
+        idx.entries.push(IndexedEntry {
+            name: "outside.txt".into(),
+            parent_id: doc2,
+            flags: 0,
+            size: 10,
+            modified_secs: 0,
+        });
+
+        let resp = execute_search(
+            &idx,
+            &SearchQuery {
+                raw: String::from(".txt"),
+                include_hidden: true,
+                type_filter: SearchTypeFilter::All,
+                scope_dir: Some(PathBuf::from("/Users/test/Documents")),
+                max_results: 20,
+            },
+        );
+        let names: Vec<&str> = resp.hits.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, vec!["inside.txt"]);
     }
 }

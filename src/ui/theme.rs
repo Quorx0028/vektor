@@ -107,13 +107,21 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) -> Palette {
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text_primary);
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(4);
 
-    visuals.widgets.inactive.bg_fill = Color32::TRANSPARENT;
-    visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+    visuals.widgets.inactive.weak_bg_fill = match mode {
+        ThemeMode::Light => Color32::from_rgb(238, 241, 246),
+        ThemeMode::Dark => Color32::from_rgb(42, 47, 57),
+    };
+    visuals.widgets.inactive.bg_fill = match mode {
+        ThemeMode::Light => Color32::from_rgb(214, 221, 232),
+        ThemeMode::Dark => Color32::from_rgb(64, 72, 88),
+    };
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text_primary);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(4);
 
+    visuals.widgets.hovered.weak_bg_fill = p.card_hover;
     visuals.widgets.hovered.bg_fill = p.card_hover;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, p.border);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, p.accent);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, p.text_primary);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(4);
 

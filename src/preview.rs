@@ -1,4 +1,4 @@
-use crate::fs_ops::{self, classify_kind};
+use crate::fs_ops::{self, classify_kind, system_time_to_secs};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -8,6 +8,15 @@ use std::sync::{Arc, Mutex};
 const MAX_TEXT_PREVIEW_BYTES: usize = 64 * 1024;
 const MAX_IMAGE_FILE_BYTES: u64 = 40 * 1024 * 1024;
 const MAX_PREVIEW_DIM: u32 = 900;
+
+#[derive(Debug, Clone)]
+pub struct PreviewMeta {
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub modified_secs: i64,
+    pub kind_label: String,
+    pub extension: String,
+}
 
 #[derive(Debug, Clone)]
 pub enum PreviewData {
@@ -22,6 +31,8 @@ pub enum PreviewData {
         text: String,
         truncated: bool,
         total_bytes: u64,
+        encoding: &'static str,
+        line_count: usize,
     },
     Directory {
         direct_items: usize,
@@ -35,12 +46,18 @@ pub enum PreviewData {
     Error(String),
 }
 
+#[derive(Debug, Clone)]
+pub struct PreviewOutcome {
+    pub meta: PreviewMeta,
+    pub data: PreviewData,
+}
+
 pub struct PendingPreview {
     pub generation: u64,
     pub path: PathBuf,
     pub cancel: Arc<AtomicBool>,
     pub done: Arc<AtomicBool>,
-    pub result: Arc<Mutex<Option<PreviewData>>>,
+    pub result: Arc<Mutex<Option<PreviewOutcome>>>,
 }
 
 pub struct PreviewManager {
@@ -48,6 +65,7 @@ pub struct PreviewManager {
     generation: u64,
     pub target_path: Option<PathBuf>,
     pub loaded_path: Option<PathBuf>,
+    pub meta: Option<PreviewMeta>,
     pub data: Option<PreviewData>,
     pub texture: Option<egui::TextureHandle>,
     pending: Option<PendingPreview>,
@@ -66,6 +84,7 @@ impl PreviewManager {
             generation: 0,
             target_path: None,
             loaded_path: None,
+            meta: None,
             data: None,
             texture: None,
             pending: None,
@@ -80,6 +99,7 @@ impl PreviewManager {
         self.pending = None;
         self.target_path = None;
         self.loaded_path = None;
+        self.meta = None;
         self.data = None;
         self.texture = None;
     }
@@ -138,13 +158,15 @@ impl PreviewManager {
             return true;
         }
 
-        let pending = self.pending.take().unwrap();
+        let Some(pending) = self.pending.take() else {
+            return false;
+        };
         if pending.generation != self.generation || pending.cancel.load(Ordering::Relaxed) {
             return false;
         }
 
         if let Ok(mut guard) = pending.result.lock()
-            && let Some(data) = guard.take()
+            && let Some(outcome) = guard.take()
         {
             self.texture = None;
             if let PreviewData::Image {
@@ -152,7 +174,7 @@ impl PreviewManager {
                 height,
                 ref rgba,
                 ..
-            } = data
+            } = outcome.data
             {
                 let color_img = egui::ColorImage::from_rgba_unmultiplied(
                     [width as usize, height as usize],
@@ -166,63 +188,126 @@ impl PreviewManager {
                 self.texture = Some(tex);
             }
             self.loaded_path = Some(pending.path);
-            self.data = Some(data);
+            self.meta = Some(outcome.meta);
+            self.data = Some(outcome.data);
         }
         false
     }
 }
 
-pub fn load_preview(path: &Path, cancel: &AtomicBool) -> PreviewData {
-    if cancel.load(Ordering::Relaxed) {
-        return PreviewData::Error(String::from("Cancelled"));
-    }
-
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) => return PreviewData::Error(format!("Cannot read metadata: {e}")),
-    };
-
-    let real_meta = if meta.file_type().is_symlink() {
-        fs::metadata(path).unwrap_or(meta)
-    } else {
-        meta
-    };
-
-    if real_meta.is_dir() {
-        return preview_directory(path, cancel);
-    }
-
-    let size_bytes = real_meta.len();
-    let name = path
+pub fn load_preview(path: &Path, cancel: &AtomicBool) -> PreviewOutcome {
+    let fallback_name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
-    let (kind_label, ext) = classify_kind(&name, false);
+    let (fallback_kind, fallback_ext) = classify_kind(&fallback_name, false);
+    let mut meta = PreviewMeta {
+        path: path.to_path_buf(),
+        size_bytes: 0,
+        modified_secs: 0,
+        kind_label: fallback_kind,
+        extension: fallback_ext,
+    };
+
+    if cancel.load(Ordering::Relaxed) {
+        return PreviewOutcome {
+            meta,
+            data: PreviewData::Error(String::from("Cancelled")),
+        };
+    }
+
+    let fs_meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) => {
+            return PreviewOutcome {
+                meta,
+                data: PreviewData::Error(format!("Cannot read metadata: {e}")),
+            };
+        }
+    };
+
+    let real_meta = if fs_meta.file_type().is_symlink() {
+        fs::metadata(path).unwrap_or(fs_meta)
+    } else {
+        fs_meta
+    };
+
+    let is_dir = real_meta.is_dir();
+    let (kind_label, ext) = classify_kind(&fallback_name, is_dir);
+    let size_bytes = if is_dir { 0 } else { real_meta.len() };
+    meta.size_bytes = size_bytes;
+    meta.modified_secs = system_time_to_secs(real_meta.modified().ok());
+    meta.kind_label = kind_label.clone();
+    meta.extension = ext.clone();
+
+    if is_dir {
+        let dir_data = preview_directory(path, cancel);
+        if let PreviewData::Directory {
+            size_bytes: scanned_bytes,
+            ..
+        } = dir_data
+        {
+            meta.size_bytes = scanned_bytes;
+        }
+        return PreviewOutcome {
+            meta,
+            data: dir_data,
+        };
+    }
+
+    if !real_meta.is_file() {
+        return PreviewOutcome {
+            meta,
+            data: PreviewData::Binary {
+                size_bytes,
+                kind_label: String::from("Special File"),
+            },
+        };
+    }
 
     if is_supported_image_ext(&ext) {
         if size_bytes > MAX_IMAGE_FILE_BYTES {
-            return PreviewData::Binary {
-                size_bytes,
-                kind_label,
+            return PreviewOutcome {
+                meta,
+                data: PreviewData::Binary {
+                    size_bytes,
+                    kind_label,
+                },
             };
         }
         if let Some(img_data) = try_decode_image(path, cancel) {
-            return img_data;
+            return PreviewOutcome {
+                meta,
+                data: img_data,
+            };
         }
     }
 
-    if is_likely_text_ext(&ext, &name) || size_bytes <= MAX_TEXT_PREVIEW_BYTES as u64 {
+    if is_likely_text_ext(&ext, &fallback_name) || size_bytes <= MAX_TEXT_PREVIEW_BYTES as u64 {
         match read_text_head(path, size_bytes, cancel) {
-            Ok(Some(text_data)) => return text_data,
+            Ok(Some(text_data)) => {
+                return PreviewOutcome {
+                    meta,
+                    data: text_data,
+                };
+            }
             Ok(None) => {}
-            Err(e) => return PreviewData::Error(e),
+            Err(e) => {
+                return PreviewOutcome {
+                    meta,
+                    data: PreviewData::Error(e),
+                };
+            }
         }
     }
 
-    let _ = fs_ops::is_hidden_meta(&name, Some(&real_meta));
-    PreviewData::Binary {
-        size_bytes,
-        kind_label,
+    let _ = fs_ops::is_hidden_meta(&fallback_name, Some(&real_meta));
+    PreviewOutcome {
+        meta,
+        data: PreviewData::Binary {
+            size_bytes,
+            kind_label,
+        },
     }
 }
 
@@ -276,7 +361,12 @@ fn try_decode_image(path: &Path, cancel: &AtomicBool) -> Option<PreviewData> {
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
-    let reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let mut reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
     let decoded = reader.decode().ok()?;
     if cancel.load(Ordering::Relaxed) {
         return None;
@@ -328,11 +418,37 @@ fn read_text_head(
     }
 
     let truncated = total_bytes > MAX_TEXT_PREVIEW_BYTES as u64;
-    let text = String::from_utf8_lossy(&buf).into_owned();
+    let (has_bom, slice) = if buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        (true, &buf[3..])
+    } else {
+        (false, buf.as_slice())
+    };
+    let (encoding, text) = match std::str::from_utf8(slice) {
+        Ok(s) => (
+            if has_bom { "UTF-8 BOM" } else { "UTF-8" },
+            s.to_string(),
+        ),
+        Err(err) => {
+            // If truncated right in the middle of a trailing multi-byte UTF-8 sequence, don't flag as lossy.
+            let valid_up_to = err.valid_up_to();
+            if truncated && slice.len().saturating_sub(valid_up_to) < 4 {
+                let s = std::str::from_utf8(&slice[..valid_up_to]).unwrap_or("");
+                (
+                    if has_bom { "UTF-8 BOM" } else { "UTF-8" },
+                    s.to_string(),
+                )
+            } else {
+                ("UTF-8 (lossy)", String::from_utf8_lossy(slice).into_owned())
+            }
+        }
+    };
+    let line_count = if text.is_empty() { 0 } else { text.lines().count() };
     Ok(Some(PreviewData::Text {
         text,
         truncated,
         total_bytes,
+        encoding,
+        line_count,
     }))
 }
 
@@ -366,26 +482,56 @@ mod tests {
         let big_log = base.join("huge.log");
         fs::write(&big_log, vec![b'A'; 100 * 1024]).unwrap();
         let cancel = AtomicBool::new(false);
-        match load_preview(&big_log, &cancel) {
+        match load_preview(&big_log, &cancel).data {
             PreviewData::Text {
                 text,
                 truncated,
                 total_bytes,
+                encoding,
+                line_count,
             } => {
                 assert!(truncated);
                 assert_eq!(total_bytes, 100 * 1024);
                 assert_eq!(text.len(), MAX_TEXT_PREVIEW_BYTES);
+                assert_eq!(encoding, "UTF-8");
+                assert_eq!(line_count, 1);
             }
             other => panic!("Expected Text preview, got {:?}", other),
         }
 
         let bin_file = base.join("data.bin");
         fs::write(&bin_file, b"\x7fELF\x00\x01\x02\x03").unwrap();
-        match load_preview(&bin_file, &cancel) {
+        let bin_outcome = load_preview(&bin_file, &cancel);
+        assert_eq!(bin_outcome.meta.extension, "bin");
+        assert_eq!(bin_outcome.meta.size_bytes, 8);
+        match bin_outcome.data {
             PreviewData::Binary { size_bytes, .. } => {
                 assert_eq!(size_bytes, 8);
             }
             other => panic!("Expected Binary preview, got {:?}", other),
+        }
+
+        let bom_txt = base.join("notes.txt");
+        let mut raw = vec![0xEF, 0xBB, 0xBF];
+        raw.extend_from_slice("first line\nsecond line\n".as_bytes());
+        fs::write(&bom_txt, &raw).unwrap();
+        let bom_outcome = load_preview(&bom_txt, &cancel);
+        assert_eq!(bom_outcome.meta.kind_label, "Text");
+        assert_eq!(bom_outcome.meta.extension, "txt");
+        match bom_outcome.data {
+            PreviewData::Text {
+                text,
+                truncated,
+                encoding,
+                line_count,
+                ..
+            } => {
+                assert!(!truncated);
+                assert_eq!(encoding, "UTF-8 BOM");
+                assert_eq!(line_count, 2);
+                assert_eq!(text, "first line\nsecond line\n");
+            }
+            other => panic!("Expected Text preview for BOM file, got {:?}", other),
         }
 
         let _ = fs::remove_dir_all(&base);

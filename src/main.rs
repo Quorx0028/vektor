@@ -75,7 +75,11 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
-    let initial_path = args.get(1).map(PathBuf::from);
+    let initial_path = args
+        .iter()
+        .skip(1)
+        .find(|a| !a.starts_with('-'))
+        .map(PathBuf::from);
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
