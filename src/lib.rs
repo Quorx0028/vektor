@@ -1,8 +1,11 @@
 pub mod asm;
+pub mod docs;
 pub mod drives;
 pub mod fs_ops;
 pub mod indexer;
 pub mod jobs;
+pub mod media;
+pub mod pdf;
 pub mod preview;
 pub mod search;
 pub mod settings;

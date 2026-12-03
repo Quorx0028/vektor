@@ -316,8 +316,8 @@ mod tests {
         let samples = [
             ("minecraft", games, 1, 0),
             (".minecraft", hidden, 3, 0),
-            ("mineceller.zip", games, 0, 1024),
-            ("mineclitor", docs, 1, 0),
+            ("mineconfig.zip", games, 0, 1024),
+            ("minecore_tools", docs, 1, 0),
             ("old_minecraft_backup.tar", docs, 0, 2048),
             ("readme.txt", docs, 0, 100),
             ("totally_unrelated_video.mp4", docs, 0, 50000),
@@ -353,8 +353,8 @@ mod tests {
             names,
             vec![
                 "minecraft",
-                "mineclitor",
-                "mineceller.zip",
+                "minecore_tools",
+                "mineconfig.zip",
                 ".minecraft",
                 "old_minecraft_backup.tar",
             ]
@@ -377,7 +377,7 @@ mod tests {
             },
         );
         let names: Vec<&str> = resp.hits.iter().map(|h| h.name.as_str()).collect();
-        assert_eq!(names, vec!["minecraft", "mineclitor", "mineceller.zip"]);
+        assert_eq!(names, vec!["minecraft", "minecore_tools", "mineconfig.zip"]);
     }
 
     #[test]

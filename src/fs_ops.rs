@@ -574,9 +574,14 @@ pub fn paste_items_with_progress(
 
         match clipboard.op {
             ClipboardOp::Copy => {
-                if let Err(e) =
-                    copy_recursive_with_progress(src, &target, bytes_done, items_done, cancelled)
-                {
+                if let Err(e) = copy_recursive_with_progress(
+                    src,
+                    &target,
+                    bytes_done,
+                    items_done,
+                    cancelled,
+                    0,
+                ) {
                     cleanup_incomplete_target(&target);
                     return Err(e);
                 }
@@ -589,6 +594,7 @@ pub fn paste_items_with_progress(
                         bytes_done,
                         items_done,
                         cancelled,
+                        0,
                     ) {
                         cleanup_incomplete_target(&target);
                         return Err(e);
@@ -656,10 +662,14 @@ fn copy_recursive_with_progress(
     bytes_done: Option<&std::sync::atomic::AtomicU64>,
     items_done: Option<&std::sync::atomic::AtomicUsize>,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
+    depth: usize,
 ) -> Result<(), String> {
     use std::io::{Read, Write};
     use std::sync::atomic::Ordering;
 
+    if depth > 512 {
+        return Err(String::from("Directory nesting exceeds safe copy depth limit"));
+    }
     if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(String::from("Cancelled"));
     }
@@ -696,7 +706,14 @@ fn copy_recursive_with_progress(
                 .map_err(|e| format!("Cannot read entry in {}: {e}", src.display()))?;
             let child_src = entry.path();
             let child_dst = dst.join(entry.file_name());
-            copy_recursive_with_progress(&child_src, &child_dst, bytes_done, items_done, cancelled)?;
+            copy_recursive_with_progress(
+                &child_src,
+                &child_dst,
+                bytes_done,
+                items_done,
+                cancelled,
+                depth + 1,
+            )?;
         }
     } else if !meta.is_file() {
         return Err(format!("Refusing to copy special/device file: {}", src.display()));
@@ -772,7 +789,7 @@ pub fn estimate_workload(
     (items, bytes)
 }
 
-fn ensure_absolute_for_exec(path: &Path) -> PathBuf {
+pub fn ensure_absolute_for_exec(path: &Path) -> PathBuf {
     if path.is_absolute() {
         path.to_path_buf()
     } else {

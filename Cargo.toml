@@ -1,6 +1,6 @@
 [package]
 name = "vektor"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/Quorx0028/vektor"
@@ -19,6 +19,12 @@ rayon = "1.12"
 trash = "5.2"
 chrono = "0.4"
 libc = "0.2"
+
+flate2 = "1.1"
+xml-rs = "0.8"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
 
 [profile.release]
 opt-level = 3

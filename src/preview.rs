@@ -1,9 +1,23 @@
+use crate::docs::{
+    self, ArchivePreview, DecodedThumb, DocumentPreview, RichDocOutcome, SpreadsheetPreview,
+};
 use crate::fs_ops::{self, classify_kind, system_time_to_secs};
+use crate::media::{self, MediaController};
+use crate::pdf::{self, PdfBookController, PdfBookData};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+static ACTIVE_PREVIEW_LOADERS: AtomicUsize = AtomicUsize::new(0);
+
+struct PreviewSlotGuard;
+impl Drop for PreviewSlotGuard {
+    fn drop(&mut self) {
+        ACTIVE_PREVIEW_LOADERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 const MAX_TEXT_PREVIEW_BYTES: usize = 64 * 1024;
 const MAX_IMAGE_FILE_BYTES: u64 = 40 * 1024 * 1024;
@@ -33,6 +47,17 @@ pub enum PreviewData {
         total_bytes: u64,
         encoding: &'static str,
         line_count: usize,
+    },
+    Document(DocumentPreview),
+    Pdf(PdfBookData),
+    Spreadsheet(SpreadsheetPreview),
+    Archive(ArchivePreview),
+    Audio {
+        kind_label: String,
+    },
+    Video {
+        kind_label: String,
+        poster: Option<DecodedThumb>,
     },
     Directory {
         direct_items: usize,
@@ -68,6 +93,10 @@ pub struct PreviewManager {
     pub meta: Option<PreviewMeta>,
     pub data: Option<PreviewData>,
     pub texture: Option<egui::TextureHandle>,
+    pub media_texture: Option<egui::TextureHandle>,
+    pub media: MediaController,
+    pub pdf: PdfBookController,
+    pub active_sheet: usize,
     pending: Option<PendingPreview>,
 }
 
@@ -87,8 +116,24 @@ impl PreviewManager {
             meta: None,
             data: None,
             texture: None,
+            media_texture: None,
+            media: MediaController::new(),
+            pdf: PdfBookController::new(),
+            active_sheet: 0,
             pending: None,
         }
+    }
+
+    pub fn clear_content(&mut self) {
+        self.media.stop();
+        self.pdf.stop();
+        self.target_path = None;
+        self.loaded_path = None;
+        self.meta = None;
+        self.data = None;
+        self.texture = None;
+        self.media_texture = None;
+        self.active_sheet = 0;
     }
 
     pub fn close(&mut self) {
@@ -97,11 +142,7 @@ impl PreviewManager {
             p.cancel.store(true, Ordering::Relaxed);
         }
         self.pending = None;
-        self.target_path = None;
-        self.loaded_path = None;
-        self.meta = None;
-        self.data = None;
-        self.texture = None;
+        self.clear_content();
     }
 
     pub fn request_for(&mut self, path: PathBuf) {
@@ -111,6 +152,10 @@ impl PreviewManager {
         if let Some(ref p) = self.pending {
             p.cancel.store(true, Ordering::Relaxed);
         }
+        self.media.stop();
+        self.pdf.stop();
+        self.media_texture = None;
+        self.active_sheet = 0;
 
         self.generation += 1;
         let generation = self.generation;
@@ -126,6 +171,24 @@ impl PreviewManager {
         let res_c = Arc::clone(&result);
 
         std::thread::spawn(move || {
+            loop {
+                if cancel_c.load(Ordering::Relaxed) {
+                    done_c.store(true, Ordering::Release);
+                    return;
+                }
+                let cur = ACTIVE_PREVIEW_LOADERS.load(Ordering::Acquire);
+                if cur < 4 {
+                    if ACTIVE_PREVIEW_LOADERS
+                        .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        break;
+                    }
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(12));
+                }
+            }
+            let _slot = PreviewSlotGuard;
             let loaded = load_preview(&path_c, &cancel_c);
             if !cancel_c.load(Ordering::Relaxed)
                 && let Ok(mut guard) = res_c.lock()
@@ -148,51 +211,111 @@ impl PreviewManager {
         self.pending.is_some()
     }
 
-    /// Polls background preview decoding and uploads image textures only for the
-    /// latest active generation. Returns `true` if still loading.
+    /// Polls background preview decoding + live media playback frames.
+    /// Returns `true` if continuous repaints are needed (loading or playing media).
     pub fn poll(&mut self, ctx: &egui::Context) -> bool {
-        let Some(ref p) = self.pending else {
-            return false;
-        };
-        if !p.done.load(Ordering::Acquire) {
-            return true;
-        }
+        let mut needs_repaint = false;
 
-        let Some(pending) = self.pending.take() else {
-            return false;
-        };
-        if pending.generation != self.generation || pending.cancel.load(Ordering::Relaxed) {
-            return false;
-        }
-
-        if let Ok(mut guard) = pending.result.lock()
-            && let Some(outcome) = guard.take()
-        {
-            self.texture = None;
-            if let PreviewData::Image {
-                width,
-                height,
-                ref rgba,
-                ..
-            } = outcome.data
+        if let Some(ref p) = self.pending {
+            if !p.done.load(Ordering::Acquire) {
+                needs_repaint = true;
+            } else if let Some(pending) = self.pending.take()
+                && pending.generation == self.generation
+                && !pending.cancel.load(Ordering::Relaxed)
+                && let Ok(mut guard) = pending.result.lock()
+                && let Some(outcome) = guard.take()
             {
-                let color_img = egui::ColorImage::from_rgba_unmultiplied(
-                    [width as usize, height as usize],
-                    rgba,
-                );
-                let tex = ctx.load_texture(
-                    format!("preview_{}", pending.generation),
-                    color_img,
-                    egui::TextureOptions::LINEAR,
-                );
-                self.texture = Some(tex);
+                self.texture = None;
+                self.media_texture = None;
+                self.media.stop();
+                self.pdf.stop();
+                self.active_sheet = 0;
+
+                match &outcome.data {
+                    PreviewData::Image {
+                        width,
+                        height,
+                        rgba,
+                        ..
+                    } => {
+                        let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                            [*width as usize, *height as usize],
+                            rgba,
+                        );
+                        self.texture = Some(ctx.load_texture(
+                            format!("preview_{}", pending.generation),
+                            color_img,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                    PreviewData::Document(doc) => {
+                        if let Some(ref thumb) = doc.thumb {
+                            self.texture = Some(upload_thumb(ctx, pending.generation, thumb));
+                        }
+                    }
+                    PreviewData::Pdf(book) => {
+                        self.pdf.open(&pending.path, book);
+                    }
+                    PreviewData::Spreadsheet(sheet) => {
+                        if let Some(ref thumb) = sheet.thumb {
+                            self.texture = Some(upload_thumb(ctx, pending.generation, thumb));
+                        }
+                    }
+                    PreviewData::Audio { .. } => {
+                        self.media.open_paused(&pending.path, false);
+                    }
+                    PreviewData::Video { poster, .. } => {
+                        if let Some(thumb) = poster {
+                            self.texture = Some(upload_thumb(ctx, pending.generation, thumb));
+                        }
+                        self.media.open_paused(&pending.path, true);
+                    }
+                    _ => {}
+                }
+
+                self.loaded_path = Some(pending.path);
+                self.meta = Some(outcome.meta);
+                self.data = Some(outcome.data);
             }
-            self.loaded_path = Some(pending.path);
-            self.meta = Some(outcome.meta);
-            self.data = Some(outcome.data);
         }
-        false
+
+        if self.open && self.media.loaded_path().is_some() {
+            let (media_active, frame_opt) = self.media.poll();
+            if let Some(frame) = frame_opt {
+                let img = egui::ColorImage::from_rgba_unmultiplied(
+                    [frame.width as usize, frame.height as usize],
+                    &frame.rgba,
+                );
+                if let Some(ref mut tex) = self.media_texture {
+                    tex.set(img, egui::TextureOptions::LINEAR);
+                } else {
+                    self.media_texture =
+                        Some(ctx.load_texture("media_frame", img, egui::TextureOptions::LINEAR));
+                }
+            }
+            if media_active {
+                needs_repaint = true;
+            }
+        }
+
+        if self.open && self.pdf.poll(ctx) {
+            needs_repaint = true;
+        }
+
+        needs_repaint
     }
+}
+
+fn upload_thumb(ctx: &egui::Context, gen_id: u64, thumb: &DecodedThumb) -> egui::TextureHandle {
+    let color_img = egui::ColorImage::from_rgba_unmultiplied(
+        [thumb.width as usize, thumb.height as usize],
+        &thumb.rgba,
+    );
+    ctx.load_texture(
+        format!("preview_thumb_{gen_id}"),
+        color_img,
+        egui::TextureOptions::LINEAR,
+    )
 }
 
 pub fn load_preview(path: &Path, cancel: &AtomicBool) -> PreviewOutcome {
@@ -281,6 +404,41 @@ pub fn load_preview(path: &Path, cancel: &AtomicBool) -> PreviewOutcome {
                 data: img_data,
             };
         }
+    }
+
+    if media::is_audio_ext(&ext) {
+        return PreviewOutcome {
+            meta,
+            data: PreviewData::Audio { kind_label },
+        };
+    }
+
+    if media::is_video_ext(&ext) {
+        let poster = docs::render_macos_quicklook_thumb(path, 720, cancel);
+        return PreviewOutcome {
+            meta,
+            data: PreviewData::Video { kind_label, poster },
+        };
+    }
+
+    if ext == "pdf"
+        && let Some(book) = pdf::load_pdf_book(path, size_bytes, cancel)
+    {
+        return PreviewOutcome {
+            meta,
+            data: PreviewData::Pdf(book),
+        };
+    }
+
+    if (docs::is_document_ext(&ext) || docs::is_spreadsheet_ext(&ext) || docs::is_archive_ext(&ext))
+        && let Some(rich) = docs::load_rich_preview(path, &ext, size_bytes, cancel)
+    {
+        let data = match rich {
+            RichDocOutcome::Document(doc) => PreviewData::Document(doc),
+            RichDocOutcome::Spreadsheet(sheet) => PreviewData::Spreadsheet(sheet),
+            RichDocOutcome::Archive(arch) => PreviewData::Archive(arch),
+        };
+        return PreviewOutcome { meta, data };
     }
 
     if is_likely_text_ext(&ext, &fallback_name) || size_bytes <= MAX_TEXT_PREVIEW_BYTES as u64 {

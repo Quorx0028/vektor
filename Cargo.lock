@@ -3728,20 +3728,23 @@ dependencies = [
 
 [[package]]
 name = "vektor"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "chrono",
  "dirs",
  "eframe",
  "egui",
+ "flate2",
  "image",
  "libc",
  "notify",
+ "objc2 0.6.5",
  "rayon",
  "serde",
  "serde_json",
  "sysinfo",
  "trash",
+ "xml-rs",
 ]
 
 [[package]]

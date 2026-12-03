@@ -400,3 +400,72 @@ pub fn draw_refresh_icon(painter: &Painter, rect: Rect, color: Color32) {
     painter.line_segment([tip, Pos2::new(tip.x - 3.5, tip.y - 1.5)], s);
     painter.line_segment([tip, Pos2::new(tip.x + 1.0, tip.y - 4.0)], s);
 }
+
+pub fn draw_play_icon(painter: &Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let d = rect.width().min(rect.height()) * 0.34;
+    let tri = vec![
+        Pos2::new(c.x - d * 0.65, c.y - d),
+        Pos2::new(c.x + d * 0.95, c.y),
+        Pos2::new(c.x - d * 0.65, c.y + d),
+    ];
+    painter.add(Shape::convex_polygon(tri, color, Stroke::NONE));
+}
+
+pub fn draw_pause_icon(painter: &Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let h = rect.height() * 0.60;
+    let w = (rect.width() * 0.16).max(2.2);
+    let gap = w * 1.1;
+    let left = Rect::from_center_size(Pos2::new(c.x - gap, c.y), Vec2::new(w, h));
+    let right = Rect::from_center_size(Pos2::new(c.x + gap, c.y), Vec2::new(w, h));
+    painter.rect_filled(left, CornerRadius::same(1), color);
+    painter.rect_filled(right, CornerRadius::same(1), color);
+}
+
+pub fn draw_volume_icon(painter: &Painter, rect: Rect, color: Color32, muted: bool) {
+    let c = rect.center();
+    let h = rect.height() * 0.56;
+    let w = rect.width() * 0.56;
+    let box_rect = Rect::from_min_max(
+        Pos2::new(c.x - w * 0.5, c.y - h * 0.28),
+        Pos2::new(c.x - w * 0.15, c.y + h * 0.28),
+    );
+    painter.rect_filled(box_rect, CornerRadius::same(1), color);
+    let cone = vec![
+        Pos2::new(c.x - w * 0.18, c.y - h * 0.28),
+        Pos2::new(c.x + w * 0.20, c.y - h * 0.54),
+        Pos2::new(c.x + w * 0.20, c.y + h * 0.54),
+        Pos2::new(c.x - w * 0.18, c.y + h * 0.28),
+    ];
+    painter.add(Shape::convex_polygon(cone, color, Stroke::NONE));
+    if muted {
+        let s = Stroke::new(1.6, Color32::from_rgb(225, 86, 86));
+        painter.line_segment(
+            [
+                Pos2::new(c.x + w * 0.30, c.y - h * 0.28),
+                Pos2::new(c.x + w * 0.62, c.y + h * 0.28),
+            ],
+            s,
+        );
+        painter.line_segment(
+            [
+                Pos2::new(c.x + w * 0.62, c.y - h * 0.28),
+                Pos2::new(c.x + w * 0.30, c.y + h * 0.28),
+            ],
+            s,
+        );
+    } else {
+        let s = Stroke::new(1.4, color);
+        let arc_x = c.x + w * 0.38;
+        painter.line_segment(
+            [Pos2::new(arc_x, c.y - h * 0.26), Pos2::new(arc_x, c.y + h * 0.26)],
+            s,
+        );
+        let arc2_x = c.x + w * 0.58;
+        painter.line_segment(
+            [Pos2::new(arc2_x, c.y - h * 0.42), Pos2::new(arc2_x, c.y + h * 0.42)],
+            s,
+        );
+    }
+}

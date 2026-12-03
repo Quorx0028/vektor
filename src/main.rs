@@ -19,8 +19,8 @@ fn run_bench() {
         let (name, pid, flags) = match i % 250_000 {
             100 => ("minecraft".into(), p_games, 1),
             200 => (".minecraft".into(), p_hidden, 3),
-            300 => ("mineceller_pack.zip".into(), p_games, 0),
-            400 => ("mineclitor".into(), p_other, 1),
+            300 => ("mineconfig_pack.zip".into(), p_games, 0),
+            400 => ("minecore_tools".into(), p_other, 1),
             _ => (format!("project_asset_bundle_{i:06}.dat").into_boxed_str(), p_other, 0),
         };
         synthetic.entries.push(IndexedEntry {

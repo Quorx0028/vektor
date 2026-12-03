@@ -4,6 +4,8 @@ use crate::fs_ops::{
 };
 use crate::indexer::IndexManager;
 use crate::jobs::{self, JobKind, JobManager, PendingDirRead, PendingProperties};
+use crate::media;
+use crate::pdf::{PdfBookData, PdfViewMode};
 use crate::preview::{PreviewData, PreviewManager, PreviewMeta};
 use crate::search::{self, SearchQuery, SearchResponse, SearchTypeFilter};
 use crate::settings::{
@@ -738,18 +740,19 @@ impl VektorApp {
                     if let Some(next_p) = self.current_preview_candidate() {
                         self.preview.request_for(next_p);
                     } else {
-                        self.preview.data = None;
-                        self.preview.meta = None;
-                        self.preview.texture = None;
-                        self.preview.target_path = None;
-                        self.preview.loaded_path = None;
+                        self.preview.clear_content();
                     }
                 }
             }
         }
 
         if any_pending || self.job_mgr.has_active() {
-            ctx.request_repaint_after(Duration::from_millis(60));
+            let delay_ms = if self.preview.open && self.preview.media.status.playing {
+                33
+            } else {
+                60
+            };
+            ctx.request_repaint_after(Duration::from_millis(delay_ms));
         }
     }
 
@@ -848,6 +851,8 @@ impl VektorApp {
             backspace,
             del_shift,
             del_only,
+            pdf_prev,
+            pdf_next,
         ) = ctx.input(|i| {
             let cmd = i.modifiers.command;
             let shift = i.modifiers.shift;
@@ -875,6 +880,8 @@ impl VektorApp {
                 !wants_kb && i.key_pressed(Key::Backspace),
                 !wants_kb && shift && i.key_pressed(Key::Delete),
                 !wants_kb && !shift && i.key_pressed(Key::Delete),
+                !wants_kb && (i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::PageUp)),
+                !wants_kb && (i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::PageDown)),
             )
         });
 
@@ -947,6 +954,14 @@ impl VektorApp {
         }
         if arrow_up {
             self.move_selection_by(-1);
+        }
+        if self.preview.open && matches!(self.preview.data, Some(PreviewData::Pdf(_))) {
+            if pdf_prev {
+                self.preview.pdf.step_page(-1);
+            }
+            if pdf_next {
+                self.preview.pdf.step_page(1);
+            }
         }
         if enter_open {
             let sel = self.active_selected_paths();
@@ -1761,11 +1776,13 @@ impl VektorApp {
         let is_ru = self.is_ru();
         let mut open_path_req: Option<PathBuf> = None;
         let mut copy_path_req: Option<PathBuf> = None;
+        let mut sheet_select_req: Option<usize> = None;
+        let mut media_actions: Vec<MediaUiAction> = Vec::new();
 
         egui::Panel::right("preview_panel")
-            .default_size(310.0)
-            .min_size(230.0)
-            .max_size(480.0)
+            .default_size(360.0)
+            .min_size(250.0)
+            .max_size(840.0)
             .frame(
                 egui::Frame::new()
                     .fill(p.sidebar_bg)
@@ -1790,7 +1807,7 @@ impl VektorApp {
                             String::from(if is_ru { "Предпросмотр" } else { "Preview" })
                         });
                     ui.label(
-                        RichText::new(truncate_text(&title, 28))
+                        RichText::new(truncate_text(&title, 30))
                             .size(13.5)
                             .strong()
                             .color(p.text_primary),
@@ -1836,7 +1853,7 @@ impl VektorApp {
                             let avail = ui.available_size();
                             let max_sz = Vec2::new(
                                 (avail.x - 4.0).max(80.0),
-                                (avail.y - 150.0).max(80.0),
+                                (avail.y - 165.0).max(80.0),
                             );
                             ui.vertical_centered(|ui| {
                                 ui.add(
@@ -1936,6 +1953,368 @@ impl VektorApp {
                             );
                         }
                     }
+                    PreviewData::Document(doc) => {
+                        let mut info_parts = vec![doc.format_label.clone()];
+                        if let Some(pages) = doc.page_count {
+                            let lbl = if doc.format_label.contains("PowerPoint") {
+                                if is_ru { "Слайдов" } else { "Slides" }
+                            } else if doc.format_label.contains("Word") {
+                                if is_ru { "Абзацев" } else { "Paragraphs" }
+                            } else if is_ru {
+                                "Стр."
+                            } else {
+                                "Pages"
+                            };
+                            info_parts.push(format!("{lbl}: {pages}"));
+                        }
+                        if doc.word_count > 0 {
+                            info_parts.push(format!(
+                                "{}: {}",
+                                if is_ru { "Слов" } else { "Words" },
+                                format_count(doc.word_count)
+                            ));
+                        }
+                        ui.label(
+                            RichText::new(info_parts.join("  |  "))
+                                .size(11.0)
+                                .color(p.text_secondary),
+                        );
+                        if let Some(ref doc_title) = doc.title {
+                            ui.label(
+                                RichText::new(doc_title)
+                                    .size(12.0)
+                                    .strong()
+                                    .color(p.text_primary),
+                            );
+                        }
+
+                        if let Some(ref tex) = self.preview.texture {
+                            ui.add_space(4.0);
+                            let avail = ui.available_size();
+                            let img_max_h = if doc.text.is_empty() {
+                                (avail.y - 80.0).max(120.0)
+                            } else {
+                                (avail.y * 0.42).clamp(110.0, 240.0)
+                            };
+                            ui.vertical_centered(|ui| {
+                                ui.add(
+                                    egui::Image::from_texture(tex)
+                                        .max_size(Vec2::new((avail.x - 4.0).max(80.0), img_max_h))
+                                        .corner_radius(CornerRadius::same(4)),
+                                );
+                            });
+                        }
+
+                        if !doc.text.is_empty() {
+                            ui.add_space(6.0);
+                            let footer_reserve = if meta_opt.is_some() { 62.0 } else { 8.0 };
+                            let text_h = (ui.available_height() - footer_reserve).max(90.0);
+                            ScrollArea::vertical()
+                                .id_salt("doc_text_scroll")
+                                .max_height(text_h)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&doc.text)
+                                                .size(12.0)
+                                                .color(p.text_primary),
+                                        )
+                                        .wrap(),
+                                    );
+                                    if doc.truncated {
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new(if is_ru {
+                                                "Показана начальная часть документа"
+                                            } else {
+                                                "Showing initial portion of document"
+                                            })
+                                            .size(11.0)
+                                            .color(p.text_secondary),
+                                        );
+                                    }
+                                });
+                        } else if self.preview.texture.is_none() {
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(if is_ru {
+                                    "Текстовый слой не найден (возможно, скан или защищённый PDF)"
+                                } else {
+                                    "No extractable text layer found (possibly scanned or encrypted)"
+                                })
+                                .size(11.5)
+                                .color(p.text_secondary),
+                            );
+                        }
+
+                        if let Some(ref meta) = meta_opt {
+                            ui.add_space(6.0);
+                            render_preview_path_footer(
+                                ui,
+                                p,
+                                is_ru,
+                                &meta.path,
+                                &mut open_path_req,
+                                &mut copy_path_req,
+                            );
+                        }
+                    }
+                    PreviewData::Pdf(book) => {
+                        render_pdf_book_preview(
+                            ui,
+                            p,
+                            is_ru,
+                            book,
+                            &mut self.preview.pdf,
+                        );
+                        if let Some(ref meta) = meta_opt {
+                            ui.add_space(6.0);
+                            render_preview_path_footer(
+                                ui,
+                                p,
+                                is_ru,
+                                &meta.path,
+                                &mut open_path_req,
+                                &mut copy_path_req,
+                            );
+                        }
+                    }
+                    PreviewData::Spreadsheet(sp) => {
+                        ui.label(
+                            RichText::new(format!(
+                                "{}  |  {}: {}",
+                                sp.format_label,
+                                if is_ru { "Листов" } else { "Sheets" },
+                                sp.sheets.len()
+                            ))
+                            .size(11.0)
+                            .color(p.text_secondary),
+                        );
+
+                        if sp.sheets.is_empty() {
+                            if let Some(ref tex) = self.preview.texture {
+                                ui.add_space(6.0);
+                                let avail = ui.available_size();
+                                ui.vertical_centered(|ui| {
+                                    ui.add(
+                                        egui::Image::from_texture(tex)
+                                            .max_size(Vec2::new(
+                                                (avail.x - 4.0).max(80.0),
+                                                (avail.y - 80.0).max(100.0),
+                                            ))
+                                            .corner_radius(CornerRadius::same(4)),
+                                    );
+                                });
+                            }
+                        } else {
+                            if sp.sheets.len() > 1 {
+                                ui.add_space(4.0);
+                                ScrollArea::horizontal()
+                                    .id_salt("sheet_tabs_scroll")
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            for (idx, s) in sp.sheets.iter().enumerate() {
+                                                let sel = idx == self.preview.active_sheet;
+                                                if ui
+                                                    .selectable_label(sel, truncate_text(&s.name, 16))
+                                                    .clicked()
+                                                {
+                                                    sheet_select_req = Some(idx);
+                                                }
+                                            }
+                                        });
+                                    });
+                            }
+                            let cur_idx = self.preview.active_sheet.min(sp.sheets.len() - 1);
+                            let sheet = &sp.sheets[cur_idx];
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}: {}  |  {}: {}{}",
+                                    if is_ru { "Строк" } else { "Rows" },
+                                    format_count(sheet.total_rows),
+                                    if is_ru { "Столбцов" } else { "Cols" },
+                                    sheet.total_cols,
+                                    if sheet.truncated { " (preview cap)" } else { "" }
+                                ))
+                                .size(11.0)
+                                .color(p.text_secondary),
+                            );
+                            ui.add_space(4.0);
+                            let grid_h = (ui.available_height() - 62.0).max(100.0);
+                            ScrollArea::both()
+                                .id_salt(("sheet_grid_scroll", cur_idx))
+                                .max_height(grid_h)
+                                .show(ui, |ui| {
+                                    egui::Grid::new(("sheet_grid", cur_idx))
+                                        .striped(true)
+                                        .spacing(Vec2::new(8.0, 4.0))
+                                        .show(ui, |ui| {
+                                            for (r_idx, row) in sheet.rows.iter().enumerate() {
+                                                for cell in row {
+                                                    let disp = truncate_text(cell, 36);
+                                                    let mut rt = RichText::new(if disp.is_empty() {
+                                                        " "
+                                                    } else {
+                                                        &disp
+                                                    })
+                                                    .size(11.5);
+                                                    if r_idx == 0 {
+                                                        rt = rt.strong().color(p.text_primary);
+                                                    } else {
+                                                        rt = rt.color(p.text_primary);
+                                                    }
+                                                    ui.label(rt);
+                                                }
+                                                ui.end_row();
+                                            }
+                                        });
+                                });
+                        }
+
+                        if let Some(ref meta) = meta_opt {
+                            ui.add_space(6.0);
+                            render_preview_path_footer(
+                                ui,
+                                p,
+                                is_ru,
+                                &meta.path,
+                                &mut open_path_req,
+                                &mut copy_path_req,
+                            );
+                        }
+                    }
+                    PreviewData::Archive(arch) => {
+                        ui.label(
+                            RichText::new(format!(
+                                "{}: {}  |  {}: {}  |  {}",
+                                if is_ru { "Файлов" } else { "Files" },
+                                format_count(arch.total_files),
+                                if is_ru { "Папок" } else { "Dirs" },
+                                format_count(arch.total_dirs),
+                                format_bytes_localized(arch.total_uncompressed, is_ru),
+                            ))
+                            .size(11.0)
+                            .color(p.text_secondary),
+                        );
+                        if arch.truncated {
+                            ui.label(
+                                RichText::new(if is_ru {
+                                    "Показаны первые 2 000 записей"
+                                } else {
+                                    "Showing first 2,000 entries"
+                                })
+                                .size(11.0)
+                                .color(p.text_secondary),
+                            );
+                        }
+                        ui.add_space(4.0);
+                        let list_h = (ui.available_height() - 62.0).max(90.0);
+                        ScrollArea::vertical()
+                            .id_salt("zip_entries_scroll")
+                            .max_height(list_h)
+                            .show(ui, |ui| {
+                                for e in &arch.entries {
+                                    ui.horizontal(|ui| {
+                                        let col = if e.is_dir {
+                                            p.accent
+                                        } else {
+                                            p.text_primary
+                                        };
+                                        ui.label(
+                                            RichText::new(truncate_text(&e.name, 30))
+                                                .size(11.5)
+                                                .color(col),
+                                        );
+                                        if !e.is_dir {
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new(format_bytes_localized(
+                                                            e.uncompressed_size,
+                                                            is_ru,
+                                                        ))
+                                                        .size(11.0)
+                                                        .color(p.text_secondary),
+                                                    );
+                                                },
+                                            );
+                                        }
+                                    });
+                                }
+                            });
+                        if let Some(ref meta) = meta_opt {
+                            ui.add_space(6.0);
+                            render_preview_path_footer(
+                                ui,
+                                p,
+                                is_ru,
+                                &meta.path,
+                                &mut open_path_req,
+                                &mut copy_path_req,
+                            );
+                        }
+                    }
+                    PreviewData::Audio { kind_label } => {
+                        render_media_preview_card(
+                            ui,
+                            p,
+                            is_ru,
+                            false,
+                            kind_label,
+                            &self.preview.media,
+                            None,
+                            &mut media_actions,
+                        );
+                        ui.add_space(10.0);
+                        if let Some(ref meta) = meta_opt {
+                            render_preview_meta_card(
+                                ui,
+                                p,
+                                is_ru,
+                                meta,
+                                &[],
+                                &mut open_path_req,
+                                &mut copy_path_req,
+                            );
+                        }
+                    }
+                    PreviewData::Video { kind_label, .. } => {
+                        let tex_ref = self
+                            .preview
+                            .media_texture
+                            .as_ref()
+                            .or(self.preview.texture.as_ref());
+                        render_media_preview_card(
+                            ui,
+                            p,
+                            is_ru,
+                            true,
+                            kind_label,
+                            &self.preview.media,
+                            tex_ref,
+                            &mut media_actions,
+                        );
+                        ui.add_space(10.0);
+                        let mut extra = Vec::new();
+                        if let Some((w, h)) = self.preview.media.status.natural_size {
+                            extra.push((
+                                if is_ru { "Разрешение" } else { "Resolution" },
+                                format!("{w} x {h} px"),
+                            ));
+                        }
+                        if let Some(ref meta) = meta_opt {
+                            render_preview_meta_card(
+                                ui,
+                                p,
+                                is_ru,
+                                meta,
+                                &extra,
+                                &mut open_path_req,
+                                &mut copy_path_req,
+                            );
+                        }
+                    }
                     PreviewData::Directory {
                         direct_items,
                         size_bytes,
@@ -2021,6 +2400,17 @@ impl VektorApp {
                 }
             });
 
+        if let Some(idx) = sheet_select_req {
+            self.preview.active_sheet = idx;
+        }
+        for act in media_actions {
+            match act {
+                MediaUiAction::TogglePlay => self.preview.media.toggle_play(),
+                MediaUiAction::Seek(sec) => self.preview.media.seek(sec),
+                MediaUiAction::SetVolume(v) => self.preview.media.set_volume(v),
+                MediaUiAction::ToggleMute => self.preview.media.toggle_mute(),
+            }
+        }
         if let Some(path) = open_path_req
             && let Err(e) = fs_ops::open_with_system(&path)
         {
@@ -4401,6 +4791,733 @@ fn render_preview_actions(
             *copy_path_req = Some(path.to_path_buf());
         }
     });
+}
+
+enum MediaUiAction {
+    TogglePlay,
+    Seek(f64),
+    SetVolume(f32),
+    ToggleMute,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_media_preview_card(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    is_ru: bool,
+    is_video: bool,
+    kind_label: &str,
+    ctrl: &media::MediaController,
+    video_tex: Option<&egui::TextureHandle>,
+    actions: &mut Vec<MediaUiAction>,
+) {
+    let st = &ctrl.status;
+    let avail_w = ui.available_width().max(180.0);
+
+    if is_video {
+        let stage_h = 185.0;
+        let stage_rect = egui::Frame::new()
+            .fill(Color32::from_rgb(14, 16, 20))
+            .corner_radius(CornerRadius::same(6))
+            .stroke(Stroke::new(1.0, p.border))
+            .show(ui, |ui| {
+                if let Some(tex) = video_tex {
+                    let max_sz = Vec2::new((avail_w - 8.0).max(80.0), 220.0);
+                    ui.vertical_centered(|ui| {
+                        let resp = ui.add(
+                            egui::Image::from_texture(tex)
+                                .max_size(max_sz)
+                                .sense(Sense::click())
+                                .corner_radius(CornerRadius::same(4)),
+                        );
+                        if resp.clicked() {
+                            actions.push(MediaUiAction::TogglePlay);
+                        }
+                    });
+                } else {
+                    let (rect, resp) = ui.allocate_exact_size(
+                        Vec2::new((avail_w - 4.0).max(120.0), stage_h),
+                        Sense::click(),
+                    );
+                    let icon_rect =
+                        egui::Rect::from_center_size(rect.center(), Vec2::splat(38.0));
+                    if st.playing {
+                        icons::draw_pause_icon(ui.painter(), icon_rect, p.accent);
+                    } else {
+                        icons::draw_play_icon(ui.painter(), icon_rect, p.accent);
+                    }
+                    if resp.clicked() {
+                        actions.push(MediaUiAction::TogglePlay);
+                    }
+                }
+            });
+        let _ = stage_rect;
+    } else {
+        egui::Frame::new()
+            .fill(p.card_bg)
+            .corner_radius(CornerRadius::same(6))
+            .stroke(Stroke::new(1.0, p.border))
+            .inner_margin(egui::Margin::symmetric(12, 12))
+            .show(ui, |ui| {
+                ui.set_min_width((avail_w - 24.0).max(120.0));
+                ui.horizontal(|ui| {
+                    let (bars_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(64.0, 36.0), Sense::hover());
+                    let bar_col = Color32::from_rgb(232, 114, 58);
+                    let t = ui.ctx().input(|i| i.time) as f32;
+                    let base_heights = [0.42f32, 0.85, 0.58, 0.95, 0.50, 0.72, 0.38];
+                    for (idx, &bh) in base_heights.iter().enumerate() {
+                        let anim = if st.playing {
+                            0.55 + 0.45 * ((t * 5.2 + idx as f32 * 0.9).sin() * 0.5 + 0.5)
+                        } else {
+                            bh
+                        };
+                        let bw = 5.0;
+                        let x = bars_rect.left() + idx as f32 * 9.0;
+                        let h = (bars_rect.height() * anim).max(4.0);
+                        let r = egui::Rect::from_min_max(
+                            egui::Pos2::new(x, bars_rect.bottom() - h),
+                            egui::Pos2::new(x + bw, bars_rect.bottom()),
+                        );
+                        ui.painter().rect_filled(r, CornerRadius::same(2), bar_col);
+                    }
+                    ui.add_space(10.0);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(kind_label)
+                                .size(12.5)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        let state_lbl = if st.playing {
+                            if is_ru { "Воспроизведение" } else { "Playing" }
+                        } else if is_ru {
+                            "На паузе"
+                        } else {
+                            "Paused"
+                        };
+                        ui.label(
+                            RichText::new(state_lbl)
+                                .size(11.0)
+                                .color(if st.playing { p.accent } else { p.text_secondary }),
+                        );
+                    });
+                });
+            });
+    }
+
+    ui.add_space(8.0);
+    egui::Frame::new()
+        .fill(p.card_bg)
+        .corner_radius(CornerRadius::same(6))
+        .stroke(Stroke::new(1.0, p.border))
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_min_width((avail_w - 20.0).max(120.0));
+
+            if let Some(ref note) = st.backend_note {
+                ui.label(RichText::new(note).size(11.0).color(p.text_secondary));
+                ui.add_space(4.0);
+            }
+
+            // Playback + Timeline Seek row
+            ui.horizontal(|ui| {
+                let (play_rect, play_resp) =
+                    ui.allocate_exact_size(Vec2::new(32.0, 26.0), Sense::click());
+                ui.painter().rect_filled(
+                    play_rect,
+                    CornerRadius::same(5),
+                    if st.playing || play_resp.hovered() {
+                        p.selected_bg
+                    } else {
+                        p.toolbar_bg
+                    },
+                );
+                ui.painter().rect_stroke(
+                    play_rect,
+                    CornerRadius::same(5),
+                    Stroke::new(1.0, if st.playing { p.accent } else { p.border }),
+                    egui::StrokeKind::Inside,
+                );
+                let icon_rect = play_rect.shrink(6.0);
+                if st.playing {
+                    icons::draw_pause_icon(ui.painter(), icon_rect, p.accent);
+                } else {
+                    icons::draw_play_icon(ui.painter(), icon_rect, p.text_primary);
+                }
+                if play_resp
+                    .on_hover_text(if st.playing {
+                        if is_ru { "Пауза" } else { "Pause" }
+                    } else if is_ru {
+                        "Воспроизвести"
+                    } else {
+                        "Play"
+                    })
+                    .clicked()
+                {
+                    actions.push(MediaUiAction::TogglePlay);
+                }
+
+                if ui
+                    .button(if is_ru { "-10с" } else { "-10s" })
+                    .on_hover_text(if is_ru { "Назад на 10 сек" } else { "Back 10s" })
+                    .clicked()
+                {
+                    actions.push(MediaUiAction::Seek((st.position_secs - 10.0).max(0.0)));
+                }
+                if ui
+                    .button(if is_ru { "+10с" } else { "+10s" })
+                    .on_hover_text(if is_ru { "Вперед на 10 сек" } else { "Forward 10s" })
+                    .clicked()
+                {
+                    let next = if st.duration_secs > 0.0 {
+                        (st.position_secs + 10.0).min(st.duration_secs)
+                    } else {
+                        st.position_secs + 10.0
+                    };
+                    actions.push(MediaUiAction::Seek(next));
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let time_txt = format!(
+                        "{} / {}",
+                        media::format_duration(st.position_secs),
+                        media::format_duration(st.duration_secs)
+                    );
+                    ui.label(
+                        RichText::new(time_txt)
+                            .monospace()
+                            .size(11.0)
+                            .color(p.text_secondary),
+                    );
+                });
+            });
+
+            ui.add_space(4.0);
+            let max_dur = st.duration_secs.max(0.1);
+            let mut scrub = st.position_secs.clamp(0.0, max_dur);
+            let slider_w = (ui.available_width() - 4.0).max(80.0);
+            ui.spacing_mut().slider_width = slider_w;
+            if ui
+                .add_enabled(
+                    st.duration_secs > 0.0,
+                    egui::Slider::new(&mut scrub, 0.0..=max_dur).show_value(false),
+                )
+                .changed()
+            {
+                actions.push(MediaUiAction::Seek(scrub));
+            }
+
+            ui.add_space(6.0);
+            // Mute + Volume slider row
+            ui.horizontal(|ui| {
+                let (mute_rect, mute_resp) =
+                    ui.allocate_exact_size(Vec2::new(24.0, 22.0), Sense::click());
+                if mute_resp.hovered() {
+                    ui.painter()
+                        .rect_filled(mute_rect, CornerRadius::same(4), p.card_hover);
+                }
+                let icon_col = if ctrl.muted() {
+                    p.text_secondary
+                } else {
+                    p.text_primary
+                };
+                icons::draw_volume_icon(
+                    ui.painter(),
+                    mute_rect.shrink(3.0),
+                    icon_col,
+                    ctrl.muted() || ctrl.volume() <= 0.001,
+                );
+                if mute_resp
+                    .on_hover_text(if ctrl.muted() {
+                        if is_ru { "Включить звук" } else { "Unmute" }
+                    } else if is_ru {
+                        "Без звука"
+                    } else {
+                        "Mute"
+                    })
+                    .clicked()
+                {
+                    actions.push(MediaUiAction::ToggleMute);
+                }
+
+                let mut vol_pct = if ctrl.muted() {
+                    0.0
+                } else {
+                    (ctrl.volume() * 100.0).round()
+                };
+                let vol_w = (ui.available_width() - 42.0).max(70.0);
+                ui.spacing_mut().slider_width = vol_w;
+                if ui
+                    .add(egui::Slider::new(&mut vol_pct, 0.0..=100.0).show_value(false))
+                    .changed()
+                {
+                    actions.push(MediaUiAction::SetVolume(vol_pct / 100.0));
+                }
+                ui.label(
+                    RichText::new(format!("{}%", vol_pct.round() as u32))
+                        .monospace()
+                        .size(11.0)
+                        .color(p.text_secondary),
+                );
+            });
+        });
+}
+
+fn render_pdf_book_preview(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    is_ru: bool,
+    book: &PdfBookData,
+    pdf: &mut crate::pdf::PdfBookController,
+) {
+    let mut info_parts = vec![String::from(if is_ru { "PDF Книга" } else { "PDF Book" })];
+    if book.total_pages > 0 {
+        info_parts.push(format!(
+            "{}: {}",
+            if is_ru { "Стр." } else { "Pages" },
+            book.total_pages
+        ));
+    }
+    if book.word_count > 0 {
+        info_parts.push(format!(
+            "{}: {}",
+            if is_ru { "Слов" } else { "Words" },
+            format_count(book.word_count)
+        ));
+    }
+    ui.label(
+        RichText::new(info_parts.join("  |  "))
+            .size(11.0)
+            .color(p.text_secondary),
+    );
+    if let Some(ref doc_title) = book.title {
+        ui.label(
+            RichText::new(doc_title)
+                .size(12.0)
+                .strong()
+                .color(p.text_primary),
+        );
+    }
+    if book.encrypted_locked {
+        ui.label(
+            RichText::new(if is_ru {
+                "Документ защищен паролем — рендер страниц недоступен."
+            } else {
+                "Password-protected PDF — page rendering unavailable."
+            })
+            .size(11.0)
+            .color(p.text_secondary),
+        );
+    }
+
+    ui.add_space(4.0);
+    // Toolbar row 1: Mode switcher + Zoom
+    ui.horizontal(|ui| {
+        if pdf.can_render_pages && book.total_pages > 0 {
+            let book_lbl = if is_ru { "Книга" } else { "Book" };
+            let scroll_lbl = if is_ru { "Лента" } else { "Scroll" };
+            if ui
+                .selectable_label(pdf.view_mode == PdfViewMode::Book, book_lbl)
+                .on_hover_text(if is_ru {
+                    "Постраничный режим книги"
+                } else {
+                    "Single-page book mode"
+                })
+                .clicked()
+            {
+                pdf.view_mode = PdfViewMode::Book;
+                pdf.reset_page_scroll = true;
+                pdf.request_with_neighbors(pdf.current_page);
+            }
+            if ui
+                .selectable_label(pdf.view_mode == PdfViewMode::Scroll, scroll_lbl)
+                .on_hover_text(if is_ru {
+                    "Непрерывная лента страниц (вверх-вниз)"
+                } else {
+                    "Continuous vertical scroll mode"
+                })
+                .clicked()
+            {
+                pdf.view_mode = PdfViewMode::Scroll;
+                pdf.pending_scroll_to_page = Some(pdf.current_page);
+                pdf.request_with_neighbors(pdf.current_page);
+            }
+        }
+        let text_lbl = if is_ru { "Текст" } else { "Text" };
+        if ui
+            .selectable_label(pdf.view_mode == PdfViewMode::Text, text_lbl)
+            .clicked()
+        {
+            pdf.view_mode = PdfViewMode::Text;
+        }
+
+        if pdf.view_mode != PdfViewMode::Text && pdf.can_render_pages && book.total_pages > 0 {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button("+").clicked() {
+                    pdf.set_zoom(pdf.zoom + 0.15);
+                }
+                let pct = format!("{}%", (pdf.zoom * 100.0).round() as u32);
+                if ui
+                    .small_button(pct)
+                    .on_hover_text(if is_ru {
+                        "Сбросить масштаб 100%"
+                    } else {
+                        "Reset zoom to 100%"
+                    })
+                    .clicked()
+                {
+                    pdf.set_zoom(1.0);
+                }
+                if ui.small_button("-").clicked() {
+                    pdf.set_zoom(pdf.zoom - 0.15);
+                }
+            });
+        }
+    });
+
+    // Toolbar row 2: Page navigation (Back / Page jump / Forward + slider)
+    let view_pages = pdf.total_pages;
+    if pdf.view_mode != PdfViewMode::Text && pdf.can_render_pages && view_pages > 0 {
+        ui.add_space(3.0);
+        ui.horizontal(|ui| {
+            let cur = pdf.current_page.min(view_pages - 1);
+            let total = view_pages;
+            let prev_btn = ui.add_enabled(cur > 0, egui::Button::new("<").small());
+            if prev_btn
+                .on_hover_text(if is_ru {
+                    "Назад (Left / PageUp)"
+                } else {
+                    "Previous page (Left / PageUp)"
+                })
+                .clicked()
+            {
+                pdf.step_page(-1);
+            }
+
+            let edit = ui.add(
+                TextEdit::singleline(&mut pdf.page_jump_input)
+                    .desired_width(34.0)
+                    .align(egui::Align2::CENTER_CENTER),
+            );
+            if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                pdf.commit_page_jump();
+            }
+            ui.label(
+                RichText::new(format!("/ {total}"))
+                    .size(11.5)
+                    .monospace()
+                    .color(p.text_secondary),
+            );
+
+            let next_btn = ui.add_enabled(cur + 1 < total, egui::Button::new(">").small());
+            if next_btn
+                .on_hover_text(if is_ru {
+                    "Вперёд (Right / PageDown)"
+                } else {
+                    "Next page (Right / PageDown)"
+                })
+                .clicked()
+            {
+                pdf.step_page(1);
+            }
+
+            if total > 1 && ui.available_width() >= 76.0 {
+                let mut page_1 = cur + 1;
+                ui.spacing_mut().slider_width = (ui.available_width() - 6.0).max(40.0);
+                if ui
+                    .add(egui::Slider::new(&mut page_1, 1..=total).show_value(false))
+                    .changed()
+                {
+                    pdf.go_to_page(page_1 - 1);
+                }
+            }
+        });
+    }
+
+    ui.add_space(4.0);
+    let viewer_h = (ui.available_height() - 62.0).max(150.0);
+
+    if pdf.view_mode == PdfViewMode::Text || !pdf.can_render_pages || book.total_pages == 0 {
+        if book.text.is_empty() {
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), viewer_h),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new(if is_ru {
+                            "Текстовый слой не найден в этом PDF."
+                        } else {
+                            "No extractable text layer found in this PDF."
+                        })
+                        .size(11.5)
+                        .color(p.text_secondary),
+                    );
+                },
+            );
+        } else {
+            ScrollArea::vertical()
+                .id_salt("pdf_book_text_scroll")
+                .max_height(viewer_h)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&book.text)
+                                .size(12.0)
+                                .color(p.text_primary),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                    );
+                    if book.truncated {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(if is_ru {
+                                "Текстовый слой сокращён до первых 48 000 символов."
+                            } else {
+                                "Text preview capped at first 48,000 characters."
+                            })
+                            .size(11.0)
+                            .color(p.text_secondary),
+                        );
+                    }
+                });
+        }
+        return;
+    }
+
+    // Book surface container
+    let desk_bg = Color32::from_rgb(16, 20, 26);
+    egui::Frame::new()
+        .fill(desk_bg)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(6, 6))
+        .show(ui, |ui| {
+            let inner_h = (viewer_h - 14.0).max(120.0);
+            let outer_rect = ui.available_rect_before_wrap();
+            let hovered_desk = ui.ctx().input(|i| {
+                i.pointer
+                    .hover_pos()
+                    .is_some_and(|pos| outer_rect.contains(pos) && pos.y <= outer_rect.top() + inner_h)
+            });
+            if hovered_desk {
+                let zoom_delta = ui.ctx().input(|i| {
+                    if i.modifiers.command && i.smooth_scroll_delta.y.abs() > 0.2 {
+                        Some(i.smooth_scroll_delta.y * 0.004)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(dz) = zoom_delta {
+                    pdf.set_zoom(pdf.zoom + dz);
+                }
+            }
+
+            match pdf.view_mode {
+                PdfViewMode::Book => {
+                    let view_pages = pdf.total_pages.max(1);
+                    let cur = pdf.current_page.min(view_pages - 1);
+                    pdf.request_with_neighbors(cur);
+
+                    let mut sa = ScrollArea::both()
+                        .id_salt("pdf_book_page_scroll")
+                        .max_height(inner_h)
+                        .auto_shrink([false, false]);
+                    if pdf.reset_page_scroll {
+                        sa = sa.vertical_scroll_offset(0.0).horizontal_scroll_offset(0.0);
+                        pdf.reset_page_scroll = false;
+                    }
+
+                    sa.show(ui, |ui| {
+                        let avail_w = (ui.available_width() - 10.0).max(180.0);
+                        let page_w = (avail_w * pdf.zoom).max(160.0);
+                        let aspect = book.page_aspects.get(cur).copied().unwrap_or(0.707);
+                        let page_h = (page_w / aspect).max(120.0);
+                        let centered = page_w <= ui.available_width();
+
+                        let draw_book_page = |ui: &mut egui::Ui| {
+                            let (page_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(page_w, page_h), Sense::hover());
+                            paint_pdf_page_sheet(
+                                ui,
+                                page_rect,
+                                cur,
+                                is_ru,
+                                pdf.get_texture(cur),
+                                pdf.is_page_failed(cur),
+                            );
+                        };
+                        if centered {
+                            ui.vertical_centered(draw_book_page);
+                        } else {
+                            draw_book_page(ui);
+                        }
+
+                        ui.add_space(8.0);
+                        ui.vertical_centered(|ui| {
+                            ui.horizontal(|ui| {
+                                let prev_lbl = if is_ru { "< Назад" } else { "< Prev" };
+                                if ui
+                                    .add_enabled(cur > 0, egui::Button::new(prev_lbl).small())
+                                    .clicked()
+                                {
+                                    pdf.step_page(-1);
+                                }
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} {} / {}",
+                                        if is_ru { "Стр." } else { "Page" },
+                                        cur + 1,
+                                        view_pages
+                                    ))
+                                    .size(11.0)
+                                    .color(p.text_secondary),
+                                );
+                                let next_lbl = if is_ru { "Вперёд >" } else { "Next >" };
+                                if ui
+                                    .add_enabled(
+                                        cur + 1 < view_pages,
+                                        egui::Button::new(next_lbl).small(),
+                                    )
+                                    .clicked()
+                                {
+                                    pdf.step_page(1);
+                                }
+                            });
+                            ui.add_space(4.0);
+                        });
+                    });
+                }
+                PdfViewMode::Scroll => {
+                    let view_pages = pdf.total_pages;
+                    ScrollArea::both()
+                        .id_salt("pdf_book_continuous_scroll")
+                        .max_height(inner_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let clip = ui.clip_rect();
+                            let avail_w = (ui.available_width() - 12.0).max(180.0);
+                            let page_w = (avail_w * pdf.zoom).max(160.0);
+                            let mid_y = clip.center().y;
+                            let mut best_page = pdf.current_page.min(view_pages.saturating_sub(1));
+                            let mut best_dist = f32::MAX;
+                            let mut jumped_this_frame = false;
+
+                            for idx in 0..view_pages {
+                                let aspect = book.page_aspects.get(idx).copied().unwrap_or(0.707);
+                                let page_h = (page_w / aspect).max(120.0);
+                                let centered = page_w <= ui.available_width();
+
+                                let draw_slot = |ui: &mut egui::Ui| {
+                                    let resp = ui.allocate_exact_size(
+                                        Vec2::new(page_w, page_h),
+                                        Sense::hover(),
+                                    );
+                                    ui.add_space(3.0);
+                                    ui.label(
+                                        RichText::new(format!("{} / {}", idx + 1, view_pages))
+                                            .size(10.5)
+                                            .color(p.text_secondary),
+                                    );
+                                    ui.add_space(8.0);
+                                    resp
+                                };
+                                let (page_rect, _) = if centered {
+                                    ui.vertical_centered(draw_slot).inner
+                                } else {
+                                    draw_slot(ui)
+                                };
+
+                                if pdf.pending_scroll_to_page == Some(idx) {
+                                    ui.scroll_to_rect(
+                                        page_rect.expand2(Vec2::new(0.0, 4.0)),
+                                        Some(Align::TOP),
+                                    );
+                                    pdf.pending_scroll_to_page = None;
+                                    jumped_this_frame = true;
+                                }
+
+                                let dist = if mid_y < page_rect.top() {
+                                    page_rect.top() - mid_y
+                                } else if mid_y > page_rect.bottom() {
+                                    mid_y - page_rect.bottom()
+                                } else {
+                                    0.0
+                                };
+                                if dist < best_dist {
+                                    best_dist = dist;
+                                    best_page = idx;
+                                }
+
+                                if clip.expand(450.0).intersects(page_rect) {
+                                    pdf.ensure_page_requested(idx);
+                                }
+                                if clip.expand(40.0).intersects(page_rect) {
+                                    paint_pdf_page_sheet(
+                                        ui,
+                                        page_rect,
+                                        idx,
+                                        is_ru,
+                                        pdf.get_texture(idx),
+                                        pdf.is_page_failed(idx),
+                                    );
+                                }
+                            }
+
+                            if !jumped_this_frame && pdf.pending_scroll_to_page.is_none() {
+                                pdf.sync_scroll_page(best_page);
+                            }
+                        });
+                }
+                PdfViewMode::Text => {}
+            }
+        });
+}
+
+fn paint_pdf_page_sheet(
+    ui: &mut egui::Ui,
+    page_rect: egui::Rect,
+    page_idx: usize,
+    is_ru: bool,
+    tex: Option<&egui::TextureHandle>,
+    failed: bool,
+) {
+    ui.painter()
+        .rect_filled(page_rect, CornerRadius::same(4), Color32::WHITE);
+    ui.painter().rect_stroke(
+        page_rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0, Color32::from_rgb(52, 58, 68)),
+        egui::StrokeKind::Outside,
+    );
+    if let Some(handle) = tex {
+        ui.put(
+            page_rect,
+            egui::Image::from_texture(handle)
+                .fit_to_exact_size(page_rect.size())
+                .corner_radius(CornerRadius::same(3)),
+        );
+    } else {
+        let lbl = if failed {
+            if is_ru {
+                format!("Ошибка рендера стр. {}", page_idx + 1)
+            } else {
+                format!("Failed to render page {}", page_idx + 1)
+            }
+        } else if is_ru {
+            format!("Страница {}...", page_idx + 1)
+        } else {
+            format!("Page {}...", page_idx + 1)
+        };
+        ui.painter().text(
+            page_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            lbl,
+            egui::FontId::proportional(13.0),
+            Color32::from_rgb(120, 126, 138),
+        );
+    }
 }
 
 fn configure_fonts(ctx: &Context) {

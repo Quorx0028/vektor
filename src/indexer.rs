@@ -662,7 +662,7 @@ mod tests {
             modified_secs: 1700000000,
         });
         idx.entries.push(IndexedEntry {
-            name: ".mineclitor".into(),
+            name: ".mineconfig".into(),
             parent_id: pid2,
             flags: FLAG_HIDDEN,
             size: 4096,
@@ -680,7 +680,7 @@ mod tests {
         assert_eq!(loaded.entries.len(), 2);
         assert_eq!(loaded.entries[0].name.as_ref(), "minecraft");
         assert!(loaded.entries[0].is_dir());
-        assert_eq!(loaded.entries[1].name.as_ref(), ".mineclitor");
+        assert_eq!(loaded.entries[1].name.as_ref(), ".mineconfig");
         assert!(loaded.entries[1].is_hidden());
     }
 
