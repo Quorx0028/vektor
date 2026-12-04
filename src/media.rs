@@ -865,7 +865,13 @@ mod platform {
     impl PlatformMedia {
         pub fn open(path: &Path, _is_video: bool, volume: f32, muted: bool) -> Option<Self> {
             static SEQ: AtomicU64 = AtomicU64::new(1);
-            let sock_path = std::env::temp_dir().join(format!(
+            let run_dir = crate::settings::app_data_dir().join("run");
+            let sock_base = if crate::settings::ensure_private_dir(&run_dir).is_ok() {
+                run_dir
+            } else {
+                std::env::temp_dir()
+            };
+            let sock_path = sock_base.join(format!(
                 "vektor_mpv_{}_{}.sock",
                 std::process::id(),
                 SEQ.fetch_add(1, Ordering::Relaxed)

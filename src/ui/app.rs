@@ -10,10 +10,12 @@ use crate::pdf::{PdfBookData, PdfViewMode};
 use crate::preview::{PreviewData, PreviewManager, PreviewMeta};
 use crate::search::{self, SearchQuery, SearchResponse, SearchTypeFilter};
 use crate::settings::{
-    AppSettings, Language, RowDensity, SearchScope, SortField, StartView, ThemeMode, ViewMode,
+    AppSettings, AutoUpdateMode, Language, RowDensity, SearchScope, SortField, StartView,
+    ThemeMode, ViewMode,
 };
 use crate::ui::icons;
 use crate::ui::theme::{Palette, apply_theme};
+use crate::updater::{CURRENT_VERSION, UpdateManager, UpdateStatus};
 use egui::{
     Align, Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, Key, Layout,
     RichText, ScrollArea, Sense, Stroke, TextEdit, Vec2,
@@ -61,12 +63,21 @@ impl PaneState {
     }
 
     fn navigate_to(&mut self, loc: Location, settings: &AppSettings) {
+        const MAX_HISTORY: usize = 128;
         if self.location != loc {
             self.history.truncate(self.history_idx + 1);
             self.history.push(loc.clone());
+            if self.history.len() > MAX_HISTORY {
+                let drop_n = self.history.len() - MAX_HISTORY;
+                self.history.drain(0..drop_n);
+            }
             self.history_idx = self.history.len() - 1;
             self.location = loc;
-            self.items.clear();
+            if self.items.capacity() > 4096 {
+                self.items = Vec::new();
+            } else {
+                self.items.clear();
+            }
         }
         self.selected.clear();
         reload_pane_dir(self, settings);
@@ -76,7 +87,11 @@ impl PaneState {
         if self.history_idx > 0 {
             self.history_idx -= 1;
             self.location = self.history[self.history_idx].clone();
-            self.items.clear();
+            if self.items.capacity() > 4096 {
+                self.items = Vec::new();
+            } else {
+                self.items.clear();
+            }
             self.selected.clear();
             reload_pane_dir(self, settings);
             true
@@ -89,7 +104,11 @@ impl PaneState {
         if self.history_idx + 1 < self.history.len() {
             self.history_idx += 1;
             self.location = self.history[self.history_idx].clone();
-            self.items.clear();
+            if self.items.capacity() > 4096 {
+                self.items = Vec::new();
+            } else {
+                self.items.clear();
+            }
             self.selected.clear();
             reload_pane_dir(self, settings);
             true
@@ -189,6 +208,8 @@ pub struct VektorApp {
     job_mgr: JobManager,
     preview: PreviewManager,
     os_icons: OsIconCache,
+    updater: UpdateManager,
+    update_status: UpdateStatus,
     pending_props: Option<PendingProperties>,
     rename_undo_stack: Vec<(PathBuf, PathBuf)>,
     watcher_warn_shown: bool,
@@ -270,12 +291,18 @@ impl VektorApp {
             Location::Folder(p) => p.to_string_lossy().to_string(),
         };
 
+        let updater = UpdateManager::new();
+        updater.maybe_schedule_startup_check(settings.auto_update, settings.last_update_check_secs);
+        let update_status = updater.status();
+
         Self {
             settings,
             index_mgr,
             job_mgr: JobManager::new(),
             preview: PreviewManager::new(),
             os_icons: OsIconCache::new(),
+            updater,
+            update_status,
             pending_props: None,
             rename_undo_stack: Vec::new(),
             watcher_warn_shown: false,
@@ -308,6 +335,20 @@ impl VektorApp {
 
     fn set_notice(&mut self, msg: impl Into<String>, is_error: bool) {
         self.status_notice = Some((msg.into(), is_error, Instant::now()));
+    }
+
+    fn trigger_update_restart(&mut self, ctx: &Context) {
+        match self.updater.apply_ready_update(true) {
+            Ok(true) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Ok(false) => self.set_notice(
+                self.t("Обновление еще не готово", "Update is not ready yet"),
+                false,
+            ),
+            Err(err) => {
+                self.update_status = UpdateStatus::Error(err.clone());
+                self.set_notice(err, true);
+            }
+        }
     }
 
     fn save_settings(&mut self) {
@@ -646,6 +687,18 @@ impl VektorApp {
             any_pending = true;
         }
         if self.os_icons.poll(ctx) {
+            any_pending = true;
+        }
+        let upd_poll = self.updater.poll();
+        if let Some(ts) = upd_poll.checked_secs {
+            self.settings.last_update_check_secs = ts;
+            let _ = self.settings.save();
+        }
+        self.update_status = upd_poll.status;
+        if matches!(
+            self.update_status,
+            UpdateStatus::Checking | UpdateStatus::Downloading { .. }
+        ) {
             any_pending = true;
         }
 
@@ -1015,6 +1068,12 @@ impl VektorApp {
 }
 
 impl eframe::App for VektorApp {
+    fn on_exit(&mut self) {
+        if self.settings.auto_update == AutoUpdateMode::Auto {
+            let _ = self.updater.apply_ready_update(false);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if !self.fonts_configured {
@@ -1128,12 +1187,48 @@ impl VektorApp {
                         self.open_new_tab(Location::Home);
                     }
 
+                    let mut trigger_restart = false;
+                    let mut trigger_download = false;
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let settings_lbl = self.t("Настройки", "Settings");
                         if ui.button(settings_lbl).clicked() {
                             self.modal = ModalState::Settings;
                         }
+                        match &self.update_status {
+                            UpdateStatus::ReadyToInstall { version } => {
+                                let label = format!(
+                                    "{} v{version}",
+                                    self.t("Обновить до", "Update to")
+                                );
+                                if ui
+                                    .button(RichText::new(label).color(p.accent))
+                                    .on_hover_text(self.t(
+                                        "Установить скачанное обновление и перезапустить",
+                                        "Install downloaded update and restart",
+                                    ))
+                                    .clicked()
+                                {
+                                    trigger_restart = true;
+                                }
+                            }
+                            UpdateStatus::Available { version, .. } => {
+                                let label = format!(
+                                    "{} v{version}",
+                                    self.t("Скачать", "Download")
+                                );
+                                if ui.button(RichText::new(label).color(p.accent)).clicked() {
+                                    trigger_download = true;
+                                }
+                            }
+                            _ => {}
+                        }
                     });
+                    if trigger_restart {
+                        let top_ctx = ui.ctx().clone();
+                        self.trigger_update_restart(&top_ctx);
+                    } else if trigger_download {
+                        self.updater.download_available();
+                    }
                 });
                 let y = panel_rect.bottom() + f32::from(pad_v);
                 ui.painter().hline(
@@ -3999,6 +4094,10 @@ impl VektorApp {
                                 match fs_ops::rename_item(&target, &new_name) {
                                     Ok(renamed) => {
                                         if renamed != target {
+                                            const MAX_RENAME_UNDO: usize = 128;
+                                            if self.rename_undo_stack.len() >= MAX_RENAME_UNDO {
+                                                self.rename_undo_stack.remove(0);
+                                            }
                                             self.rename_undo_stack
                                                 .push((renamed.clone(), target.clone()));
                                         }
@@ -4127,6 +4226,7 @@ impl VektorApp {
                     .default_width(480.0)
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .show(ctx, |ui| {
+                        ScrollArea::vertical().max_height(460.0).show(ui, |ui| {
                         let mut changed = false;
 
                         ui.label(RichText::new(if is_ru { "Внешний вид" } else { "Appearance" }).strong());
@@ -4357,9 +4457,155 @@ impl VektorApp {
                             ui.label(RichText::new(warn).size(11.5).color(p.danger));
                         }
 
+                        ui.separator();
+                        ui.label(RichText::new(if is_ru { "Обновления" } else { "Updates" }).strong());
+                        ui.label(
+                            RichText::new(format!(
+                                "{} v{CURRENT_VERSION}",
+                                if is_ru { "Текущая версия:" } else { "Current version:" }
+                            ))
+                            .size(11.5)
+                            .color(p.text_secondary),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(if is_ru { "Режим:" } else { "Mode:" });
+                            for (mode, ru_l, en_l) in [
+                                (
+                                    AutoUpdateMode::Auto,
+                                    "Вкл (фоном и при закрытии)",
+                                    "Auto (background + on close)",
+                                ),
+                                (
+                                    AutoUpdateMode::NotifyOnly,
+                                    "Только уведомлять",
+                                    "Notify only",
+                                ),
+                                (AutoUpdateMode::Disabled, "Выкл", "Off"),
+                            ] {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.settings.auto_update,
+                                        mode,
+                                        if is_ru { ru_l } else { en_l },
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                    if mode == AutoUpdateMode::Auto
+                                        && matches!(
+                                            self.update_status,
+                                            UpdateStatus::Available { .. }
+                                        )
+                                    {
+                                        self.updater.download_available();
+                                    }
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            let busy = matches!(
+                                self.update_status,
+                                UpdateStatus::Checking | UpdateStatus::Downloading { .. }
+                            );
+                            if ui
+                                .add_enabled(
+                                    !busy,
+                                    egui::Button::new(if is_ru {
+                                        "Проверить сейчас"
+                                    } else {
+                                        "Check now"
+                                    }),
+                                )
+                                .clicked()
+                            {
+                                self.updater
+                                    .check_now(self.settings.auto_update == AutoUpdateMode::Auto);
+                            }
+
+                            match self.update_status.clone() {
+                                UpdateStatus::Idle => {}
+                                UpdateStatus::Checking => {
+                                    ui.label(
+                                        RichText::new(if is_ru {
+                                            "Проверка обновлений..."
+                                        } else {
+                                            "Checking for updates..."
+                                        })
+                                        .size(11.5)
+                                        .color(p.text_secondary),
+                                    );
+                                }
+                                UpdateStatus::Downloading { version } => {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} v{version}...",
+                                            if is_ru { "Скачивание" } else { "Downloading" }
+                                        ))
+                                        .size(11.5)
+                                        .color(p.accent),
+                                    );
+                                }
+                                UpdateStatus::Available { version, .. } => {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} v{version}",
+                                            if is_ru { "Доступна" } else { "Available:" }
+                                        ))
+                                        .size(11.5)
+                                        .color(p.accent),
+                                    );
+                                    if ui
+                                        .button(if is_ru { "Скачать" } else { "Download" })
+                                        .clicked()
+                                    {
+                                        self.updater.download_available();
+                                    }
+                                }
+                                UpdateStatus::ReadyToInstall { version } => {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "v{version} {}",
+                                            if is_ru {
+                                                "готова к установке"
+                                            } else {
+                                                "ready to install"
+                                            }
+                                        ))
+                                        .size(11.5)
+                                        .color(p.accent),
+                                    );
+                                    if ui
+                                        .button(if is_ru {
+                                            "Перезапустить и обновить"
+                                        } else {
+                                            "Restart & update"
+                                        })
+                                        .clicked()
+                                    {
+                                        self.trigger_update_restart(ctx);
+                                    }
+                                }
+                                UpdateStatus::UpToDate { .. } => {
+                                    ui.label(
+                                        RichText::new(if is_ru {
+                                            "Установлена актуальная версия"
+                                        } else {
+                                            "Up to date"
+                                        })
+                                        .size(11.5)
+                                        .color(p.text_secondary),
+                                    );
+                                }
+                                UpdateStatus::Error(err) => {
+                                    ui.label(RichText::new(err).size(11.5).color(p.danger));
+                                }
+                            }
+                        });
+
                         if changed {
                             self.save_settings();
                         }
+                        });
                     });
                 if !open {
                     next_modal = Some(ModalState::None);

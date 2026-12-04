@@ -1,5 +1,5 @@
 use crate::fs_ops::{is_hidden_meta, system_time_to_secs};
-use crate::settings::index_cache_path;
+use crate::settings::{ensure_private_dir, index_cache_path, set_private_file_perms};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -77,10 +77,12 @@ impl FileIndex {
 
     pub fn save_to_disk(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("Cache mkdir error: {e}"))?;
+            ensure_private_dir(parent)
+                .map_err(|e| format!("Cache mkdir error: {e}"))?;
         }
         let tmp_path = path.with_extension("tmp");
         let file = File::create(&tmp_path).map_err(|e| format!("Cache create error: {e}"))?;
+        set_private_file_perms(&tmp_path);
         let mut w = BufWriter::with_capacity(256 * 1024, file);
 
         w.write_all(CACHE_MAGIC).map_err(|e| e.to_string())?;
@@ -121,6 +123,7 @@ impl FileIndex {
             let _ = fs::remove_file(&tmp_path);
             return Err(format!("Cache rename error: {e}"));
         }
+        set_private_file_perms(path);
         Ok(())
     }
 

@@ -164,3 +164,88 @@ jobs:
         run: |
           TAG="${{ needs.create_release.outputs.tag }}"
           gh release upload "$TAG" vektor-${TAG}-${{ matrix.artifact_name }}* --repo "${{ github.repository }}" --clobber
+
+      - name: Generate update manifest fragment (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          TAG="${{ needs.create_release.outputs.tag }}"
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            FILE="vektor-${TAG}-${{ matrix.artifact_name }}.zip"
+            SHA=$(shasum -a 256 "$FILE" | awk '{print $1}')
+            SIZE=$(stat -f%z "$FILE")
+          else
+            FILE="vektor-${TAG}-${{ matrix.artifact_name }}.tar.gz"
+            SHA=$(sha256sum "$FILE" | awk '{print $1}')
+            SIZE=$(stat -c%s "$FILE")
+          fi
+          mkdir -p manifest_fragments
+          cat > "manifest_fragments/${{ matrix.artifact_name }}.json" << EOF
+          {
+            "target": "${{ matrix.artifact_name }}",
+            "url": "https://github.com/${{ github.repository }}/releases/download/${TAG}/${FILE}",
+            "sha256": "${SHA}",
+            "size": ${SIZE}
+          }
+          EOF
+
+      - name: Generate update manifest fragment (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = "${{ needs.create_release.outputs.tag }}"
+          $file = "vektor-$tag-${{ matrix.artifact_name }}.zip"
+          $sha = (Get-FileHash -Path $file -Algorithm SHA256).Hash.ToLower()
+          $size = (Get-Item $file).Length
+          New-Item -ItemType Directory -Force -Path manifest_fragments | Out-Null
+          @{
+            target = "${{ matrix.artifact_name }}"
+            url    = "https://github.com/${{ github.repository }}/releases/download/$tag/$file"
+            sha256 = $sha
+            size   = $size
+          } | ConvertTo-Json | Set-Content -Encoding UTF8 "manifest_fragments/${{ matrix.artifact_name }}.json"
+
+      - name: Upload manifest fragment
+        uses: actions/upload-artifact@v4
+        with:
+          name: manifest-${{ matrix.artifact_name }}
+          path: manifest_fragments/${{ matrix.artifact_name }}.json
+
+  publish_manifest:
+    name: Publish Update Manifest
+    needs: [create_release, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: manifest-*
+          path: manifest_fragments
+          merge-multiple: true
+
+      - name: Build manifest.json
+        env:
+          TAG: ${{ needs.create_release.outputs.tag }}
+        run: |
+          python3 - << 'PY'
+          import glob, json, os
+          tag = os.environ["TAG"]
+          ver = tag.lstrip("vV")
+          targets = {}
+          for path in sorted(glob.glob("manifest_fragments/*.json")):
+              with open(path, "r", encoding="utf-8-sig") as f:
+                  item = json.load(f)
+              targets[item["target"]] = {
+                  "url": item["url"],
+                  "sha256": item["sha256"],
+                  "size": item["size"],
+              }
+          with open("manifest.json", "w", encoding="utf-8") as f:
+              json.dump({"version": ver, "tag": tag, "targets": targets}, f, indent=2)
+          PY
+
+      - name: Upload manifest.json to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ needs.create_release.outputs.tag }}"
+          gh release upload "$TAG" manifest.json --repo "${{ github.repository }}" --clobber

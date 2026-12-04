@@ -1,0 +1,1840 @@
+use crate::settings::{AutoUpdateMode, app_data_dir, ensure_private_dir};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const MANIFEST_URL: &str =
+    "https://github.com/Quorx0028/vektor/releases/latest/download/manifest.json";
+const ALLOWED_URL_PREFIX: &str = "https://github.com/Quorx0028/vektor/releases/download/";
+const CHECK_INTERVAL_SECS: u64 = 6 * 3600;
+const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+const MAX_ARCHIVE_BYTES: usize = 128 * 1024 * 1024;
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct UpdateTarget {
+    pub url: String,
+    pub sha256: String,
+    #[serde(default)]
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct UpdateManifest {
+    pub version: String,
+    #[serde(default)]
+    pub tag: String,
+    pub targets: HashMap<String, UpdateTarget>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedUpdate {
+    pub version: String,
+    pub sha256: String,
+    pub payload_path: PathBuf,
+    pub is_app_bundle: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateStatus {
+    Idle,
+    Checking,
+    Available {
+        version: String,
+        url: String,
+        sha256: String,
+        size: u64,
+    },
+    Downloading {
+        version: String,
+    },
+    ReadyToInstall {
+        version: String,
+    },
+    UpToDate {
+        version: String,
+    },
+    Error(String),
+}
+
+struct SharedUpdateState {
+    status: UpdateStatus,
+    staged: Option<StagedUpdate>,
+    in_flight: bool,
+    applied_on_this_run: bool,
+    checked_secs_to_persist: Option<u64>,
+}
+
+pub struct UpdateManager {
+    shared: Arc<Mutex<SharedUpdateState>>,
+    updates_dir: PathBuf,
+}
+
+pub struct UpdatePollResult {
+    pub status: UpdateStatus,
+    pub checked_secs: Option<u64>,
+}
+
+impl Default for UpdateManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UpdateManager {
+    pub fn new() -> Self {
+        let updates_dir = app_data_dir().join("updates");
+        cleanup_old_binary();
+        let staged = load_valid_staged(&updates_dir);
+        let initial_status = match &staged {
+            Some(s) => UpdateStatus::ReadyToInstall {
+                version: s.version.clone(),
+            },
+            None => UpdateStatus::Idle,
+        };
+        Self {
+            shared: Arc::new(Mutex::new(SharedUpdateState {
+                status: initial_status,
+                staged,
+                in_flight: false,
+                applied_on_this_run: false,
+                checked_secs_to_persist: None,
+            })),
+            updates_dir,
+        }
+    }
+
+    pub fn maybe_schedule_startup_check(&self, mode: AutoUpdateMode, last_check_secs: u64) {
+        if mode == AutoUpdateMode::Disabled {
+            return;
+        }
+        let now = unix_now_secs();
+        if last_check_secs > 0 && now.saturating_sub(last_check_secs) < CHECK_INTERVAL_SECS {
+            return;
+        }
+        self.spawn_check(mode == AutoUpdateMode::Auto, true);
+    }
+
+    pub fn check_now(&self, auto_download: bool) {
+        self.spawn_check(auto_download, false);
+    }
+
+    pub fn download_available(&self) {
+        let available = {
+            let Ok(mut guard) = self.shared.lock() else {
+                return;
+            };
+            if guard.in_flight {
+                return;
+            }
+            let UpdateStatus::Available {
+                version,
+                url,
+                sha256,
+                size,
+            } = guard.status.clone()
+            else {
+                return;
+            };
+            guard.in_flight = true;
+            guard.status = UpdateStatus::Downloading {
+                version: version.clone(),
+            };
+            (version, url, sha256, size)
+        };
+
+        let shared = Arc::clone(&self.shared);
+        let updates_dir = self.updates_dir.clone();
+        thread::spawn(move || {
+            let (version, url, sha256, size) = available;
+            let res = download_and_stage(&updates_dir, &version, &url, &sha256, size);
+            if let Ok(mut guard) = shared.lock() {
+                guard.in_flight = false;
+                match res {
+                    Ok(staged) => {
+                        guard.status = UpdateStatus::ReadyToInstall {
+                            version: staged.version.clone(),
+                        };
+                        guard.staged = Some(staged);
+                    }
+                    Err(err) => {
+                        guard.status = UpdateStatus::Error(err);
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn poll(&self) -> UpdatePollResult {
+        let Ok(mut guard) = self.shared.lock() else {
+            return UpdatePollResult {
+                status: UpdateStatus::Idle,
+                checked_secs: None,
+            };
+        };
+        UpdatePollResult {
+            status: guard.status.clone(),
+            checked_secs: guard.checked_secs_to_persist.take(),
+        }
+    }
+
+    pub fn status(&self) -> UpdateStatus {
+        self.shared
+            .lock()
+            .map(|g| g.status.clone())
+            .unwrap_or(UpdateStatus::Idle)
+    }
+
+    pub fn apply_ready_update(&self, relaunch: bool) -> Result<bool, String> {
+        let staged = {
+            let Ok(mut guard) = self.shared.lock() else {
+                return Ok(false);
+            };
+            if guard.applied_on_this_run {
+                return Ok(false);
+            }
+            let Some(staged) = guard.staged.take() else {
+                return Ok(false);
+            };
+            guard.applied_on_this_run = true;
+            staged
+        };
+
+        if !staged.payload_path.exists() {
+            return Err(String::from("Staged update payload is missing"));
+        }
+
+        let res = install_staged_payload(&staged, &self.updates_dir, relaunch);
+        if res.is_err()
+            && let Ok(mut guard) = self.shared.lock()
+        {
+            guard.applied_on_this_run = false;
+            guard.staged = Some(staged);
+        }
+        res.map(|()| true)
+    }
+
+    fn spawn_check(&self, auto_download: bool, initial_delay: bool) {
+        {
+            let Ok(mut guard) = self.shared.lock() else {
+                return;
+            };
+            if guard.in_flight {
+                return;
+            }
+            guard.in_flight = true;
+            if guard.staged.is_none() {
+                guard.status = UpdateStatus::Checking;
+            }
+        }
+
+        let shared = Arc::clone(&self.shared);
+        let updates_dir = self.updates_dir.clone();
+        thread::spawn(move || {
+            if initial_delay {
+                thread::sleep(Duration::from_secs(3));
+            }
+            let manifest_res = fetch_manifest(MANIFEST_URL);
+            let now = unix_now_secs();
+            match manifest_res {
+                Err(err) => {
+                    if let Ok(mut guard) = shared.lock() {
+                        guard.in_flight = false;
+                        if let Some(ref s) = guard.staged {
+                            guard.status = UpdateStatus::ReadyToInstall {
+                                version: s.version.clone(),
+                            };
+                        } else if !initial_delay {
+                            guard.status = UpdateStatus::Error(err);
+                        } else {
+                            guard.status = UpdateStatus::Idle;
+                        }
+                    }
+                }
+                Ok(manifest) => {
+                    if let Ok(mut guard) = shared.lock() {
+                        guard.checked_secs_to_persist = Some(now);
+                    }
+                    let clean_ver = manifest.version.trim_start_matches(['v', 'V']).to_string();
+                    if !is_newer_version(CURRENT_VERSION, &clean_ver) {
+                        let _ = clear_staged(&updates_dir);
+                        if let Ok(mut guard) = shared.lock() {
+                            guard.in_flight = false;
+                            guard.staged = None;
+                            guard.status = UpdateStatus::UpToDate {
+                                version: CURRENT_VERSION.to_string(),
+                            };
+                        }
+                        return;
+                    }
+
+                    let Some(target_key) = current_platform_key() else {
+                        if let Ok(mut guard) = shared.lock() {
+                            guard.in_flight = false;
+                            guard.status = UpdateStatus::Error(String::from(
+                                "Unsupported platform for auto-update",
+                            ));
+                        }
+                        return;
+                    };
+
+                    let Some(target) = manifest.targets.get(target_key).cloned() else {
+                        if let Ok(mut guard) = shared.lock() {
+                            guard.in_flight = false;
+                            guard.status = UpdateStatus::Error(format!(
+                                "No release target for {target_key}"
+                            ));
+                        }
+                        return;
+                    };
+
+                    if let Err(err) = validate_target(&target) {
+                        if let Ok(mut guard) = shared.lock() {
+                            guard.in_flight = false;
+                            guard.status = UpdateStatus::Error(err);
+                        }
+                        return;
+                    }
+
+                    let already_staged = {
+                        let Ok(guard) = shared.lock() else {
+                            return;
+                        };
+                        guard.staged.as_ref().is_some_and(|s| {
+                            s.version == clean_ver
+                                && s.sha256.eq_ignore_ascii_case(&target.sha256)
+                                && s.payload_path.exists()
+                        })
+                    };
+
+                    if already_staged {
+                        if let Ok(mut guard) = shared.lock() {
+                            guard.in_flight = false;
+                            guard.status = UpdateStatus::ReadyToInstall { version: clean_ver };
+                        }
+                        return;
+                    }
+
+                    if !auto_download {
+                        if let Ok(mut guard) = shared.lock() {
+                            guard.in_flight = false;
+                            guard.status = UpdateStatus::Available {
+                                version: clean_ver,
+                                url: target.url,
+                                sha256: target.sha256,
+                                size: target.size,
+                            };
+                        }
+                        return;
+                    }
+
+                    if let Ok(mut guard) = shared.lock() {
+                        guard.status = UpdateStatus::Downloading {
+                            version: clean_ver.clone(),
+                        };
+                    }
+
+                    let stage_res = download_and_stage(
+                        &updates_dir,
+                        &clean_ver,
+                        &target.url,
+                        &target.sha256,
+                        target.size,
+                    );
+                    if let Ok(mut guard) = shared.lock() {
+                        guard.in_flight = false;
+                        match stage_res {
+                            Ok(staged) => {
+                                guard.status = UpdateStatus::ReadyToInstall {
+                                    version: staged.version.clone(),
+                                };
+                                guard.staged = Some(staged);
+                            }
+                            Err(err) => {
+                                guard.status = UpdateStatus::Error(err);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+pub fn current_platform_key() -> Option<&'static str> {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some("macos-arm64")
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        Some("macos-x86_64")
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Some("linux-x86_64")
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        Some("windows-x86_64")
+    } else {
+        None
+    }
+}
+
+pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+pub fn is_newer_version(current: &str, candidate: &str) -> bool {
+    match (parse_semver(current), parse_semver(candidate)) {
+        (Some(cur), Some(cand)) => cand > cur,
+        _ => false,
+    }
+}
+
+pub fn validate_target(target: &UpdateTarget) -> Result<(), String> {
+    let lower = target.url.to_ascii_lowercase();
+    if !target.url.starts_with(ALLOWED_URL_PREFIX)
+        || target.url.chars().any(|c| c.is_control() || c.is_whitespace())
+        || target.url.contains(['?', '#'])
+        || target.url.contains("..")
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+    {
+        return Err(String::from("Untrusted update download URL"));
+    }
+    if target.sha256.len() != 64 || !target.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(String::from("Invalid update checksum in manifest"));
+    }
+    if target.size > MAX_ARCHIVE_BYTES as u64 {
+        return Err(String::from("Update archive exceeds maximum allowed size"));
+    }
+    Ok(())
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn staged_meta_path(updates_dir: &Path) -> PathBuf {
+    updates_dir.join("staged.json")
+}
+
+fn load_valid_staged(updates_dir: &Path) -> Option<StagedUpdate> {
+    let meta_path = staged_meta_path(updates_dir);
+    let raw = fs::read_to_string(&meta_path).ok()?;
+    let staged: StagedUpdate = serde_json::from_str(&raw).ok()?;
+    if !is_newer_version(CURRENT_VERSION, &staged.version) || !staged.payload_path.exists() {
+        let _ = clear_staged(updates_dir);
+        return None;
+    }
+    Some(staged)
+}
+
+fn clear_staged(updates_dir: &Path) -> std::io::Result<()> {
+    let _ = fs::remove_file(staged_meta_path(updates_dir));
+    let staged_dir = updates_dir.join("staged");
+    if staged_dir.exists() {
+        fs::remove_dir_all(staged_dir)?;
+    }
+    Ok(())
+}
+
+fn fetch_manifest(url: &str) -> Result<UpdateManifest, String> {
+    let bytes = http_get_bytes(url, MAX_MANIFEST_BYTES)?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("Invalid update manifest: {e}"))
+}
+
+fn download_and_stage(
+    updates_dir: &Path,
+    version: &str,
+    url: &str,
+    expected_sha256: &str,
+    expected_size: u64,
+) -> Result<StagedUpdate, String> {
+    ensure_private_dir(updates_dir)
+        .map_err(|e| format!("Failed to create updates dir: {e}"))?;
+    let archive_part = updates_dir.join("update.part");
+    let _ = fs::remove_file(&archive_part);
+
+    http_download_file(url, &archive_part, MAX_ARCHIVE_BYTES)?;
+
+    let meta = fs::metadata(&archive_part).map_err(|e| format!("Download read error: {e}"))?;
+    if expected_size > 0 && meta.len() != expected_size {
+        let _ = fs::remove_file(&archive_part);
+        return Err(format!(
+            "Downloaded size mismatch (expected {expected_size}, got {})",
+            meta.len()
+        ));
+    }
+
+    let actual_sha = sha256_file_hex(&archive_part)?;
+    if !actual_sha.eq_ignore_ascii_case(expected_sha256) {
+        let _ = fs::remove_file(&archive_part);
+        return Err(String::from("Update SHA-256 verification failed"));
+    }
+
+    let staged_dir = updates_dir.join("staged");
+    if staged_dir.exists() {
+        fs::remove_dir_all(&staged_dir).map_err(|e| format!("Failed to clear staging dir: {e}"))?;
+    }
+    fs::create_dir_all(&staged_dir).map_err(|e| format!("Failed to create staging dir: {e}"))?;
+
+    let (payload_path, is_app_bundle) = extract_staged_payload(&archive_part, &staged_dir)?;
+    let _ = fs::remove_file(&archive_part);
+
+    let staged = StagedUpdate {
+        version: version.to_string(),
+        sha256: actual_sha,
+        payload_path,
+        is_app_bundle,
+    };
+    let json = serde_json::to_string_pretty(&staged)
+        .map_err(|e| format!("Failed to encode staged metadata: {e}"))?;
+    fs::write(staged_meta_path(updates_dir), json)
+        .map_err(|e| format!("Failed to save staged metadata: {e}"))?;
+    Ok(staged)
+}
+
+#[cfg(target_os = "macos")]
+fn extract_staged_payload(archive_path: &Path, staged_dir: &Path) -> Result<(PathBuf, bool), String> {
+    let status = Command::new("/usr/bin/ditto")
+        .arg("-x")
+        .arg("-k")
+        .arg(archive_path)
+        .arg(staged_dir)
+        .status()
+        .map_err(|e| format!("Failed to unpack macOS update: {e}"))?;
+    if !status.success() {
+        return Err(String::from("Failed to extract macOS update archive"));
+    }
+
+    let running_in_bundle = current_macos_app_bundle().is_some();
+    let app_bundle = staged_dir.join("Vektor.app");
+    if running_in_bundle && app_bundle.join("Contents/MacOS/Vektor").is_file() {
+        return Ok((app_bundle, true));
+    }
+    let standalone = staged_dir.join("vektor");
+    if standalone.is_file() {
+        return Ok((standalone, false));
+    }
+    if app_bundle.join("Contents/MacOS/Vektor").is_file() {
+        return Ok((app_bundle, true));
+    }
+    Err(String::from("Vektor binary not found in macOS archive"))
+}
+
+#[cfg(target_os = "linux")]
+fn extract_staged_payload(archive_path: &Path, staged_dir: &Path) -> Result<(PathBuf, bool), String> {
+    let dest = staged_dir.join("vektor");
+    extract_tar_gz_entry(archive_path, "vektor", &dest, MAX_ARCHIVE_BYTES)?;
+    Ok((dest, false))
+}
+
+#[cfg(target_os = "windows")]
+fn extract_staged_payload(archive_path: &Path, staged_dir: &Path) -> Result<(PathBuf, bool), String> {
+    let dest = staged_dir.join("vektor.exe");
+    extract_zip_entry(archive_path, "vektor.exe", &dest, MAX_ARCHIVE_BYTES)?;
+    Ok((dest, false))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn extract_staged_payload(_archive_path: &Path, _staged_dir: &Path) -> Result<(PathBuf, bool), String> {
+    Err(String::from("Unsupported platform for extraction"))
+}
+
+#[cfg(target_os = "macos")]
+fn current_macos_app_bundle() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name()?.to_str()? != "MacOS" {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name()?.to_str()? != "Contents" {
+        return None;
+    }
+    let bundle = contents_dir.parent()?;
+    if bundle.extension()?.to_str()? == "app" {
+        Some(bundle.to_path_buf())
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn install_staged_payload(
+    staged: &StagedUpdate,
+    updates_dir: &Path,
+    relaunch: bool,
+) -> Result<(), String> {
+    if staged.is_app_bundle
+        && let Some(app_bundle) = current_macos_app_bundle()
+    {
+        let parent = app_bundle
+            .parent()
+            .ok_or_else(|| String::from("Invalid app bundle parent"))?;
+        let probe = parent.join(".vektor_write_probe");
+        fs::write(&probe, b"")
+            .map_err(|e| format!("No write permission for {}: {e}", parent.display()))?;
+        let _ = fs::remove_file(&probe);
+
+        let pid = std::process::id().to_string();
+        let script = r#"pid="$1"; app="$2"; staged="$3"; updates="$4"; relaunch="$5"
+i=0
+while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 100 ]; do
+  sleep 0.1
+  i=$((i + 1))
+done
+bak="${app}.vektor_bak"
+rm -rf "$bak" 2>/dev/null || true
+if mv "$app" "$bak" && mv "$staged" "$app"; then
+  rm -rf "$bak" "$updates" 2>/dev/null || true
+  [ "$relaunch" = "1" ] && open -n "$app"
+else
+  [ ! -e "$app" ] && [ -e "$bak" ] && mv "$bak" "$app"
+fi"#;
+        let _ = fs::remove_file(staged_meta_path(updates_dir));
+        Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .arg("vektor-updater")
+            .arg(pid)
+            .arg(&app_bundle)
+            .arg(&staged.payload_path)
+            .arg(updates_dir)
+            .arg(if relaunch { "1" } else { "0" })
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to start macOS update helper: {e}"))?;
+        return Ok(());
+    }
+
+    replace_unix_binary(&staged.payload_path, updates_dir, relaunch)
+}
+
+#[cfg(target_os = "linux")]
+fn install_staged_payload(
+    staged: &StagedUpdate,
+    updates_dir: &Path,
+    relaunch: bool,
+) -> Result<(), String> {
+    replace_unix_binary(&staged.payload_path, updates_dir, relaunch)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn replace_unix_binary(
+    staged_bin: &Path,
+    updates_dir: &Path,
+    relaunch: bool,
+) -> Result<(), String> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let current_exe =
+        std::env::current_exe().map_err(|e| format!("Cannot resolve current executable: {e}"))?;
+    let parent = current_exe
+        .parent()
+        .ok_or_else(|| String::from("Invalid executable directory"))?;
+    let file_name = current_exe
+        .file_name()
+        .ok_or_else(|| String::from("Invalid executable name"))?;
+
+    let mut tmp_name = OsString::from(".");
+    tmp_name.push(file_name);
+    tmp_name.push(".vektor_new");
+    let sibling_tmp = parent.join(tmp_name);
+
+    let _ = fs::remove_file(&sibling_tmp);
+    let mut tmp_opts = fs::OpenOptions::new();
+    tmp_opts.write(true).create_new(true).mode(0o755);
+    {
+        let mut src_f = File::open(staged_bin)
+            .map_err(|e| format!("Failed to read staged binary: {e}"))?;
+        let mut dst_f = tmp_opts
+            .open(&sibling_tmp)
+            .map_err(|e| format!("Failed to create temporary executable: {e}"))?;
+        std::io::copy(&mut src_f, &mut dst_f)
+            .map_err(|e| format!("Failed to stage binary next to executable: {e}"))?;
+        dst_f
+            .sync_all()
+            .map_err(|e| format!("Failed to flush temporary executable: {e}"))?;
+    }
+    if let Err(e) = fs::set_permissions(&sibling_tmp, fs::Permissions::from_mode(0o755)) {
+        let _ = fs::remove_file(&sibling_tmp);
+        return Err(format!("Failed to set executable permissions: {e}"));
+    }
+    if let Err(e) = fs::rename(&sibling_tmp, &current_exe) {
+        let _ = fs::remove_file(&sibling_tmp);
+        return Err(format!("Failed to replace executable: {e}"));
+    }
+
+    let _ = clear_staged(updates_dir);
+    if relaunch {
+        Command::new(&current_exe)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Updated binary, but failed to relaunch: {e}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn install_staged_payload(
+    staged: &StagedUpdate,
+    updates_dir: &Path,
+    relaunch: bool,
+) -> Result<(), String> {
+    let current_exe =
+        std::env::current_exe().map_err(|e| format!("Cannot resolve current executable: {e}"))?;
+    let parent = current_exe
+        .parent()
+        .ok_or_else(|| String::from("Invalid executable directory"))?;
+    let file_name = current_exe
+        .file_name()
+        .ok_or_else(|| String::from("Invalid executable name"))?;
+
+    let mut old_name = file_name.to_os_string();
+    old_name.push(".old");
+    let old_exe = parent.join(old_name);
+    let _ = fs::remove_file(&old_exe);
+
+    let mut new_name = file_name.to_os_string();
+    new_name.push(".new");
+    let sibling_new = parent.join(new_name);
+
+    fs::copy(&staged.payload_path, &sibling_new)
+        .map_err(|e| format!("Failed to stage executable in {}: {e}", parent.display()))?;
+
+    if let Err(e) = fs::rename(&current_exe, &old_exe) {
+        let _ = fs::remove_file(&sibling_new);
+        return Err(format!("Failed to move running executable: {e}"));
+    }
+
+    if let Err(e) = fs::rename(&sibling_new, &current_exe) {
+        let _ = fs::rename(&old_exe, &current_exe);
+        let _ = fs::remove_file(&sibling_new);
+        return Err(format!("Failed to place updated executable: {e}"));
+    }
+
+    let _ = clear_staged(updates_dir);
+    if relaunch {
+        Command::new(&current_exe)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Updated executable, but failed to relaunch: {e}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn install_staged_payload(
+    _staged: &StagedUpdate,
+    _updates_dir: &Path,
+    _relaunch: bool,
+) -> Result<(), String> {
+    Err(String::from("Unsupported platform for installation"))
+}
+
+fn cleanup_old_binary() {
+    if let Ok(exe) = std::env::current_exe()
+        && let (Some(parent), Some(file_name)) = (exe.parent(), exe.file_name())
+    {
+        let mut old_name = file_name.to_os_string();
+        old_name.push(".old");
+        let old_exe = parent.join(old_name);
+        let _ = fs::remove_file(old_exe);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn http_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let curl_bin = if cfg!(target_os = "macos") {
+        "/usr/bin/curl"
+    } else {
+        "curl"
+    };
+    let ua = format!("Vektor/{CURRENT_VERSION}");
+    let out = match Command::new(curl_bin)
+        .args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--max-redirs",
+            "5",
+            "--proto",
+            "=https",
+            "--tlsv1.2",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "30",
+            "--max-filesize",
+            &max_bytes.to_string(),
+            "--user-agent",
+            &ua,
+        ])
+        .arg(url)
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) if cfg!(target_os = "linux") && e.kind() == std::io::ErrorKind::NotFound => {
+            Command::new("wget")
+                .args([
+                    "--https-only",
+                    "--max-redirect=5",
+                    "--timeout=15",
+                    "--quiet",
+                    "--user-agent",
+                    &ua,
+                    "-O",
+                    "-",
+                ])
+                .arg(url)
+                .output()
+                .map_err(|we| format!("Neither curl nor wget available: {we}"))?
+        }
+        Err(e) => return Err(format!("Failed to execute curl: {e}")),
+    };
+    if !out.status.success() {
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if msg.is_empty() {
+            format!("HTTP fetch failed ({})", out.status)
+        } else {
+            msg
+        });
+    }
+    if out.stdout.len() > max_bytes {
+        return Err(String::from("Manifest payload exceeds size limit"));
+    }
+    Ok(out.stdout)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn http_download_file(url: &str, dest: &Path, max_bytes: usize) -> Result<(), String> {
+    let curl_bin = if cfg!(target_os = "macos") {
+        "/usr/bin/curl"
+    } else {
+        "curl"
+    };
+    let ua = format!("Vektor/{CURRENT_VERSION}");
+    let curl_attempt = Command::new(curl_bin)
+        .args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--max-redirs",
+            "5",
+            "--proto",
+            "=https",
+            "--tlsv1.2",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "180",
+            "--max-filesize",
+            &max_bytes.to_string(),
+            "--user-agent",
+            &ua,
+            "--output",
+        ])
+        .arg(dest)
+        .arg(url)
+        .output();
+
+    match curl_attempt {
+        Ok(out) if out.status.success() => {
+            let len = fs::metadata(dest).map(|m| m.len()).unwrap_or(u64::MAX);
+            if len > max_bytes as u64 {
+                let _ = fs::remove_file(dest);
+                return Err(String::from("Downloaded payload exceeds size limit"));
+            }
+            Ok(())
+        }
+        Ok(out) => {
+            let _ = fs::remove_file(dest);
+            let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            Err(if msg.is_empty() {
+                format!("curl exited with {}", out.status)
+            } else {
+                msg
+            })
+        }
+        Err(e) if cfg!(target_os = "linux") && e.kind() == std::io::ErrorKind::NotFound => {
+            let out = Command::new("wget")
+                .args([
+                    "--https-only",
+                    "--max-redirect=5",
+                    "--timeout=15",
+                    "--quiet",
+                    "--user-agent",
+                    &ua,
+                    "-O",
+                ])
+                .arg(dest)
+                .arg(url)
+                .output()
+                .map_err(|we| format!("Neither curl nor wget available: {we}"))?;
+            if !out.status.success() {
+                let _ = fs::remove_file(dest);
+                return Err(format!("wget failed with {}", out.status));
+            }
+            let len = fs::metadata(dest).map(|m| m.len()).unwrap_or(u64::MAX);
+            if len > max_bytes as u64 {
+                let _ = fs::remove_file(dest);
+                return Err(String::from("Downloaded payload exceeds size limit"));
+            }
+            Ok(())
+        }
+        Err(e) => Err(format!("Failed to execute curl: {e}")),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn http_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    winhttp_download_into(url, max_bytes, &mut out)?;
+    Ok(out)
+}
+
+#[cfg(target_os = "windows")]
+fn http_download_file(url: &str, dest: &Path, max_bytes: usize) -> Result<(), String> {
+    use std::io::{BufWriter, Write};
+    let file = File::create(dest).map_err(|e| format!("Failed to create temp file: {e}"))?;
+    let mut writer = BufWriter::new(file);
+    let res = winhttp_download_into(url, max_bytes, &mut writer)
+        .and_then(|()| writer.flush().map_err(|e| format!("Flush error: {e}")));
+    if res.is_err() {
+        let _ = fs::remove_file(dest);
+    }
+    res
+}
+
+#[cfg(target_os = "windows")]
+fn winhttp_download_into<W: std::io::Write>(
+    url: &str,
+    max_bytes: usize,
+    sink: &mut W,
+) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+
+    type Hinternet = *mut c_void;
+    const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
+    const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
+    const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
+    const WINHTTP_QUERY_STATUS_CODE_NUM: u32 = 19 | 0x2000_0000;
+    const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
+    const WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP: u32 = 1;
+    const WINHTTP_OPTION_SECURE_PROTOCOLS: u32 = 84;
+    const WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2: u32 = 0x0000_0800;
+    const WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3: u32 = 0x0000_2000;
+
+    #[link(name = "winhttp")]
+    unsafe extern "system" {
+        fn WinHttpOpen(
+            agent: *const u16,
+            access_type: u32,
+            proxy: *const u16,
+            proxy_bypass: *const u16,
+            flags: u32,
+        ) -> Hinternet;
+        fn WinHttpSetTimeouts(
+            internet: Hinternet,
+            resolve: i32,
+            connect: i32,
+            send: i32,
+            receive: i32,
+        ) -> i32;
+        fn WinHttpSetOption(
+            internet: Hinternet,
+            option: u32,
+            buffer: *const c_void,
+            buffer_len: u32,
+        ) -> i32;
+        fn WinHttpConnect(
+            session: Hinternet,
+            server_name: *const u16,
+            server_port: u16,
+            reserved: u32,
+        ) -> Hinternet;
+        fn WinHttpOpenRequest(
+            connect: Hinternet,
+            verb: *const u16,
+            object_name: *const u16,
+            version: *const u16,
+            referrer: *const u16,
+            accept_types: *const *const u16,
+            flags: u32,
+        ) -> Hinternet;
+        fn WinHttpSendRequest(
+            request: Hinternet,
+            headers: *const u16,
+            headers_len: u32,
+            optional: *mut c_void,
+            optional_len: u32,
+            total_len: u32,
+            context: usize,
+        ) -> i32;
+        fn WinHttpReceiveResponse(request: Hinternet, reserved: *mut c_void) -> i32;
+        fn WinHttpQueryHeaders(
+            request: Hinternet,
+            info_level: u32,
+            name: *const u16,
+            buffer: *mut c_void,
+            buffer_len: *mut u32,
+            index: *mut u32,
+        ) -> i32;
+        fn WinHttpReadData(
+            request: Hinternet,
+            buffer: *mut c_void,
+            bytes_to_read: u32,
+            bytes_read: *mut u32,
+        ) -> i32;
+        fn WinHttpCloseHandle(internet: Hinternet) -> i32;
+    }
+
+    struct HttpGuard(Hinternet);
+    impl Drop for HttpGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    WinHttpCloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let (host, port, path) = split_https_url(url)?;
+    let ua_w = to_wide(&format!("Vektor/{CURRENT_VERSION}"));
+    let host_w = to_wide(host);
+    let verb_w = to_wide("GET");
+    let path_w = to_wide(path);
+
+    let session_raw = unsafe {
+        let h = WinHttpOpen(
+            ua_w.as_ptr(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            null(),
+            null(),
+            0,
+        );
+        if h.is_null() {
+            WinHttpOpen(
+                ua_w.as_ptr(),
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                null(),
+                null(),
+                0,
+            )
+        } else {
+            h
+        }
+    };
+    if session_raw.is_null() {
+        return Err(String::from("WinHttpOpen failed"));
+    }
+    let session = HttpGuard(session_raw);
+    unsafe {
+        WinHttpSetTimeouts(session.0, 10_000, 10_000, 30_000, 120_000);
+        let tls12_13 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+        if WinHttpSetOption(
+            session.0,
+            WINHTTP_OPTION_SECURE_PROTOCOLS,
+            (&raw const tls12_13).cast(),
+            std::mem::size_of::<u32>() as u32,
+        ) == 0
+        {
+            let tls12 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+            let _ = WinHttpSetOption(
+                session.0,
+                WINHTTP_OPTION_SECURE_PROTOCOLS,
+                (&raw const tls12).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+        let redir_policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+        let _ = WinHttpSetOption(
+            session.0,
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            (&raw const redir_policy).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+
+    let connect_raw = unsafe { WinHttpConnect(session.0, host_w.as_ptr(), port, 0) };
+    if connect_raw.is_null() {
+        return Err(String::from("WinHttpConnect failed"));
+    }
+    let connect = HttpGuard(connect_raw);
+
+    let request_raw = unsafe {
+        WinHttpOpenRequest(
+            connect.0,
+            verb_w.as_ptr(),
+            path_w.as_ptr(),
+            null(),
+            null(),
+            null(),
+            WINHTTP_FLAG_SECURE,
+        )
+    };
+    if request_raw.is_null() {
+        return Err(String::from("WinHttpOpenRequest failed"));
+    }
+    let request = HttpGuard(request_raw);
+
+    let sent = unsafe { WinHttpSendRequest(request.0, null(), 0, null_mut(), 0, 0, 0) };
+    if sent == 0 {
+        return Err(String::from("WinHttpSendRequest failed"));
+    }
+    let recv = unsafe { WinHttpReceiveResponse(request.0, null_mut()) };
+    if recv == 0 {
+        return Err(String::from("WinHttpReceiveResponse failed"));
+    }
+
+    let mut status_code: u32 = 0;
+    let mut status_len: u32 = std::mem::size_of::<u32>() as u32;
+    let queried = unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE_NUM,
+            null(),
+            (&raw mut status_code).cast(),
+            &raw mut status_len,
+            null_mut(),
+        )
+    };
+    if queried == 0 || !(200..300).contains(&status_code) {
+        return Err(format!("HTTP error status {status_code}"));
+    }
+
+    let mut buf = [0u8; 32 * 1024];
+    let mut total: usize = 0;
+    loop {
+        let mut read_bytes: u32 = 0;
+        let ok = unsafe {
+            WinHttpReadData(
+                request.0,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &raw mut read_bytes,
+            )
+        };
+        if ok == 0 {
+            return Err(String::from("WinHttpReadData failed"));
+        }
+        if read_bytes == 0 {
+            break;
+        }
+        let n = read_bytes as usize;
+        total = total.saturating_add(n);
+        if total > max_bytes {
+            return Err(String::from("Downloaded payload exceeds size limit"));
+        }
+        sink.write_all(&buf[..n])
+            .map_err(|e| format!("Write error: {e}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn split_https_url(url: &str) -> Result<(&str, u16, &str), String> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| String::from("Only HTTPS URLs are supported"))?;
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() {
+        return Err(String::from("Missing URL host"));
+    }
+    if let Some((host, port_str)) = authority.rsplit_once(':')
+        && !host.is_empty()
+    {
+        let port = port_str
+            .parse::<u16>()
+            .map_err(|_| String::from("Invalid port in URL"))?;
+        return Ok((host, port, path));
+    }
+    Ok((authority, 443, path))
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn extract_tar_gz_entry(
+    archive_path: &Path,
+    target_filename: &str,
+    dest: &Path,
+    max_entry_bytes: usize,
+) -> Result<(), String> {
+    use flate2::read::GzDecoder;
+    use std::io::{BufReader, BufWriter, Write};
+
+    let file = File::open(archive_path).map_err(|e| format!("Failed to open archive: {e}"))?;
+    let mut gz = GzDecoder::new(BufReader::new(file));
+    let mut header = [0u8; 512];
+    let mut override_name: Option<String> = None;
+
+    loop {
+        if !read_exact_or_eof(&mut gz, &mut header)? {
+            break;
+        }
+        if header.iter().all(|&b| b == 0) {
+            break;
+        }
+        let size_u64 = parse_tar_octal(&header[124..136])?;
+        let size = usize::try_from(size_u64)
+            .map_err(|_| String::from("Tar entry size overflows usize"))?;
+        let typeflag = header[156];
+
+        if typeflag == b'L' {
+            if size > 64 * 1024 {
+                return Err(String::from("Tar long name exceeds limit"));
+            }
+            let mut buf = vec![0u8; size];
+            gz.read_exact(&mut buf)
+                .map_err(|e| format!("Corrupt tar long name: {e}"))?;
+            skip_tar_padding(&mut gz, size)?;
+            override_name = Some(
+                String::from_utf8_lossy(&buf)
+                    .trim_end_matches('\0')
+                    .to_string(),
+            );
+            continue;
+        }
+
+        let name = if let Some(long) = override_name.take() {
+            long
+        } else {
+            let base = cstr_utf8(&header[0..100]);
+            let prefix = cstr_utf8(&header[345..500]);
+            if prefix.is_empty() {
+                base
+            } else {
+                format!("{prefix}/{base}")
+            }
+        };
+
+        let is_regular = typeflag == 0 || typeflag == b'0';
+        let normalized = name
+            .strip_prefix("./")
+            .unwrap_or(&name)
+            .trim_start_matches('/');
+        if is_regular && normalized == target_filename && !name.contains("..") {
+            if size > max_entry_bytes {
+                return Err(String::from("Update binary exceeds size limit"));
+            }
+            let mut out =
+                BufWriter::new(File::create(dest).map_err(|e| format!("Create dest error: {e}"))?);
+            let mut limited = (&mut gz).take(size as u64);
+            std::io::copy(&mut limited, &mut out)
+                .map_err(|e| format!("Failed extracting binary: {e}"))?;
+            out.flush().map_err(|e| format!("Flush error: {e}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(dest, fs::Permissions::from_mode(0o755))
+                    .map_err(|e| format!("Chmod error: {e}"))?;
+            }
+            return Ok(());
+        }
+
+        std::io::copy(&mut (&mut gz).take(size as u64), &mut std::io::sink())
+            .map_err(|e| format!("Tar skip error: {e}"))?;
+        skip_tar_padding(&mut gz, size)?;
+    }
+
+    Err(format!("'{target_filename}' not found in tar.gz archive"))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<bool, String> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let n = r
+            .read(&mut buf[filled..])
+            .map_err(|e| format!("Archive read error: {e}"))?;
+        if n == 0 {
+            if filled == 0 {
+                return Ok(false);
+            }
+            return Err(String::from("Unexpected EOF inside tar archive"));
+        }
+        filled += n;
+    }
+    Ok(true)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn skip_tar_padding<R: Read>(r: &mut R, size: usize) -> Result<(), String> {
+    let rem = size % 512;
+    if rem != 0 {
+        let pad = 512 - rem;
+        let mut sink = [0u8; 512];
+        r.read_exact(&mut sink[..pad])
+            .map_err(|e| format!("Tar padding read error: {e}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_tar_octal(bytes: &[u8]) -> Result<u64, String> {
+    let text = cstr_utf8(bytes);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(trimmed, 8).map_err(|_| String::from("Invalid tar octal size"))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn cstr_utf8(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn extract_zip_entry(
+    archive_path: &Path,
+    target_filename: &str,
+    dest: &Path,
+    max_entry_bytes: usize,
+) -> Result<(), String> {
+    use flate2::read::DeflateDecoder;
+    use std::io::{BufWriter, Seek, SeekFrom, Write};
+
+    let mut file = File::open(archive_path).map_err(|e| format!("Failed to open zip: {e}"))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("Zip metadata error: {e}"))?
+        .len();
+    let tail_len = file_len.min(65_557) as usize;
+    file.seek(SeekFrom::Start(file_len - tail_len as u64))
+        .map_err(|e| format!("Zip seek error: {e}"))?;
+    let mut tail = vec![0u8; tail_len];
+    file.read_exact(&mut tail)
+        .map_err(|e| format!("Zip tail read error: {e}"))?;
+
+    let eocd_rel = tail
+        .windows(4)
+        .rposition(|w| w == [0x50, 0x4b, 0x05, 0x06])
+        .ok_or_else(|| String::from("Missing zip EOCD signature"))?;
+    if eocd_rel + 22 > tail.len() {
+        return Err(String::from("Truncated zip EOCD"));
+    }
+    let eocd = &tail[eocd_rel..];
+    let total_entries = u16::from_le_bytes([eocd[10], eocd[11]]) as usize;
+    let cd_size = u32::from_le_bytes([eocd[12], eocd[13], eocd[14], eocd[15]]) as u64;
+    let cd_offset = u32::from_le_bytes([eocd[16], eocd[17], eocd[18], eocd[19]]) as u64;
+    if cd_offset.saturating_add(cd_size) > file_len || cd_size > 16 * 1024 * 1024 {
+        return Err(String::from("Invalid zip central directory bounds"));
+    }
+
+    file.seek(SeekFrom::Start(cd_offset))
+        .map_err(|e| format!("Zip CD seek error: {e}"))?;
+    let mut cd = vec![0u8; cd_size as usize];
+    file.read_exact(&mut cd)
+        .map_err(|e| format!("Zip CD read error: {e}"))?;
+
+    let mut pos = 0usize;
+    for _ in 0..total_entries {
+        if pos + 46 > cd.len() || cd[pos..pos + 4] != [0x50, 0x4b, 0x01, 0x02] {
+            return Err(String::from("Corrupt zip central directory header"));
+        }
+        let method = u16::from_le_bytes([cd[pos + 10], cd[pos + 11]]);
+        let crc_expected =
+            u32::from_le_bytes([cd[pos + 16], cd[pos + 17], cd[pos + 18], cd[pos + 19]]);
+        let comp_size =
+            u32::from_le_bytes([cd[pos + 20], cd[pos + 21], cd[pos + 22], cd[pos + 23]]) as usize;
+        let uncomp_size =
+            u32::from_le_bytes([cd[pos + 24], cd[pos + 25], cd[pos + 26], cd[pos + 27]]) as usize;
+        let name_len = u16::from_le_bytes([cd[pos + 28], cd[pos + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([cd[pos + 30], cd[pos + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([cd[pos + 32], cd[pos + 33]]) as usize;
+        let local_offset =
+            u32::from_le_bytes([cd[pos + 42], cd[pos + 43], cd[pos + 44], cd[pos + 45]]) as u64;
+
+        let name_end = pos + 46 + name_len;
+        let next_pos = name_end + extra_len + comment_len;
+        if next_pos > cd.len() {
+            return Err(String::from("Truncated zip central directory entry"));
+        }
+        let name = String::from_utf8_lossy(&cd[pos + 46..name_end]);
+        let norm = name.replace('\\', "/");
+        let base_match = norm == target_filename
+            || norm
+                .rsplit('/')
+                .next()
+                .is_some_and(|b| b == target_filename && !norm.contains(".."));
+
+        if base_match && !norm.ends_with('/') {
+            if uncomp_size > max_entry_bytes || comp_size > max_entry_bytes {
+                return Err(String::from("Zip entry exceeds size limit"));
+            }
+            file.seek(SeekFrom::Start(local_offset))
+                .map_err(|e| format!("Zip local header seek error: {e}"))?;
+            let mut lh = [0u8; 30];
+            file.read_exact(&mut lh)
+                .map_err(|e| format!("Zip local header read error: {e}"))?;
+            if lh[0..4] != [0x50, 0x4b, 0x03, 0x04] {
+                return Err(String::from("Invalid zip local file header"));
+            }
+            let lh_name_len = u16::from_le_bytes([lh[26], lh[27]]) as u64;
+            let lh_extra_len = u16::from_le_bytes([lh[28], lh[29]]) as u64;
+            let data_offset = local_offset
+                .checked_add(30)
+                .and_then(|v| v.checked_add(lh_name_len))
+                .and_then(|v| v.checked_add(lh_extra_len))
+                .ok_or_else(|| String::from("Zip offset overflow"))?;
+            if data_offset.saturating_add(comp_size as u64) > file_len {
+                return Err(String::from("Zip entry extends past EOF"));
+            }
+            file.seek(SeekFrom::Start(data_offset))
+                .map_err(|e| format!("Zip data seek error: {e}"))?;
+
+            let mut out =
+                BufWriter::new(File::create(dest).map_err(|e| format!("Create dest error: {e}"))?);
+            let mut crc = Crc32::new();
+            let written = match method {
+                0 => {
+                    let mut limited = (&mut file).take(comp_size as u64);
+                    copy_with_crc(&mut limited, &mut out, &mut crc, max_entry_bytes)?
+                }
+                8 => {
+                    let limited = (&mut file).take(comp_size as u64);
+                    let mut decoder = DeflateDecoder::new(limited);
+                    copy_with_crc(&mut decoder, &mut out, &mut crc, max_entry_bytes)?
+                }
+                other => return Err(format!("Unsupported zip compression method {other}")),
+            };
+
+            out.flush().map_err(|e| format!("Flush error: {e}"))?;
+            if written != uncomp_size || crc.finish() != crc_expected {
+                let _ = fs::remove_file(dest);
+                return Err(String::from("Zip entry integrity check failed"));
+            }
+            return Ok(());
+        }
+
+        pos = next_pos;
+    }
+
+    Err(format!("'{target_filename}' not found in zip archive"))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn copy_with_crc<R: Read, W: std::io::Write>(
+    reader: &mut R,
+    writer: &mut W,
+    crc: &mut Crc32,
+    max_bytes: usize,
+) -> Result<usize, String> {
+    let mut buf = [0u8; 32 * 1024];
+    let mut total = 0usize;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("Zip read error: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n);
+        if total > max_bytes {
+            return Err(String::from("Zip decompressed stream exceeds size limit"));
+        }
+        crc.update(&buf[..n]);
+        writer
+            .write_all(&buf[..n])
+            .map_err(|e| format!("Zip write error: {e}"))?;
+    }
+    Ok(total)
+}
+
+#[cfg(any(target_os = "windows", test))]
+struct Crc32 {
+    state: u32,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl Crc32 {
+    fn new() -> Self {
+        Self { state: 0xffff_ffff }
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        for &b in data {
+            self.state ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (self.state & 1).wrapping_neg();
+                self.state = (self.state >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+    }
+
+    fn finish(self) -> u32 {
+        !self.state
+    }
+}
+
+pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    let mut file = File::open(path).map_err(|e| format!("Failed opening file for hash: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("Failed reading file for hash: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finish_hex())
+}
+
+pub fn sha256_bytes_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finish_hex()
+}
+
+struct Sha256 {
+    state: [u32; 8],
+    block: [u8; 64],
+    block_len: usize,
+    total_len: u64,
+}
+
+impl Sha256 {
+    const INIT: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+
+    #[rustfmt::skip]
+    const K: [u32; 64] = [
+        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5,
+        0x3956_c25b, 0x59f1_11f1, 0x923f_82a4, 0xab1c_5ed5,
+        0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3,
+        0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174,
+        0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc,
+        0x2de9_2c6f, 0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da,
+        0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7,
+        0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967,
+        0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc, 0x5338_0d13,
+        0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85,
+        0xa2bf_e8a1, 0xa81a_664b, 0xc24b_8b70, 0xc76c_51a3,
+        0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070,
+        0x19a4_c116, 0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5,
+        0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
+        0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208,
+        0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            state: Self::INIT,
+            block: [0u8; 64],
+            block_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        let mut idx = 0;
+        if self.block_len > 0 {
+            let take = (64 - self.block_len).min(data.len());
+            self.block[self.block_len..self.block_len + take].copy_from_slice(&data[..take]);
+            self.block_len += take;
+            idx += take;
+            if self.block_len == 64 {
+                let block = self.block;
+                self.compress(&block);
+                self.block_len = 0;
+            }
+        }
+        while idx + 64 <= data.len() {
+            let block: [u8; 64] = data[idx..idx + 64].try_into().unwrap_or([0; 64]);
+            self.compress(&block);
+            idx += 64;
+        }
+        if idx < data.len() {
+            let rem = data.len() - idx;
+            self.block[..rem].copy_from_slice(&data[idx..]);
+            self.block_len = rem;
+        }
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*chunk);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        for (&k, &wi) in Self::K.iter().zip(w.iter()) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+        self.state[4] = self.state[4].wrapping_add(e);
+        self.state[5] = self.state[5].wrapping_add(f);
+        self.state[6] = self.state[6].wrapping_add(g);
+        self.state[7] = self.state[7].wrapping_add(h);
+    }
+
+    fn finish_hex(mut self) -> String {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.update(&[0x80]);
+        while self.block_len != 56 {
+            self.update(&[0x00]);
+        }
+        self.update(&bit_len.to_be_bytes());
+        let mut hex = String::with_capacity(64);
+        for word in self.state {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{word:08x}");
+        }
+        hex
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::{DeflateEncoder, GzEncoder};
+    use std::io::Write as _;
+
+    #[test]
+    fn sha256_matches_nist_vectors() {
+        assert_eq!(
+            sha256_bytes_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_bytes_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_bytes_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn semver_comparison_and_url_validation_work() {
+        assert!(is_newer_version("0.2.3", "0.2.4"));
+        assert!(is_newer_version("0.2.9", "0.10.0"));
+        assert!(!is_newer_version("0.2.4", "0.2.4"));
+        assert!(!is_newer_version("0.2.4", "0.2.3"));
+        assert!(!is_newer_version("0.2.4", "invalid"));
+
+        assert_eq!(
+            split_https_url("https://github.com/Quorx0028/vektor/releases/latest/download/manifest.json"),
+            Ok((
+                "github.com",
+                443,
+                "/Quorx0028/vektor/releases/latest/download/manifest.json"
+            ))
+        );
+        assert!(split_https_url("http://github.com/test").is_err());
+
+        let valid = UpdateTarget {
+            url: String::from(
+                "https://github.com/Quorx0028/vektor/releases/download/v0.2.4/vektor.zip",
+            ),
+            sha256: "a".repeat(64),
+            size: 1024,
+        };
+        assert!(validate_target(&valid).is_ok());
+
+        let evil = UpdateTarget {
+            url: String::from("https://evil.example/vektor.zip"),
+            sha256: "a".repeat(64),
+            size: 1024,
+        };
+        assert!(validate_target(&evil).is_err());
+
+        let query_bypass = UpdateTarget {
+            url: String::from(
+                "https://github.com/Quorx0028/vektor/releases/download/v0.2.4/../evil.zip",
+            ),
+            sha256: "a".repeat(64),
+            size: 1024,
+        };
+        assert!(validate_target(&query_bypass).is_err());
+    }
+
+    #[test]
+    fn tar_gz_extractor_pulls_target_binary_safely() {
+        let dir = std::env::temp_dir().join(format!("vektor_tar_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let tgz = dir.join("release.tar.gz");
+        let out = dir.join("vektor");
+
+        let payload = b"ELF_DEMO_BINARY_DATA_123456";
+        {
+            let mut gz = GzEncoder::new(File::create(&tgz).unwrap(), Compression::default());
+            let mut hdr = [0u8; 512];
+            let name = b"./vektor";
+            hdr[..name.len()].copy_from_slice(name);
+            let mode = b"0000755\0";
+            hdr[100..108].copy_from_slice(mode);
+            let size_str = format!("{:011o}\0", payload.len());
+            hdr[124..136].copy_from_slice(size_str.as_bytes());
+            hdr[156] = b'0';
+            hdr[257..263].copy_from_slice(b"ustar\0");
+            let sum: u32 = hdr
+                .iter()
+                .enumerate()
+                .map(|(i, &b)| if (148..156).contains(&i) { 32 } else { u32::from(b) })
+                .sum();
+            let cksum = format!("{sum:06o}\0 ");
+            hdr[148..156].copy_from_slice(cksum.as_bytes());
+
+            gz.write_all(&hdr).unwrap();
+            gz.write_all(payload).unwrap();
+            let pad = 512 - (payload.len() % 512);
+            gz.write_all(&vec![0u8; pad]).unwrap();
+            gz.write_all(&[0u8; 1024]).unwrap();
+            gz.finish().unwrap();
+        }
+
+        extract_tar_gz_entry(&tgz, "vektor", &out, 1024 * 1024).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), payload);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_extractor_pulls_deflated_windows_exe_and_checks_crc() {
+        let dir = std::env::temp_dir().join(format!("vektor_zip_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("win.zip");
+        let out_path = dir.join("vektor.exe");
+
+        let raw = b"MZ_WINDOWS_BINARY_TEST_PAYLOAD_REPEAT_REPEAT_REPEAT";
+        let mut crc = Crc32::new();
+        crc.update(raw);
+        let crc_val = crc.finish();
+
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(raw).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let name = b"vektor.exe";
+        let mut buf = Vec::new();
+        // Local file header
+        buf.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+        buf.extend_from_slice(&20u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&8u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&crc_val.to_le_bytes());
+        buf.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(name);
+        buf.extend_from_slice(&compressed);
+
+        let cd_offset = buf.len() as u32;
+        buf.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+        buf.extend_from_slice(&20u16.to_le_bytes());
+        buf.extend_from_slice(&20u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&8u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&crc_val.to_le_bytes());
+        buf.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(name);
+
+        let cd_size = (buf.len() as u32) - cd_offset;
+        buf.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&cd_size.to_le_bytes());
+        buf.extend_from_slice(&cd_offset.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+
+        fs::write(&zip_path, &buf).unwrap();
+        extract_zip_entry(&zip_path, "vektor.exe", &out_path, 1024 * 1024).unwrap();
+        assert_eq!(fs::read(&out_path).unwrap(), raw);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

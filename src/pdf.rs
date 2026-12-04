@@ -797,7 +797,13 @@ mod platform {
         pub fn render_page(&self, page_zero_based: usize, max_edge_px: u32) -> Option<DecodedThumb> {
             let page_num = page_zero_based + 1;
             let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp_dir = std::env::temp_dir().join(format!("vektor_pdf_{}_{seq}", std::process::id()));
+            let priv_tmp = crate::settings::app_data_dir().join("tmp");
+            let tmp_base = if crate::settings::ensure_private_dir(&priv_tmp).is_ok() {
+                priv_tmp
+            } else {
+                std::env::temp_dir()
+            };
+            let tmp_dir = tmp_base.join(format!("vektor_pdf_{}_{seq}", std::process::id()));
             let _ = fs::remove_dir_all(&tmp_dir);
             fs::create_dir_all(&tmp_dir).ok()?;
             let out_prefix = tmp_dir.join("page");

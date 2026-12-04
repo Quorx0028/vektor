@@ -761,11 +761,12 @@ pub fn estimate_workload(
     cancelled: Option<&std::sync::atomic::AtomicBool>,
 ) -> (usize, u64) {
     use std::sync::atomic::Ordering;
+    const MAX_DEPTH: usize = 512;
 
-    let mut stack = paths.to_vec();
+    let mut stack: Vec<(PathBuf, usize)> = paths.iter().cloned().map(|p| (p, 0)).collect();
     let mut items = 0usize;
     let mut bytes = 0u64;
-    while let Some(p) = stack.pop() {
+    while let Some((p, depth)) = stack.pop() {
         if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
             break;
         }
@@ -777,9 +778,11 @@ pub fn estimate_workload(
             continue;
         }
         if m.is_dir() {
-            if let Ok(rd) = fs::read_dir(&p) {
+            if depth < MAX_DEPTH
+                && let Ok(rd) = fs::read_dir(&p)
+            {
                 for e in rd.flatten() {
-                    stack.push(e.path());
+                    stack.push((e.path(), depth + 1));
                 }
             }
         } else {

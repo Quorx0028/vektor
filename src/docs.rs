@@ -167,7 +167,13 @@ pub fn render_macos_quicklook_thumb(
 
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_dir = std::env::temp_dir().join(format!("vektor_ql_{}_{seq}", std::process::id()));
+    let priv_tmp = crate::settings::app_data_dir().join("tmp");
+    let tmp_base = if crate::settings::ensure_private_dir(&priv_tmp).is_ok() {
+        priv_tmp
+    } else {
+        std::env::temp_dir()
+    };
+    let tmp_dir = tmp_base.join(format!("vektor_ql_{}_{seq}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir).ok()?;
 
@@ -1430,6 +1436,7 @@ fn extract_macos_textutil(path: &Path, cancel: &AtomicBool) -> Option<String> {
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = reader_handle.join();
             return None;
         }
         match child.try_wait() {

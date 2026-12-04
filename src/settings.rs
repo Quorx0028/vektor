@@ -58,6 +58,16 @@ pub enum StartView {
     Custom(PathBuf),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AutoUpdateMode {
+    /// Check in background, download silently, and install on restart or close.
+    Auto,
+    /// Check in background and show a banner; download/install only on user click.
+    NotifyOnly,
+    /// Never check or download automatically (manual check in Settings still works).
+    Disabled,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -77,6 +87,8 @@ pub struct AppSettings {
     pub compact_toolbar: bool,
     pub pinned_folders: Vec<PathBuf>,
     pub indexed_roots: Vec<PathBuf>,
+    pub auto_update: AutoUpdateMode,
+    pub last_update_check_secs: u64,
 }
 
 impl Default for AppSettings {
@@ -98,6 +110,8 @@ impl Default for AppSettings {
             compact_toolbar: false,
             pinned_folders: Vec::new(),
             indexed_roots: default_index_roots(),
+            auto_update: AutoUpdateMode::Auto,
+            last_update_check_secs: 0,
         }
     }
 }
@@ -152,6 +166,25 @@ pub fn index_cache_path() -> PathBuf {
     app_data_dir().join("index.bin")
 }
 
+pub fn ensure_private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+pub fn set_private_file_perms(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    let _ = path;
+}
+
 impl AppSettings {
     pub fn load() -> Self {
         let path = settings_path();
@@ -166,15 +199,22 @@ impl AppSettings {
     pub fn save(&self) -> Result<(), String> {
         let path = settings_path();
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("Failed to create config dir: {e}"))?;
+            ensure_private_dir(parent)
+                .map_err(|e| format!("Failed to create config dir: {e}"))?;
         }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("Failed to serialize settings: {e}"))?;
         let tmp_path = path.with_extension("json.tmp");
-        if fs::write(&tmp_path, &json).is_ok() && fs::rename(&tmp_path, &path).is_ok() {
-            return Ok(());
+        if fs::write(&tmp_path, &json).is_ok() {
+            set_private_file_perms(&tmp_path);
+            if fs::rename(&tmp_path, &path).is_ok() {
+                set_private_file_perms(&path);
+                return Ok(());
+            }
         }
         let _ = fs::remove_file(&tmp_path);
-        fs::write(&path, json).map_err(|e| format!("Failed to write settings: {e}"))
+        fs::write(&path, json).map_err(|e| format!("Failed to write settings: {e}"))?;
+        set_private_file_perms(&path);
+        Ok(())
     }
 }

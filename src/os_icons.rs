@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 
-const MAX_CACHED_EXT_ICONS: usize = 256;
+const MAX_CACHED_EXT_ICONS: usize = 512;
 const TARGET_ICON_PX: usize = 36;
 
 #[derive(Debug, Clone)]
