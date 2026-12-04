@@ -13,6 +13,9 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
 cp "$ROOT_DIR/target/release/vektor" "$APP_DIR/Contents/MacOS/Vektor"
 chmod +x "$APP_DIR/Contents/MacOS/Vektor"
+if [ -f "$ROOT_DIR/assets/vektor.icns" ]; then
+    cp "$ROOT_DIR/assets/vektor.icns" "$APP_DIR/Contents/Resources/Vektor.icns"
+fi
 
 cat > "$APP_DIR/Contents/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -31,6 +34,8 @@ cat > "$APP_DIR/Contents/Info.plist" << EOF
     <string>${VERSION}</string>
     <key>CFBundleExecutable</key>
     <string>Vektor</string>
+    <key>CFBundleIconFile</key>
+    <string>Vektor.icns</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>NSHighResolutionCapable</key>

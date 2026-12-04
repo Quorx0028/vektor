@@ -1,5 +1,6 @@
 use eframe::egui;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
 use vektor::asm;
@@ -81,11 +82,16 @@ fn main() -> eframe::Result<()> {
         .find(|a| !a.starts_with('-'))
         .map(PathBuf::from);
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Vektor")
+        .with_inner_size([1180.0, 740.0])
+        .with_min_inner_size([760.0, 480.0]);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Vektor")
-            .with_inner_size([1180.0, 740.0])
-            .with_min_inner_size([760.0, 480.0]),
+        viewport,
         ..Default::default()
     };
 
@@ -94,4 +100,15 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| Ok(Box::new(VektorApp::new(cc, initial_path)))),
     )
+}
+
+fn load_app_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../VektorLogo.png");
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
 }

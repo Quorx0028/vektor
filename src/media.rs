@@ -550,6 +550,75 @@ mod platform {
         ) -> u32;
     }
 
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut core::ffi::c_void, dw_coinit: u32) -> i32;
+        fn CoUninitialize();
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn PeekMessageW(
+            lp_msg: *mut WinMsg,
+            h_wnd: *mut core::ffi::c_void,
+            w_msg_filter_min: u32,
+            w_msg_filter_max: u32,
+            w_remove_msg: u32,
+        ) -> i32;
+        fn TranslateMessage(lp_msg: *const WinMsg) -> i32;
+        fn DispatchMessageW(lp_msg: *const WinMsg) -> isize;
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct WinMsg {
+        hwnd: *mut core::ffi::c_void,
+        message: u32,
+        w_param: usize,
+        l_param: isize,
+        time: u32,
+        pt_x: i32,
+        pt_y: i32,
+    }
+
+    struct ComStaGuard(bool);
+
+    impl ComStaGuard {
+        fn enter() -> Self {
+            const COINIT_APARTMENTTHREADED: u32 = 0x2;
+            let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED) };
+            // S_OK (0) or S_FALSE (1) both require a matching CoUninitialize().
+            Self(hr == 0 || hr == 1)
+        }
+    }
+
+    impl Drop for ComStaGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    fn pump_win_messages() {
+        const PM_REMOVE: u32 = 1;
+        let mut msg = WinMsg {
+            hwnd: std::ptr::null_mut(),
+            message: 0,
+            w_param: 0,
+            l_param: 0,
+            time: 0,
+            pt_x: 0,
+            pt_y: 0,
+        };
+        unsafe {
+            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                let _ = TranslateMessage(&msg);
+                let _ = DispatchMessageW(&msg);
+            }
+        }
+    }
+
     enum MciCmd {
         Play,
         Pause,
@@ -604,8 +673,10 @@ mod platform {
             let alias = format!("vektor_media_{}", WIN_MCI_SEQ.fetch_add(1, Ordering::Relaxed));
 
             std::thread::spawn(move || {
+                let _com = ComStaGuard::enter();
                 let escaped = path_str.replace(['"', '\r', '\n'], "");
-                let open_res = mci_cmd(&format!("open \"{escaped}\" alias {alias}"));
+                let open_res = mci_cmd(&format!("open \"{escaped}\" alias {alias}"))
+                    .or_else(|_| mci_cmd(&format!("open \"{escaped}\" type mpegvideo alias {alias}")));
                 if open_res.is_err() {
                     if let Ok(mut g) = shared_c.lock() {
                         g.ready = true;
@@ -617,7 +688,7 @@ mod platform {
                     let _ = mci_cmd(&format!("window {alias} state hide"));
                 }
                 let _ = mci_cmd(&format!("set {alias} time format milliseconds"));
-                let dur_ms = mci_cmd(&format!("status {alias} length"))
+                let mut dur_ms = mci_cmd(&format!("status {alias} length"))
                     .ok()
                     .and_then(|s| s.parse::<u64>().ok())
                     .unwrap_or(0);
@@ -630,28 +701,42 @@ mod platform {
                 }
 
                 let mut is_playing = false;
+                let mut ticks = 0u32;
                 loop {
                     if stop_c.load(Ordering::Relaxed) {
                         let _ = mci_cmd(&format!("close {alias}"));
                         return;
                     }
+                    pump_win_messages();
+                    let mut pending_seek: Option<f64> = None;
                     while let Ok(cmd) = rx.try_recv() {
                         match cmd {
                             MciCmd::Play => {
-                                let _ = mci_cmd(&format!("play {alias}"));
-                                is_playing = true;
+                                if let Some(secs) = pending_seek.take() {
+                                    let ms = (secs.max(0.0) * 1000.0).round() as u64;
+                                    let _ = mci_cmd(&format!("play {alias} from {ms}"));
+                                    is_playing = true;
+                                } else {
+                                    let _ = mci_cmd(&format!("play {alias}"));
+                                    is_playing = true;
+                                }
+                                if let Ok(mut g) = shared_c.lock() {
+                                    g.playing = true;
+                                }
                             }
                             MciCmd::Pause => {
-                                let _ = mci_cmd(&format!("pause {alias}"));
-                                is_playing = false;
-                            }
-                            MciCmd::Seek(secs) => {
-                                let ms = (secs.max(0.0) * 1000.0).round() as u64;
-                                if is_playing {
-                                    let _ = mci_cmd(&format!("play {alias} from {ms}"));
-                                } else {
+                                if let Some(secs) = pending_seek.take() {
+                                    let ms = (secs.max(0.0) * 1000.0).round() as u64;
                                     let _ = mci_cmd(&format!("seek {alias} to {ms}"));
                                 }
+                                let _ = mci_cmd(&format!("pause {alias}"));
+                                is_playing = false;
+                                if let Ok(mut g) = shared_c.lock() {
+                                    g.playing = false;
+                                }
+                            }
+                            MciCmd::Seek(secs) => {
+                                pending_seek = Some(secs);
                             }
                             MciCmd::SetVolume(v, m) => apply_win_vol(&alias, v, m),
                             MciCmd::Close => {
@@ -660,22 +745,45 @@ mod platform {
                             }
                         }
                     }
+                    if let Some(secs) = pending_seek {
+                        let ms = (secs.max(0.0) * 1000.0).round() as u64;
+                        if is_playing {
+                            let _ = mci_cmd(&format!("play {alias} from {ms}"));
+                        } else {
+                            let _ = mci_cmd(&format!("seek {alias} to {ms}"));
+                        }
+                        if let Ok(mut g) = shared_c.lock() {
+                            g.position_secs = ms as f64 / 1000.0;
+                        }
+                    }
 
                     if stop_c.load(Ordering::Relaxed) {
                         let _ = mci_cmd(&format!("close {alias}"));
                         return;
                     }
-                    let pos_ms = mci_cmd(&format!("status {alias} position"))
-                        .ok()
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(0);
-                    let mode = mci_cmd(&format!("status {alias} mode")).unwrap_or_default();
-                    is_playing = mode.eq_ignore_ascii_case("playing");
-                    if let Ok(mut g) = shared_c.lock() {
-                        g.playing = is_playing;
-                        g.position_secs = pos_ms as f64 / 1000.0;
+                    if ticks.is_multiple_of(4) {
+                        if dur_ms == 0 {
+                            dur_ms = mci_cmd(&format!("status {alias} length"))
+                                .ok()
+                                .and_then(|s| s.parse::<u64>().ok())
+                                .unwrap_or(0);
+                        }
+                        let pos_ms = mci_cmd(&format!("status {alias} position"))
+                            .ok()
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .unwrap_or(0);
+                        let mode = mci_cmd(&format!("status {alias} mode")).unwrap_or_default();
+                        is_playing = mode.eq_ignore_ascii_case("playing");
+                        if let Ok(mut g) = shared_c.lock() {
+                            g.playing = is_playing;
+                            if dur_ms > 0 {
+                                g.duration_secs = dur_ms as f64 / 1000.0;
+                            }
+                            g.position_secs = pos_ms as f64 / 1000.0;
+                        }
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(80));
+                    ticks = ticks.wrapping_add(1);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
                 }
             });
 

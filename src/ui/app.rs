@@ -5,6 +5,7 @@ use crate::fs_ops::{
 use crate::indexer::IndexManager;
 use crate::jobs::{self, JobKind, JobManager, PendingDirRead, PendingProperties};
 use crate::media;
+use crate::os_icons::OsIconCache;
 use crate::pdf::{PdfBookData, PdfViewMode};
 use crate::preview::{PreviewData, PreviewManager, PreviewMeta};
 use crate::search::{self, SearchQuery, SearchResponse, SearchTypeFilter};
@@ -187,6 +188,7 @@ pub struct VektorApp {
     index_mgr: IndexManager,
     job_mgr: JobManager,
     preview: PreviewManager,
+    os_icons: OsIconCache,
     pending_props: Option<PendingProperties>,
     rename_undo_stack: Vec<(PathBuf, PathBuf)>,
     watcher_warn_shown: bool,
@@ -273,6 +275,7 @@ impl VektorApp {
             index_mgr,
             job_mgr: JobManager::new(),
             preview: PreviewManager::new(),
+            os_icons: OsIconCache::new(),
             pending_props: None,
             rename_undo_stack: Vec::new(),
             watcher_warn_shown: false,
@@ -640,6 +643,9 @@ impl VektorApp {
         }
 
         if self.preview.poll(ctx) {
+            any_pending = true;
+        }
+        if self.os_icons.poll(ctx) {
             any_pending = true;
         }
 
@@ -2359,7 +2365,15 @@ impl VektorApp {
                             .as_ref()
                             .map(|m| m.extension.as_str())
                             .unwrap_or("");
-                        icons::draw_file_icon(ui.painter(), icon_rect, p, kind_label, ext, false);
+                        paint_file_icon_cached(
+                            &mut self.os_icons,
+                            ui.painter(),
+                            icon_rect,
+                            p,
+                            kind_label,
+                            ext,
+                            false,
+                        );
                         ui.add_space(8.0);
                         ui.label(
                             RichText::new(if is_ru {
@@ -3071,7 +3085,8 @@ impl VektorApp {
                             if it.is_dir {
                                 icons::draw_folder_icon(ui.painter(), icon_rect, p, it.is_hidden);
                             } else {
-                                icons::draw_file_icon(
+                                paint_file_icon_cached(
+                                    &mut self.os_icons,
                                     ui.painter(),
                                     icon_rect,
                                     p,
@@ -3350,7 +3365,8 @@ impl VektorApp {
                                         it.is_hidden,
                                     );
                                 } else {
-                                    icons::draw_file_icon(
+                                    paint_file_icon_cached(
+                                        &mut self.os_icons,
                                         ui.painter(),
                                         icon_rect,
                                         p,
@@ -3721,7 +3737,8 @@ impl VektorApp {
                         .extension()
                         .and_then(|e| e.to_str())
                         .unwrap_or("");
-                    icons::draw_file_icon(
+                    paint_file_icon_cached(
+                        &mut self.os_icons,
                         ui.painter(),
                         icon_rect,
                         p,
@@ -4687,7 +4704,7 @@ fn render_preview_meta_card(
         .stroke(Stroke::new(1.0, p.border))
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            ui.set_min_width((ui.available_width() - 20.0).max(120.0));
+            ui.set_min_width((ui.available_width() - 4.0).max(120.0));
             egui::Grid::new("preview_meta_grid")
                 .num_columns(2)
                 .spacing(Vec2::new(10.0, 4.0))
@@ -4812,7 +4829,7 @@ fn render_media_preview_card(
     actions: &mut Vec<MediaUiAction>,
 ) {
     let st = &ctrl.status;
-    let avail_w = ui.available_width().max(180.0);
+    let max_img_w = (ui.available_width() - 10.0).max(120.0);
 
     if is_video {
         let stage_h = 185.0;
@@ -4822,7 +4839,7 @@ fn render_media_preview_card(
             .stroke(Stroke::new(1.0, p.border))
             .show(ui, |ui| {
                 if let Some(tex) = video_tex {
-                    let max_sz = Vec2::new((avail_w - 8.0).max(80.0), 220.0);
+                    let max_sz = Vec2::new(max_img_w, 220.0);
                     ui.vertical_centered(|ui| {
                         let resp = ui.add(
                             egui::Image::from_texture(tex)
@@ -4836,7 +4853,7 @@ fn render_media_preview_card(
                     });
                 } else {
                     let (rect, resp) = ui.allocate_exact_size(
-                        Vec2::new((avail_w - 4.0).max(120.0), stage_h),
+                        Vec2::new((ui.available_width() - 2.0).max(120.0), stage_h),
                         Sense::click(),
                     );
                     let icon_rect =
@@ -4859,7 +4876,9 @@ fn render_media_preview_card(
             .stroke(Stroke::new(1.0, p.border))
             .inner_margin(egui::Margin::symmetric(12, 12))
             .show(ui, |ui| {
-                ui.set_min_width((avail_w - 24.0).max(120.0));
+                // Inside Frame::show, available_width() already excludes inner_margin + stroke.
+                // Subtracting 2px keeps min_width strictly inside the panel so SidePanel never auto-grows.
+                ui.set_min_width((ui.available_width() - 2.0).max(120.0));
                 ui.horizontal(|ui| {
                     let (bars_rect, _) =
                         ui.allocate_exact_size(Vec2::new(64.0, 36.0), Sense::hover());
@@ -4913,7 +4932,7 @@ fn render_media_preview_card(
         .stroke(Stroke::new(1.0, p.border))
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            ui.set_min_width((avail_w - 20.0).max(120.0));
+            ui.set_min_width((ui.available_width() - 2.0).max(120.0));
 
             if let Some(ref note) = st.backend_note {
                 ui.label(RichText::new(note).size(11.0).color(p.text_secondary));
@@ -5046,20 +5065,22 @@ fn render_media_preview_card(
                 } else {
                     (ctrl.volume() * 100.0).round()
                 };
-                let vol_w = (ui.available_width() - 42.0).max(70.0);
-                ui.spacing_mut().slider_width = vol_w;
-                if ui
-                    .add(egui::Slider::new(&mut vol_pct, 0.0..=100.0).show_value(false))
-                    .changed()
-                {
-                    actions.push(MediaUiAction::SetVolume(vol_pct / 100.0));
-                }
-                ui.label(
-                    RichText::new(format!("{}%", vol_pct.round() as u32))
-                        .monospace()
-                        .size(11.0)
-                        .color(p.text_secondary),
-                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{}%", vol_pct.round() as u32))
+                            .monospace()
+                            .size(11.0)
+                            .color(p.text_secondary),
+                    );
+                    let vol_w = (ui.available_width() - 6.0).max(40.0);
+                    ui.spacing_mut().slider_width = vol_w;
+                    if ui
+                        .add(egui::Slider::new(&mut vol_pct, 0.0..=100.0).show_value(false))
+                        .changed()
+                    {
+                        actions.push(MediaUiAction::SetVolume(vol_pct / 100.0));
+                    }
+                });
             });
         });
 }
@@ -5517,6 +5538,32 @@ fn paint_pdf_page_sheet(
             egui::FontId::proportional(13.0),
             Color32::from_rgb(120, 126, 138),
         );
+    }
+}
+
+fn paint_file_icon_cached(
+    os_icons: &mut OsIconCache,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    p: &Palette,
+    kind_label: &str,
+    ext: &str,
+    is_hidden: bool,
+) {
+    if let Some(tex) = os_icons.get_or_request(ext) {
+        let tint = if is_hidden {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 130)
+        } else {
+            Color32::WHITE
+        };
+        painter.image(
+            tex.id(),
+            rect,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
+            tint,
+        );
+    } else {
+        icons::draw_file_icon(painter, rect, p, kind_label, ext, is_hidden);
     }
 }
 

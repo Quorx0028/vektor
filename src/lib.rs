@@ -5,6 +5,7 @@ pub mod fs_ops;
 pub mod indexer;
 pub mod jobs;
 pub mod media;
+pub mod os_icons;
 pub mod pdf;
 pub mod preview;
 pub mod search;

@@ -87,6 +87,7 @@ jobs:
           mkdir -p dist/Vektor.app/Contents/MacOS dist/Vektor.app/Contents/Resources
           cp "target/${{ matrix.target }}/release/vektor" dist/Vektor.app/Contents/MacOS/Vektor
           chmod +x dist/Vektor.app/Contents/MacOS/Vektor
+          cp assets/vektor.icns dist/Vektor.app/Contents/Resources/Vektor.icns
           cat > dist/Vektor.app/Contents/Info.plist << EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -104,6 +105,8 @@ jobs:
               <string>${VER}</string>
               <key>CFBundleExecutable</key>
               <string>Vektor</string>
+              <key>CFBundleIconFile</key>
+              <string>Vektor.icns</string>
               <key>CFBundlePackageType</key>
               <string>APPL</string>
               <key>NSHighResolutionCapable</key>
@@ -127,6 +130,7 @@ jobs:
           TAG="${{ needs.create_release.outputs.tag }}"
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/vektor" dist/vektor
+          cp VektorLogo.png dist/VektorLogo.png
           cp integrations/linux/vektor.desktop dist/vektor.desktop
           cp integrations/linux/install_default.sh dist/install_default.sh
           cp README.md dist/README.md

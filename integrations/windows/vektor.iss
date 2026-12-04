@@ -17,6 +17,8 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=lowest
+SetupIconFile=..\..\assets\vektor.ico
+UninstallDisplayIcon={app}\vektor.exe
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
