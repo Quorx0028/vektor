@@ -5,6 +5,7 @@ ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT_DIR"
 
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+BUNDLE_VER="${VERSION//-/.}"
 cargo build --release
 
 APP_DIR="$ROOT_DIR/target/release/Vektor.app"
@@ -29,9 +30,9 @@ cat > "$APP_DIR/Contents/Info.plist" << EOF
     <key>CFBundleIdentifier</key>
     <string>dev.vektor.files</string>
     <key>CFBundleVersion</key>
-    <string>${VERSION}</string>
+    <string>${BUNDLE_VER}</string>
     <key>CFBundleShortVersionString</key>
-    <string>${VERSION}</string>
+    <string>${BUNDLE_VER}</string>
     <key>CFBundleExecutable</key>
     <string>Vektor</string>
     <key>CFBundleIconFile</key>

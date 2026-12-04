@@ -382,21 +382,40 @@ pub fn current_platform_key() -> Option<&'static str> {
     }
 }
 
-pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+pub fn parse_version(raw: &str) -> Option<(u64, u64, u64, u64)> {
     let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-    let core = trimmed.split(['-', '+']).next()?;
+    let without_meta = trimmed.split('+').next()?;
+    let (core, rev) = match without_meta.split_once('-') {
+        Some((base, suffix)) => {
+            let hotfix = suffix.parse::<u64>().ok()?;
+            (base, hotfix)
+        }
+        None => (without_meta, 0),
+    };
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
     let minor = parts.next()?.parse::<u64>().ok()?;
     let patch = parts.next()?.parse::<u64>().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some((major, minor, patch))
+    let extra = match parts.next() {
+        Some(ex) if rev == 0 => {
+            if parts.next().is_some() {
+                return None;
+            }
+            ex.parse::<u64>().ok()?
+        }
+        Some(_) => return None,
+        None => rev,
+    };
+    Some((major, minor, patch, extra))
+}
+
+pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    let (maj, min, pat, _) = parse_version(raw)?;
+    Some((maj, min, pat))
 }
 
 pub fn is_newer_version(current: &str, candidate: &str) -> bool {
-    match (parse_semver(current), parse_semver(candidate)) {
+    match (parse_version(current), parse_version(candidate)) {
         (Some(cur), Some(cand)) => cand > cur,
         _ => false,
     }
@@ -454,7 +473,13 @@ fn clear_staged(updates_dir: &Path) -> std::io::Result<()> {
 }
 
 fn fetch_manifest(url: &str) -> Result<UpdateManifest, String> {
-    let bytes = http_get_bytes(url, MAX_MANIFEST_BYTES)?;
+    let bytes = http_get_bytes(url, MAX_MANIFEST_BYTES).map_err(|err| {
+        if err.contains("404") {
+            String::from("Update manifest not published yet (404)")
+        } else {
+            err
+        }
+    })?;
     serde_json::from_slice(&bytes).map_err(|e| format!("Invalid update manifest: {e}"))
 }
 
@@ -524,6 +549,15 @@ fn extract_staged_payload(archive_path: &Path, staged_dir: &Path) -> Result<(Pat
 
     let running_in_bundle = current_macos_app_bundle().is_some();
     let app_bundle = staged_dir.join("Vektor.app");
+    if app_bundle.exists() {
+        let _ = Command::new("/usr/bin/xattr")
+            .args(["-dr", "com.apple.quarantine"])
+            .arg(&app_bundle)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
     if running_in_bundle && app_bundle.join("Contents/MacOS/Vektor").is_file() {
         return Ok((app_bundle, true));
     }
@@ -1686,7 +1720,14 @@ mod tests {
     #[test]
     fn semver_comparison_and_url_validation_work() {
         assert!(is_newer_version("0.2.3", "0.2.4"));
+        assert!(is_newer_version("0.2.4", "0.2.5-1"));
+        assert!(is_newer_version("0.2.5", "0.2.5-1"));
+        assert!(is_newer_version("0.2.5-1", "0.2.5-2"));
+        assert!(is_newer_version("0.2.5-1", "0.2.6"));
         assert!(is_newer_version("0.2.9", "0.10.0"));
+        assert!(!is_newer_version("0.2.5-1", "0.2.5"));
+        assert!(!is_newer_version("0.2.5-1", "0.2.5-1"));
+        assert!(!is_newer_version("0.2.5", "0.2.6-alpha"));
         assert!(!is_newer_version("0.2.4", "0.2.4"));
         assert!(!is_newer_version("0.2.4", "0.2.3"));
         assert!(!is_newer_version("0.2.4", "invalid"));
@@ -1703,7 +1744,7 @@ mod tests {
 
         let valid = UpdateTarget {
             url: String::from(
-                "https://github.com/Quorx0028/vektor/releases/download/v0.2.4/vektor.zip",
+                "https://github.com/Quorx0028/vektor/releases/download/v0.2.5-1/vektor-v0.2.5-1-macos-arm64.zip",
             ),
             sha256: "a".repeat(64),
             size: 1024,

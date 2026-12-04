@@ -491,7 +491,9 @@ impl VektorApp {
         if let Some(ref ps) = closed.pending_search {
             ps.cancel.store(true, Ordering::Relaxed);
         }
-        if self.active_tab >= self.tabs.len() {
+        if idx < self.active_tab {
+            self.active_tab = self.active_tab.saturating_sub(1);
+        } else if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
         self.sync_address_from_active();
@@ -501,6 +503,8 @@ impl VektorApp {
         self.drives = drives::list_drives();
         let tab = &mut self.tabs[self.active_tab];
         tab.last_search_key.clear();
+        tab.cached_candidates_filter_key.clear();
+        tab.cached_candidates = Arc::new(Vec::new());
         reload_pane_dir(&mut tab.left, &self.settings);
         if let Some(ref mut right) = tab.right {
             reload_pane_dir(right, &self.settings);
@@ -837,6 +841,8 @@ impl VektorApp {
                 }
                 if !tab.search_query.trim().is_empty() {
                     tab.last_search_key.clear();
+                    tab.cached_candidates_filter_key.clear();
+                    tab.cached_candidates = Arc::new(Vec::new());
                 }
                 if self.preview.open
                     && self

@@ -31,7 +31,7 @@ jobs:
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release create "$TAG" --repo "${{ github.repository }}" --title "Vektor $TAG" --generate-notes
+            gh release create "$TAG" --draft --repo "${{ github.repository }}" --title "Vektor $TAG" --generate-notes
           fi
 
   build:
@@ -84,6 +84,7 @@ jobs:
         run: |
           TAG="${{ needs.create_release.outputs.tag }}"
           VER="${TAG#v}"
+          BUNDLE_VER="${VER//-/.}"
           mkdir -p dist/Vektor.app/Contents/MacOS dist/Vektor.app/Contents/Resources
           cp "target/${{ matrix.target }}/release/vektor" dist/Vektor.app/Contents/MacOS/Vektor
           chmod +x dist/Vektor.app/Contents/MacOS/Vektor
@@ -100,9 +101,9 @@ jobs:
               <key>CFBundleIdentifier</key>
               <string>dev.vektor.files</string>
               <key>CFBundleVersion</key>
-              <string>${VER}</string>
+              <string>${BUNDLE_VER}</string>
               <key>CFBundleShortVersionString</key>
-              <string>${VER}</string>
+              <string>${BUNDLE_VER}</string>
               <key>CFBundleExecutable</key>
               <string>Vektor</string>
               <key>CFBundleIconFile</key>
@@ -244,9 +245,10 @@ jobs:
               json.dump({"version": ver, "tag": tag, "targets": targets}, f, indent=2)
           PY
 
-      - name: Upload manifest.json to release
+      - name: Upload manifest.json and publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${{ needs.create_release.outputs.tag }}"
           gh release upload "$TAG" manifest.json --repo "${{ github.repository }}" --clobber
+          gh release edit "$TAG" --draft=false --repo "${{ github.repository }}"
