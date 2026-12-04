@@ -10,13 +10,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
-const CACHE_MAGIC: &[u8; 8] = b"VKTRIDX1";
+const CACHE_MAGIC: &[u8; 8] = b"VKTRIDX2";
 const FLAG_DIR: u8 = 1 << 0;
 const FLAG_HIDDEN: u8 = 1 << 1;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct IndexedEntry {
-    pub name: Box<str>,
+    pub name_off: u32,
+    pub name_len: u16,
     pub parent_id: u32,
     pub flags: u8,
     pub size: u64,
@@ -39,6 +40,7 @@ impl IndexedEntry {
 pub struct FileIndex {
     pub parents: Vec<Box<str>>,
     pub parent_lookup: HashMap<Box<str>, u32>,
+    pub name_arena: Vec<u8>,
     pub entries: Vec<IndexedEntry>,
     pub last_scan_ms: u64,
 }
@@ -55,16 +57,56 @@ impl FileIndex {
         id
     }
 
+    pub fn add_entry(
+        &mut self,
+        name: &str,
+        parent_id: u32,
+        flags: u8,
+        size: u64,
+        modified_secs: i64,
+    ) {
+        let mut nlen = name.len().min(u16::MAX as usize);
+        while nlen > 0 && !name.is_char_boundary(nlen) {
+            nlen -= 1;
+        }
+        let Ok(off) = u32::try_from(self.name_arena.len()) else {
+            return;
+        };
+        if self.name_arena.len().saturating_add(nlen) > u32::MAX as usize {
+            return;
+        }
+        self.name_arena.extend_from_slice(&name.as_bytes()[..nlen]);
+        self.entries.push(IndexedEntry {
+            name_off: off,
+            name_len: nlen as u16,
+            parent_id,
+            flags,
+            size,
+            modified_secs,
+        });
+    }
+
+    #[inline]
+    pub fn entry_name(&self, entry: &IndexedEntry) -> &str {
+        let start = entry.name_off as usize;
+        let end = start.saturating_add(entry.name_len as usize);
+        self.name_arena
+            .get(start..end)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .unwrap_or("")
+    }
+
     pub fn full_path(&self, entry: &IndexedEntry) -> PathBuf {
         let parent = self
             .parents
             .get(entry.parent_id as usize)
             .map(|s| s.as_ref())
             .unwrap_or("");
+        let name = self.entry_name(entry);
         if parent.is_empty() {
-            PathBuf::from(entry.name.as_ref())
+            PathBuf::from(name)
         } else {
-            Path::new(parent).join(entry.name.as_ref())
+            Path::new(parent).join(name)
         }
     }
 
@@ -99,14 +141,18 @@ impl FileIndex {
             w.write_all(bytes).map_err(|e| e.to_string())?;
         }
 
+        let arena_len = self.name_arena.len() as u64;
+        w.write_all(&arena_len.to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        w.write_all(&self.name_arena).map_err(|e| e.to_string())?;
+
         let entry_count = self.entries.len() as u32;
         w.write_all(&entry_count.to_le_bytes())
             .map_err(|e| e.to_string())?;
         for e in &self.entries {
-            let nb = e.name.as_bytes();
-            let nlen = nb.len().min(u16::MAX as usize) as u16;
-            w.write_all(&nlen.to_le_bytes()).map_err(|err| err.to_string())?;
-            w.write_all(&nb[..nlen as usize])
+            w.write_all(&e.name_off.to_le_bytes())
+                .map_err(|err| err.to_string())?;
+            w.write_all(&e.name_len.to_le_bytes())
                 .map_err(|err| err.to_string())?;
             w.write_all(&e.parent_id.to_le_bytes())
                 .map_err(|err| err.to_string())?;
@@ -129,6 +175,7 @@ impl FileIndex {
 
     pub fn load_from_disk(path: &Path) -> Result<Self, String> {
         let file = File::open(path).map_err(|e| format!("Cache open error: {e}"))?;
+        let file_len = file.metadata().map(|m| m.len()).unwrap_or(u64::MAX);
         let mut r = BufReader::with_capacity(256 * 1024, file);
 
         let mut magic = [0u8; 8];
@@ -140,7 +187,7 @@ impl FileIndex {
         const MAX_PARENTS: usize = 10_000_000;
         const MAX_ENTRIES: usize = 50_000_000;
         const MAX_PATH_BYTES: usize = 65_536;
-        const MAX_NAME_BYTES: usize = 4_096;
+        const MAX_ARENA_BYTES: usize = 1024 * 1024 * 1024;
 
         let last_scan_ms = read_u64(&mut r)?;
         let parent_count = read_u32(&mut r)? as usize;
@@ -162,30 +209,45 @@ impl FileIndex {
             parents.push(s);
         }
 
+        let arena_len_u64 = read_u64(&mut r)?;
+        let arena_len = usize::try_from(arena_len_u64)
+            .map_err(|_| String::from("Corrupt index cache: arena overflows usize"))?;
+        if arena_len > MAX_ARENA_BYTES || arena_len_u64 > file_len {
+            return Err(String::from("Corrupt index cache: arena exceeds limit"));
+        }
+        let mut name_arena = vec![0u8; arena_len];
+        r.read_exact(&mut name_arena).map_err(|e| e.to_string())?;
+
         let entry_count = read_u32(&mut r)? as usize;
-        if entry_count > MAX_ENTRIES {
+        if entry_count > MAX_ENTRIES || (entry_count as u64).saturating_mul(27) > file_len {
             return Err(String::from("Corrupt index cache: entry count exceeds limit"));
         }
         let mut entries = Vec::with_capacity(entry_count.min(65_536));
         for _ in 0..entry_count {
-            let nlen = read_u16(&mut r)? as usize;
-            if nlen > MAX_NAME_BYTES {
-                return Err(String::from("Corrupt index cache: entry name length exceeds limit"));
-            }
-            let mut nbuf = vec![0u8; nlen];
-            r.read_exact(&mut nbuf).map_err(|e| e.to_string())?;
-            let name: Box<str> = String::from_utf8_lossy(&nbuf).into_owned().into_boxed_str();
+            let name_off = read_u32(&mut r)?;
+            let name_len = read_u16(&mut r)?;
             let parent_id = read_u32(&mut r)?;
             if parent_id as usize >= parents.len() {
                 return Err(String::from("Corrupt index cache: invalid parent_id"));
             }
+            let start = name_off as usize;
+            let end = start
+                .checked_add(name_len as usize)
+                .ok_or_else(|| String::from("Corrupt index cache: name offset overflow"))?;
+            if end > name_arena.len()
+                || std::str::from_utf8(&name_arena[start..end]).is_err()
+            {
+                return Err(String::from("Corrupt index cache: invalid entry name slice"));
+            }
+
             let mut fbuf = [0u8; 1];
             r.read_exact(&mut fbuf).map_err(|e| e.to_string())?;
             let size = read_u64(&mut r)?;
             let modified_secs = read_i64(&mut r)?;
 
             entries.push(IndexedEntry {
-                name,
+                name_off,
+                name_len,
                 parent_id,
                 flags: fbuf[0],
                 size,
@@ -196,6 +258,7 @@ impl FileIndex {
         Ok(Self {
             parents,
             parent_lookup,
+            name_arena,
             entries,
             last_scan_ms,
         })
@@ -229,22 +292,20 @@ impl FileIndex {
         let size = if is_dir { 0 } else { meta.len() };
         let modified_secs = system_time_to_secs(meta.modified().ok());
 
-        if let Some(existing) = self
-            .entries
-            .iter_mut()
-            .find(|e| e.parent_id == parent_id && e.name.as_ref() == name)
-        {
-            existing.flags = flags;
-            existing.size = size;
-            existing.modified_secs = modified_secs;
+        let existing_idx = self.entries.iter().position(|e| {
+            e.parent_id == parent_id
+                && self
+                    .name_arena
+                    .get(e.name_off as usize..e.name_off as usize + usize::from(e.name_len))
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    == Some(name.as_str())
+        });
+        if let Some(idx) = existing_idx {
+            self.entries[idx].flags = flags;
+            self.entries[idx].size = size;
+            self.entries[idx].modified_secs = modified_secs;
         } else {
-            self.entries.push(IndexedEntry {
-                name: name.into_boxed_str(),
-                parent_id,
-                flags,
-                size,
-                modified_secs,
-            });
+            self.add_entry(&name, parent_id, flags, size, modified_secs);
         }
     }
 
@@ -257,8 +318,17 @@ impl FileIndex {
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
         if let Some(&pid) = self.parent_lookup.get(parent_str.as_str()) {
-            self.entries
-                .retain(|e| !(e.parent_id == pid && e.name.as_ref() == name));
+            let arena = &self.name_arena;
+            self.entries.retain(|e| {
+                if e.parent_id != pid {
+                    return true;
+                }
+                let s = arena
+                    .get(e.name_off as usize..e.name_off as usize + usize::from(e.name_len))
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .unwrap_or("");
+                s != name
+            });
         }
         let prefix_str = path.to_string_lossy().to_string();
         if self.parent_lookup.contains_key(prefix_str.as_str()) {
@@ -355,10 +425,12 @@ pub fn should_skip_path(path: &Path) -> bool {
 /// Manages the live in-memory file index, disk cache, background re-scans, and FS watcher.
 pub struct IndexManager {
     pub index: Arc<RwLock<FileIndex>>,
+    pub is_loading_cache: Arc<AtomicBool>,
     pub is_scanning: Arc<AtomicBool>,
     pub scanned_count: Arc<AtomicUsize>,
     pub total_count: Arc<AtomicUsize>,
     pub generation: Arc<AtomicU64>,
+    scan_epoch: Arc<AtomicU64>,
     pub watcher_warning: Arc<RwLock<Option<String>>>,
     watcher: Arc<RwLock<Option<RecommendedWatcher>>>,
 }
@@ -367,30 +439,74 @@ impl IndexManager {
     pub fn new(roots: Vec<PathBuf>) -> Self {
         let mgr = Self {
             index: Arc::new(RwLock::new(FileIndex::default())),
+            is_loading_cache: Arc::new(AtomicBool::new(true)),
             is_scanning: Arc::new(AtomicBool::new(false)),
             scanned_count: Arc::new(AtomicUsize::new(0)),
             total_count: Arc::new(AtomicUsize::new(0)),
             generation: Arc::new(AtomicU64::new(0)),
+            scan_epoch: Arc::new(AtomicU64::new(0)),
             watcher_warning: Arc::new(RwLock::new(None)),
             watcher: Arc::new(RwLock::new(None)),
         };
 
-        let cache = index_cache_path();
-        if let Ok(loaded) = FileIndex::load_from_disk(&cache) {
-            mgr.total_count.store(loaded.entries.len(), Ordering::Relaxed);
-            if let Ok(mut guard) = mgr.index.write() {
-                *guard = loaded;
+        let index_arc = Arc::clone(&mgr.index);
+        let loading_flag = Arc::clone(&mgr.is_loading_cache);
+        let scanning_flag = Arc::clone(&mgr.is_scanning);
+        let scanned_counter = Arc::clone(&mgr.scanned_count);
+        let total_counter = Arc::clone(&mgr.total_count);
+        let gen_counter = Arc::clone(&mgr.generation);
+        let epoch_counter = Arc::clone(&mgr.scan_epoch);
+        let watcher_arc = Arc::clone(&mgr.watcher);
+        let warn_arc = Arc::clone(&mgr.watcher_warning);
+
+        std::thread::spawn(move || {
+            let start_epoch = epoch_counter.load(Ordering::Acquire);
+            let cache = index_cache_path();
+            if let Ok(loaded) = FileIndex::load_from_disk(&cache) {
+                if epoch_counter.load(Ordering::Acquire) == start_epoch
+                    && !scanning_flag.load(Ordering::Acquire)
+                {
+                    let count = loaded.entries.len();
+                    if let Ok(mut guard) = index_arc.write() {
+                        *guard = loaded;
+                    }
+                    total_counter.store(count, Ordering::Relaxed);
+                    gen_counter.fetch_add(1, Ordering::Relaxed);
+                    install_watcher(
+                        &watcher_arc,
+                        &index_arc,
+                        &total_counter,
+                        &gen_counter,
+                        &warn_arc,
+                        &roots,
+                    );
+                }
+                loading_flag.store(false, Ordering::Release);
+                return;
             }
-            mgr.generation.fetch_add(1, Ordering::Relaxed);
-            mgr.start_watcher(&roots);
-        } else {
-            mgr.trigger_rescan(roots);
-        }
+            loading_flag.store(false, Ordering::Release);
+            if scanning_flag
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                scan_and_publish(
+                    &roots,
+                    &index_arc,
+                    &scanning_flag,
+                    &scanned_counter,
+                    &total_counter,
+                    &gen_counter,
+                    &watcher_arc,
+                    &warn_arc,
+                );
+            }
+        });
 
         mgr
     }
 
     pub fn trigger_rescan(&self, roots: Vec<PathBuf>) {
+        self.scan_epoch.fetch_add(1, Ordering::SeqCst);
         if self
             .is_scanning
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -405,33 +521,19 @@ impl IndexManager {
         let scanned_counter = Arc::clone(&self.scanned_count);
         let total_counter = Arc::clone(&self.total_count);
         let gen_counter = Arc::clone(&self.generation);
-        let roots_for_watch = roots.clone();
         let watcher_arc = Arc::clone(&self.watcher);
         let warn_arc = Arc::clone(&self.watcher_warning);
 
         std::thread::spawn(move || {
-            let started = Instant::now();
-            let built = build_index_parallel(&roots, &scanned_counter);
-            let count = built.entries.len();
-            let mut built = built;
-            built.last_scan_ms = started.elapsed().as_millis() as u64;
-
-            let _ = built.save_to_disk(&index_cache_path());
-
-            if let Ok(mut guard) = index_arc.write() {
-                *guard = built;
-            }
-            total_counter.store(count, Ordering::Relaxed);
-            gen_counter.fetch_add(1, Ordering::Relaxed);
-            scanning_flag.store(false, Ordering::SeqCst);
-
-            install_watcher(
-                &watcher_arc,
+            scan_and_publish(
+                &roots,
                 &index_arc,
+                &scanning_flag,
+                &scanned_counter,
                 &total_counter,
                 &gen_counter,
+                &watcher_arc,
                 &warn_arc,
-                &roots_for_watch,
             );
         });
     }
@@ -446,6 +548,41 @@ impl IndexManager {
             roots,
         );
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_and_publish(
+    roots: &[PathBuf],
+    index_arc: &Arc<RwLock<FileIndex>>,
+    scanning_flag: &Arc<AtomicBool>,
+    scanned_counter: &Arc<AtomicUsize>,
+    total_counter: &Arc<AtomicUsize>,
+    gen_counter: &Arc<AtomicU64>,
+    watcher_arc: &Arc<RwLock<Option<RecommendedWatcher>>>,
+    warn_arc: &Arc<RwLock<Option<String>>>,
+) {
+    let started = Instant::now();
+    let mut built = build_index_parallel(roots, scanned_counter);
+    let count = built.entries.len();
+    built.last_scan_ms = started.elapsed().as_millis() as u64;
+
+    let _ = built.save_to_disk(&index_cache_path());
+
+    if let Ok(mut guard) = index_arc.write() {
+        *guard = built;
+    }
+    total_counter.store(count, Ordering::Relaxed);
+    gen_counter.fetch_add(1, Ordering::Relaxed);
+    scanning_flag.store(false, Ordering::SeqCst);
+
+    install_watcher(
+        watcher_arc,
+        index_arc,
+        total_counter,
+        gen_counter,
+        warn_arc,
+        roots,
+    );
 }
 
 fn install_watcher(
@@ -554,13 +691,13 @@ pub fn build_index_parallel(roots: &[PathBuf], scanned_counter: &AtomicUsize) ->
             if is_hidden {
                 flags |= FLAG_HIDDEN;
             }
-            index.entries.push(IndexedEntry {
-                name: name.into_boxed_str(),
-                parent_id: pid,
+            index.add_entry(
+                &name,
+                pid,
                 flags,
-                size: 0,
-                modified_secs: system_time_to_secs(meta.and_then(|m| m.modified().ok())),
-            });
+                0,
+                system_time_to_secs(meta.and_then(|m| m.modified().ok())),
+            );
         }
     }
 
@@ -631,13 +768,7 @@ pub fn build_index_parallel(roots: &[PathBuf], scanned_counter: &AtomicUsize) ->
                 let pid = index.intern_parent(&batch.parent_path);
                 index.entries.reserve(batch.items.len());
                 for (name, flags, size, modified_secs) in batch.items {
-                    index.entries.push(IndexedEntry {
-                        name: name.into_boxed_str(),
-                        parent_id: pid,
-                        flags,
-                        size,
-                        modified_secs,
-                    });
+                    index.add_entry(&name, pid, flags, size, modified_secs);
                 }
             }
             next_frontier.extend(batch.subdirs);
@@ -657,20 +788,8 @@ mod tests {
         let mut idx = FileIndex::default();
         let pid1 = idx.intern_parent("/tmp/games");
         let pid2 = idx.intern_parent("/tmp/.hidden_dir");
-        idx.entries.push(IndexedEntry {
-            name: "minecraft".into(),
-            parent_id: pid1,
-            flags: FLAG_DIR,
-            size: 0,
-            modified_secs: 1700000000,
-        });
-        idx.entries.push(IndexedEntry {
-            name: ".mineconfig".into(),
-            parent_id: pid2,
-            flags: FLAG_HIDDEN,
-            size: 4096,
-            modified_secs: 1700000123,
-        });
+        idx.add_entry("minecraft", pid1, FLAG_DIR, 0, 1700000000);
+        idx.add_entry(".mineconfig", pid2, FLAG_HIDDEN, 4096, 1700000123);
         idx.last_scan_ms = 42;
 
         let tmp = std::env::temp_dir().join("vektor_test_index.bin");
@@ -681,9 +800,9 @@ mod tests {
         assert_eq!(loaded.last_scan_ms, 42);
         assert_eq!(loaded.parents.len(), 2);
         assert_eq!(loaded.entries.len(), 2);
-        assert_eq!(loaded.entries[0].name.as_ref(), "minecraft");
+        assert_eq!(loaded.entry_name(&loaded.entries[0]), "minecraft");
         assert!(loaded.entries[0].is_dir());
-        assert_eq!(loaded.entries[1].name.as_ref(), ".mineconfig");
+        assert_eq!(loaded.entry_name(&loaded.entries[1]), ".mineconfig");
         assert!(loaded.entries[1].is_hidden());
     }
 
@@ -696,6 +815,15 @@ mod tests {
         data.extend_from_slice(&u32::MAX.to_le_bytes());
         fs::write(&tmp, &data).unwrap();
         assert!(FileIndex::load_from_disk(&tmp).is_err());
+
+        // Huge arena_len inside a tiny file must fail immediately without OOM.
+        let mut arena_boom = Vec::new();
+        arena_boom.extend_from_slice(CACHE_MAGIC);
+        arena_boom.extend_from_slice(&0u64.to_le_bytes());
+        arena_boom.extend_from_slice(&0u32.to_le_bytes());
+        arena_boom.extend_from_slice(&(900_000_000u64).to_le_bytes());
+        fs::write(&tmp, &arena_boom).unwrap();
+        assert!(FileIndex::load_from_disk(&tmp).is_err());
         let _ = fs::remove_file(&tmp);
     }
 
@@ -705,30 +833,16 @@ mod tests {
         let root_p = idx.intern_parent("/tmp/vektor_rm");
         let sub_p = idx.intern_parent("/tmp/vektor_rm/sub");
         let keep_p = idx.intern_parent("/tmp/vektor_rm_other");
-        idx.entries.push(IndexedEntry {
-            name: "sub".into(),
-            parent_id: root_p,
-            flags: FLAG_DIR,
-            size: 0,
-            modified_secs: 0,
-        });
-        idx.entries.push(IndexedEntry {
-            name: "nested.txt".into(),
-            parent_id: sub_p,
-            flags: 0,
-            size: 12,
-            modified_secs: 0,
-        });
-        idx.entries.push(IndexedEntry {
-            name: "keep.txt".into(),
-            parent_id: keep_p,
-            flags: 0,
-            size: 12,
-            modified_secs: 0,
-        });
+        idx.add_entry("sub", root_p, FLAG_DIR, 0, 0);
+        idx.add_entry("nested.txt", sub_p, 0, 12, 0);
+        idx.add_entry("keep.txt", keep_p, 0, 12, 0);
 
         idx.remove_path(Path::new("/tmp/vektor_rm/sub"));
-        let names: Vec<&str> = idx.entries.iter().map(|e| e.name.as_ref()).collect();
+        let names: Vec<&str> = idx
+            .entries
+            .iter()
+            .map(|e| idx.entry_name(e))
+            .collect();
         assert_eq!(names, vec!["keep.txt"]);
     }
 }

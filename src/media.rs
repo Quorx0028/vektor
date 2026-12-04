@@ -503,17 +503,29 @@ mod platform {
             let mut rgba = vec![0u8; dst_w * dst_h * 4];
             let slice = std::slice::from_raw_parts(base, buf_len);
 
-            for dy in 0..dst_h {
-                let sy = (dy * src_h) / dst_h;
-                let row_off = sy * stride;
-                for dx in 0..dst_w {
-                    let sx = (dx * src_w) / dst_w;
-                    let src_idx = row_off + sx * 4;
-                    let dst_idx = (dy * dst_w + dx) * 4;
-                    rgba[dst_idx] = slice[src_idx + 2]; // R
-                    rgba[dst_idx + 1] = slice[src_idx + 1]; // G
-                    rgba[dst_idx + 2] = slice[src_idx]; // B
-                    rgba[dst_idx + 3] = 255; // opaque video alpha
+            if dst_w == src_w && dst_h == src_h {
+                let row_bytes = dst_w * 4;
+                for dy in 0..dst_h {
+                    let row_off = dy * stride;
+                    let dst_off = dy * row_bytes;
+                    crate::asm::bgra_to_rgba_opaque(
+                        &slice[row_off..row_off + row_bytes],
+                        &mut rgba[dst_off..dst_off + row_bytes],
+                    );
+                }
+            } else {
+                for dy in 0..dst_h {
+                    let sy = (dy * src_h) / dst_h;
+                    let row_off = sy * stride;
+                    for dx in 0..dst_w {
+                        let sx = (dx * src_w) / dst_w;
+                        let src_idx = row_off + sx * 4;
+                        let dst_idx = (dy * dst_w + dx) * 4;
+                        rgba[dst_idx] = slice[src_idx + 2]; // R
+                        rgba[dst_idx + 1] = slice[src_idx + 1]; // G
+                        rgba[dst_idx + 2] = slice[src_idx]; // B
+                        rgba[dst_idx + 3] = 255; // opaque video alpha
+                    }
                 }
             }
 

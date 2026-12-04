@@ -570,8 +570,8 @@ fn read_text_head(
         return Err(String::from("Cancelled"));
     }
 
-    // Reject binary blobs containing NUL bytes.
-    if buf.contains(&0u8) {
+    // Reject binary blobs containing NUL bytes via SIMD assembly scan.
+    if crate::asm::has_nul(&buf) {
         return Ok(None);
     }
 

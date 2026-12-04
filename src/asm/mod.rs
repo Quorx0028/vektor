@@ -1,4 +1,4 @@
-//! Pure Assembly SIMD search kernels with scalar fallback.
+//! Pure Assembly SIMD kernels with scalar fallbacks for search, binary detection, and pixel conversion.
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64_kernel {
@@ -11,6 +11,18 @@ mod aarch64_kernel {
         ".globl _vektor_asm_find_ci",
         "_vektor_asm_find_ci:",
         include_str!("aarch64_match.s"),
+        ".p2align 4",
+        ".globl _vektor_asm_has_non_ascii",
+        "_vektor_asm_has_non_ascii:",
+        include_str!("aarch64_non_ascii.s"),
+        ".p2align 4",
+        ".globl _vektor_asm_has_nul",
+        "_vektor_asm_has_nul:",
+        include_str!("aarch64_has_nul.s"),
+        ".p2align 4",
+        ".globl _vektor_asm_bgra_to_rgba_opaque",
+        "_vektor_asm_bgra_to_rgba_opaque:",
+        include_str!("aarch64_bgra.s"),
     );
 
     #[cfg(not(target_os = "macos"))]
@@ -20,6 +32,18 @@ mod aarch64_kernel {
         ".globl vektor_asm_find_ci",
         "vektor_asm_find_ci:",
         include_str!("aarch64_match.s"),
+        ".p2align 4",
+        ".globl vektor_asm_has_non_ascii",
+        "vektor_asm_has_non_ascii:",
+        include_str!("aarch64_non_ascii.s"),
+        ".p2align 4",
+        ".globl vektor_asm_has_nul",
+        "vektor_asm_has_nul:",
+        include_str!("aarch64_has_nul.s"),
+        ".p2align 4",
+        ".globl vektor_asm_bgra_to_rgba_opaque",
+        "vektor_asm_bgra_to_rgba_opaque:",
+        include_str!("aarch64_bgra.s"),
     );
 
     unsafe extern "C" {
@@ -29,6 +53,9 @@ mod aarch64_kernel {
             needle_ptr: *const u8,
             needle_len: usize,
         ) -> isize;
+        pub fn vektor_asm_has_non_ascii(ptr: *const u8, len: usize) -> usize;
+        pub fn vektor_asm_has_nul(ptr: *const u8, len: usize) -> usize;
+        pub fn vektor_asm_bgra_to_rgba_opaque(src: *const u8, dst: *mut u8, pixel_count: usize);
     }
 }
 
@@ -61,6 +88,43 @@ mod x86_64_kernel {
         "pop rdi",
         "pop rsi",
         "ret",
+        ".p2align 4",
+        ".globl vektor_asm_has_non_ascii",
+        "vektor_asm_has_non_ascii:",
+        "push rdi",
+        "push rsi",
+        "mov rdi, rcx",
+        "mov rsi, rdx",
+        include_str!("x86_64_non_ascii.s"),
+        "L_xva_done:",
+        "pop rsi",
+        "pop rdi",
+        "ret",
+        ".p2align 4",
+        ".globl vektor_asm_has_nul",
+        "vektor_asm_has_nul:",
+        "push rdi",
+        "push rsi",
+        "mov rdi, rcx",
+        "mov rsi, rdx",
+        include_str!("x86_64_has_nul.s"),
+        "L_xvn_done:",
+        "pop rsi",
+        "pop rdi",
+        "ret",
+        ".p2align 4",
+        ".globl vektor_asm_bgra_to_rgba_opaque",
+        "vektor_asm_bgra_to_rgba_opaque:",
+        "push rdi",
+        "push rsi",
+        "mov rdi, rcx",
+        "mov rsi, rdx",
+        "mov rdx, r8",
+        include_str!("x86_64_bgra.s"),
+        "L_xvb_done:",
+        "pop rsi",
+        "pop rdi",
+        "ret",
     );
 
     #[cfg(target_os = "macos")]
@@ -73,6 +137,24 @@ mod x86_64_kernel {
         include_str!("x86_64_match.s"),
         "L_vk_done:",
         "pop rbx",
+        "ret",
+        ".p2align 4",
+        ".globl _vektor_asm_has_non_ascii",
+        "_vektor_asm_has_non_ascii:",
+        include_str!("x86_64_non_ascii.s"),
+        "L_xva_done:",
+        "ret",
+        ".p2align 4",
+        ".globl _vektor_asm_has_nul",
+        "_vektor_asm_has_nul:",
+        include_str!("x86_64_has_nul.s"),
+        "L_xvn_done:",
+        "ret",
+        ".p2align 4",
+        ".globl _vektor_asm_bgra_to_rgba_opaque",
+        "_vektor_asm_bgra_to_rgba_opaque:",
+        include_str!("x86_64_bgra.s"),
+        "L_xvb_done:",
         "ret",
     );
 
@@ -87,6 +169,24 @@ mod x86_64_kernel {
         "L_vk_done:",
         "pop rbx",
         "ret",
+        ".p2align 4",
+        ".globl vektor_asm_has_non_ascii",
+        "vektor_asm_has_non_ascii:",
+        include_str!("x86_64_non_ascii.s"),
+        "L_xva_done:",
+        "ret",
+        ".p2align 4",
+        ".globl vektor_asm_has_nul",
+        "vektor_asm_has_nul:",
+        include_str!("x86_64_has_nul.s"),
+        "L_xvn_done:",
+        "ret",
+        ".p2align 4",
+        ".globl vektor_asm_bgra_to_rgba_opaque",
+        "vektor_asm_bgra_to_rgba_opaque:",
+        include_str!("x86_64_bgra.s"),
+        "L_xvb_done:",
+        "ret",
     );
 
     unsafe extern "C" {
@@ -96,14 +196,14 @@ mod x86_64_kernel {
             needle_ptr: *const u8,
             needle_len: usize,
         ) -> isize;
+        pub fn vektor_asm_has_non_ascii(ptr: *const u8, len: usize) -> usize;
+        pub fn vektor_asm_has_nul(ptr: *const u8, len: usize) -> usize;
+        pub fn vektor_asm_bgra_to_rgba_opaque(src: *const u8, dst: *mut u8, pixel_count: usize);
     }
 }
 
 /// Returns the byte offset of the first ASCII case-insensitive occurrence of
 /// `needle_lower` inside `haystack`, or `None` if absent.
-///
-/// Precondition: all ASCII bytes `'A'..='Z'` in `needle_lower` must already be
-/// lowercased (`'a'..='z'`).
 #[inline]
 pub fn find_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
     if needle_lower.is_empty() {
@@ -115,8 +215,6 @@ pub fn find_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
 
     #[cfg(target_arch = "aarch64")]
     {
-        // SAFETY: Both pointers are valid for their respective slice lengths;
-        // the assembly routine strictly reads within bounds.
         let pos = unsafe {
             aarch64_kernel::vektor_asm_find_ci(
                 haystack.as_ptr(),
@@ -130,8 +228,6 @@ pub fn find_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
 
     #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: Both pointers are valid for their respective slice lengths;
-        // the assembly routine strictly reads within bounds.
         let pos = unsafe {
             x86_64_kernel::vektor_asm_find_ci(
                 haystack.as_ptr(),
@@ -146,6 +242,99 @@ pub fn find_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         find_ascii_ci_scalar(haystack, needle_lower)
+    }
+}
+
+/// Returns `true` if `bytes` contains any byte >= `0x80`.
+#[inline]
+pub fn has_non_ascii(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { aarch64_kernel::vektor_asm_has_non_ascii(bytes.as_ptr(), bytes.len()) != 0 }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        unsafe { x86_64_kernel::vektor_asm_has_non_ascii(bytes.as_ptr(), bytes.len()) != 0 }
+    }
+
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        bytes.iter().any(|&b| b >= 0x80)
+    }
+}
+
+/// Returns `true` if `bytes` contains a `0x00` byte.
+#[inline]
+pub fn has_nul(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { aarch64_kernel::vektor_asm_has_nul(bytes.as_ptr(), bytes.len()) != 0 }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        unsafe { x86_64_kernel::vektor_asm_has_nul(bytes.as_ptr(), bytes.len()) != 0 }
+    }
+
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        bytes.contains(&0)
+    }
+}
+
+/// Converts packed 4-byte BGRA pixels into opaque RGBA (`A = 255`) using SIMD assembly.
+///
+/// Panics in debug or safely clamps to `min(src.len(), dst.len()) / 4` pixels.
+#[inline]
+pub fn bgra_to_rgba_opaque(src: &[u8], dst: &mut [u8]) {
+    let pixel_count = src.len().min(dst.len()) / 4;
+    if pixel_count == 0 {
+        return;
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        aarch64_kernel::vektor_asm_bgra_to_rgba_opaque(
+            src.as_ptr(),
+            dst.as_mut_ptr(),
+            pixel_count,
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        x86_64_kernel::vektor_asm_bgra_to_rgba_opaque(src.as_ptr(), dst.as_mut_ptr(), pixel_count);
+    }
+
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    bgra_to_rgba_opaque_scalar(src, dst, pixel_count);
+}
+
+#[cfg(any(
+    test,
+    not(any(target_arch = "aarch64", target_arch = "x86_64"))
+))]
+fn bgra_to_rgba_opaque_scalar(src: &[u8], dst: &mut [u8], pixel_count: usize) {
+    let n = pixel_count * 4;
+    for (s, d) in src[..n]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst[..n].as_chunks_mut::<4>().0.iter_mut())
+    {
+        d[0] = s[2];
+        d[1] = s[1];
+        d[2] = s[0];
+        d[3] = 255;
     }
 }
 
@@ -252,6 +441,39 @@ mod tests {
                 assert_eq!(find_ascii_ci(&buf, b"m"), find_ascii_ci_scalar(&buf, b"m"));
                 assert_eq!(find_ascii_ci(&buf, b"mi"), find_ascii_ci_scalar(&buf, b"mi"));
             }
+        }
+    }
+
+    #[test]
+    fn simd_non_ascii_and_has_nul_match_scalar_across_lengths() {
+        for len in 0..=68 {
+            let pure = vec![b'a'; len];
+            assert!(!has_non_ascii(&pure));
+            assert!(!has_nul(&pure));
+
+            for pos in 0..len {
+                let mut non_ascii = pure.clone();
+                non_ascii[pos] = 0x80;
+                assert!(has_non_ascii(&non_ascii), "missed non-ascii len={len} pos={pos}");
+
+                let mut with_nul = pure.clone();
+                with_nul[pos] = 0;
+                assert!(has_nul(&with_nul), "missed nul len={len} pos={pos}");
+            }
+        }
+    }
+
+    #[test]
+    fn simd_bgra_to_rgba_matches_scalar_across_pixel_counts() {
+        for pixels in 0..=40 {
+            let src: Vec<u8> = (0..(pixels * 4))
+                .map(|i| ((i * 37 + 13) & 0xFF) as u8)
+                .collect();
+            let mut dst_simd = vec![0u8; pixels * 4];
+            let mut dst_scalar = vec![0u8; pixels * 4];
+            bgra_to_rgba_opaque(&src, &mut dst_simd);
+            bgra_to_rgba_opaque_scalar(&src, &mut dst_scalar, pixels);
+            assert_eq!(dst_simd, dst_scalar, "mismatch at pixels={pixels}");
         }
     }
 }

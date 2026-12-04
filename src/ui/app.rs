@@ -22,7 +22,8 @@ use egui::{
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +132,19 @@ impl PaneState {
     }
 }
 
+type PendingSearchResult = Arc<Mutex<Option<(SearchResponse, Vec<usize>)>>>;
+
+struct PendingSearch {
+    generation: u64,
+    key: String,
+    raw_query: String,
+    index_gen: u64,
+    base_filter_key: String,
+    cancel: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+    result: PendingSearchResult,
+}
+
 struct TabState {
     left: PaneState,
     right: Option<PaneState>,
@@ -141,6 +155,11 @@ struct TabState {
     search_selected: Option<PathBuf>,
     last_search_key: String,
     last_index_gen: u64,
+    search_gen: u64,
+    pending_search: Option<PendingSearch>,
+    cached_candidates_raw: String,
+    cached_candidates_filter_key: String,
+    cached_candidates: Arc<Vec<usize>>,
 }
 
 impl TabState {
@@ -155,6 +174,11 @@ impl TabState {
             search_selected: None,
             last_search_key: String::new(),
             last_index_gen: 0,
+            search_gen: 0,
+            pending_search: None,
+            cached_candidates_raw: String::new(),
+            cached_candidates_filter_key: String::new(),
+            cached_candidates: Arc::new(Vec::new()),
         }
     }
 
@@ -463,7 +487,10 @@ impl VektorApp {
         if self.tabs.len() <= 1 {
             return;
         }
-        self.tabs.remove(idx);
+        let closed = self.tabs.remove(idx);
+        if let Some(ref ps) = closed.pending_search {
+            ps.cancel.store(true, Ordering::Relaxed);
+        }
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
@@ -681,6 +708,28 @@ impl VektorApp {
             if let Some(ref mut right) = tab.right {
                 any_pending |= poll_pane_read(right);
             }
+            if let Some(ref ps) = tab.pending_search {
+                if !ps.done.load(Ordering::Acquire) {
+                    any_pending = true;
+                } else if let Some(finished) = tab.pending_search.take()
+                    && finished.generation == tab.search_gen
+                    && !finished.cancel.load(Ordering::Relaxed)
+                    && let Ok(mut guard) = finished.result.lock()
+                    && let Some((resp, new_cands)) = guard.take()
+                {
+                    tab.search_response = Some(resp);
+                    tab.last_search_key = finished.key;
+                    tab.last_index_gen = finished.index_gen;
+                    tab.cached_candidates_raw = finished.raw_query;
+                    tab.cached_candidates_filter_key = finished.base_filter_key;
+                    tab.cached_candidates = Arc::new(new_cands);
+                }
+            }
+        }
+        if self.index_mgr.is_scanning.load(Ordering::Relaxed)
+            || self.index_mgr.is_loading_cache.load(Ordering::Relaxed)
+        {
+            any_pending = true;
         }
 
         if self.preview.poll(ctx) {
@@ -829,9 +878,16 @@ impl VektorApp {
         let tab = &mut self.tabs[self.active_tab];
         let trimmed = tab.search_query.trim();
         if trimmed.is_empty() {
+            if let Some(ref ps) = tab.pending_search {
+                ps.cancel.store(true, Ordering::Relaxed);
+            }
+            tab.pending_search = None;
             tab.search_response = None;
             tab.search_selected = None;
             tab.last_search_key.clear();
+            tab.cached_candidates_raw.clear();
+            tab.cached_candidates_filter_key.clear();
+            tab.cached_candidates = Arc::new(Vec::new());
             return;
         }
 
@@ -848,18 +904,40 @@ impl VektorApp {
             self.settings.show_hidden
         };
 
-        let key = format!(
-            "{}|{}|{}|{:?}|{:?}",
-            trimmed,
+        let base_filter_key = format!(
+            "{}|{}|{:?}|{:?}",
             include_hidden,
             current_gen,
             tab.search_type,
             scope_dir.as_ref().map(|p| p.to_string_lossy().to_string())
         );
+        let key = format!("{trimmed}|{base_filter_key}");
 
         if key == tab.last_search_key && tab.last_index_gen == current_gen {
             return;
         }
+        if tab.pending_search.as_ref().is_some_and(|p| p.key == key) {
+            return;
+        }
+
+        if let Some(ref prev) = tab.pending_search {
+            prev.cancel.store(true, Ordering::Relaxed);
+        }
+        tab.search_gen = tab.search_gen.wrapping_add(1);
+        let generation = tab.search_gen;
+
+        let can_narrow = base_filter_key == tab.cached_candidates_filter_key
+            && !tab.cached_candidates.is_empty()
+            && !trimmed.contains(['*', '?', '^'])
+            && !tab.cached_candidates_raw.contains(['*', '?', '^'])
+            && trimmed
+                .to_lowercase()
+                .contains(&tab.cached_candidates_raw.to_lowercase());
+        let candidates_arc = if can_narrow {
+            Some(Arc::clone(&tab.cached_candidates))
+        } else {
+            None
+        };
 
         let query = SearchQuery {
             raw: trimmed.to_string(),
@@ -869,11 +947,44 @@ impl VektorApp {
             max_results: 500,
         };
 
-        if let Ok(guard) = self.index_mgr.index.try_read() {
-            tab.search_response = Some(search::execute_search(&guard, &query));
-            tab.last_search_key = key;
-            tab.last_index_gen = current_gen;
-        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let result = Arc::new(Mutex::new(None));
+
+        let idx_arc = Arc::clone(&self.index_mgr.index);
+        let cancel_c = Arc::clone(&cancel);
+        let done_c = Arc::clone(&done);
+        let res_c = Arc::clone(&result);
+
+        std::thread::spawn(move || {
+            if let Ok(guard) = idx_arc.read()
+                && !cancel_c.load(Ordering::Relaxed)
+            {
+                let outcome = search::execute_search_with_candidates(
+                    &guard,
+                    &query,
+                    candidates_arc.as_deref().map(|v| v.as_slice()),
+                    Some(&cancel_c),
+                );
+                if !cancel_c.load(Ordering::Relaxed)
+                    && let Ok(mut out) = res_c.lock()
+                {
+                    *out = Some(outcome);
+                }
+            }
+            done_c.store(true, Ordering::Release);
+        });
+
+        tab.pending_search = Some(PendingSearch {
+            generation,
+            key,
+            raw_query: trimmed.to_string(),
+            index_gen: current_gen,
+            base_filter_key,
+            cancel,
+            done,
+            result,
+        });
     }
 
     fn handle_shortcuts(&mut self, ctx: &Context) {

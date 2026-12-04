@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
 use vektor::asm;
-use vektor::indexer::{FileIndex, IndexedEntry, build_index_parallel};
+use vektor::indexer::{FileIndex, build_index_parallel};
 use vektor::search::{SearchQuery, SearchTypeFilter, execute_search};
 use vektor::ui::app::VektorApp;
 
@@ -18,19 +18,13 @@ fn run_bench() {
 
     for i in 0..1_000_000usize {
         let (name, pid, flags) = match i % 250_000 {
-            100 => ("minecraft".into(), p_games, 1),
-            200 => (".minecraft".into(), p_hidden, 3),
-            300 => ("mineconfig_pack.zip".into(), p_games, 0),
-            400 => ("minecore_tools".into(), p_other, 1),
-            _ => (format!("project_asset_bundle_{i:06}.dat").into_boxed_str(), p_other, 0),
+            100 => ("minecraft".to_string(), p_games, 1),
+            200 => (".minecraft".to_string(), p_hidden, 3),
+            300 => ("mineconfig_pack.zip".to_string(), p_games, 0),
+            400 => ("minecore_tools".to_string(), p_other, 1),
+            _ => (format!("project_asset_bundle_{i:06}.dat"), p_other, 0),
         };
-        synthetic.entries.push(IndexedEntry {
-            name,
-            parent_id: pid,
-            flags,
-            size: 4096,
-            modified_secs: 1700000000,
-        });
+        synthetic.add_entry(&name, pid, flags, 4096, 1700000000);
     }
 
     let resp = execute_search(
