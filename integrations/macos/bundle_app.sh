@@ -44,6 +44,10 @@ cat > "$APP_DIR/Contents/Info.plist" << EOF
 </plist>
 EOF
 
+if command -v codesign >/dev/null 2>&1; then
+    codesign --force --deep --sign - "$APP_DIR"
+fi
+
 echo "Built $APP_DIR"
 
 if command -v hdiutil >/dev/null 2>&1; then

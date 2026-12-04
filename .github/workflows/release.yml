@@ -114,6 +114,7 @@ jobs:
           </dict>
           </plist>
           EOF
+          codesign --force --deep --sign - dist/Vektor.app
           cp "target/${{ matrix.target }}/release/vektor" dist/vektor
           cp README.md dist/README.md
           (cd dist && zip -r "../vektor-${TAG}-${{ matrix.artifact_name }}.zip" Vektor.app vektor README.md)
