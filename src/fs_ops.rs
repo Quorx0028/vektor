@@ -523,6 +523,22 @@ pub fn paste_items(clipboard: &FileClipboard, dest_dir: &Path) -> Result<Vec<Pat
     paste_items_with_progress(clipboard, dest_dir, None, None, None)
 }
 
+pub fn duplicate_items(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let mut created = Vec::new();
+    for src in paths {
+        let Some(parent) = src.parent() else {
+            continue;
+        };
+        let clip = FileClipboard {
+            op: ClipboardOp::Copy,
+            paths: vec![src.clone()],
+        };
+        let mut res = paste_items(&clip, parent)?;
+        created.append(&mut res);
+    }
+    Ok(created)
+}
+
 pub fn paste_items_with_progress(
     clipboard: &FileClipboard,
     dest_dir: &Path,

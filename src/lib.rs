@@ -1,4 +1,5 @@
 pub mod asm;
+pub mod dnd;
 pub mod docs;
 pub mod drives;
 pub mod fs_ops;

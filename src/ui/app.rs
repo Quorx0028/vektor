@@ -1,3 +1,4 @@
+use crate::dnd::{self, AppChoice};
 use crate::drives::{self, DriveInfo, StandardFolder, format_bytes_localized, localized_folder_name};
 use crate::fs_ops::{
     self, ClipboardOp, FileClipboard, FileItem, ItemProperties, format_timestamp,
@@ -44,6 +45,7 @@ struct PaneState {
     history_idx: usize,
     items: Vec<FileItem>,
     selected: HashSet<PathBuf>,
+    selection_anchor: Option<PathBuf>,
     last_dir_error: Option<String>,
     pending_read: Option<PendingDirRead>,
     is_loading: bool,
@@ -57,6 +59,7 @@ impl PaneState {
             location: loc,
             items: Vec::new(),
             selected: HashSet::new(),
+            selection_anchor: None,
             last_dir_error: None,
             pending_read: None,
             is_loading: false,
@@ -81,6 +84,7 @@ impl PaneState {
             }
         }
         self.selected.clear();
+        self.selection_anchor = None;
         reload_pane_dir(self, settings);
     }
 
@@ -94,6 +98,7 @@ impl PaneState {
                 self.items.clear();
             }
             self.selected.clear();
+            self.selection_anchor = None;
             reload_pane_dir(self, settings);
             true
         } else {
@@ -111,6 +116,7 @@ impl PaneState {
                 self.items.clear();
             }
             self.selected.clear();
+            self.selection_anchor = None;
             reload_pane_dir(self, settings);
             true
         } else {
@@ -153,6 +159,8 @@ struct TabState {
     search_type: SearchTypeFilter,
     search_response: Option<SearchResponse>,
     search_selected: Option<PathBuf>,
+    search_multi: HashSet<PathBuf>,
+    search_anchor: Option<PathBuf>,
     last_search_key: String,
     last_index_gen: u64,
     search_gen: u64,
@@ -172,6 +180,8 @@ impl TabState {
             search_type: SearchTypeFilter::All,
             search_response: None,
             search_selected: None,
+            search_multi: HashSet::new(),
+            search_anchor: None,
             last_search_key: String::new(),
             last_index_gen: 0,
             search_gen: 0,
@@ -216,11 +226,57 @@ impl TabState {
 }
 
 #[derive(Debug, Clone)]
+struct MarqueeDrag {
+    pane: Option<ActivePane>,
+    origin: egui::Pos2,
+    current: egui::Pos2,
+    clip_rect: egui::Rect,
+    additive: bool,
+    baseline: HashSet<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+struct MarqueeCandidate {
+    pane: Option<ActivePane>,
+    origin: egui::Pos2,
+    clip_rect: egui::Rect,
+    additive: bool,
+    baseline: HashSet<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+struct InternalDrag {
+    origin_pane: Option<ActivePane>,
+    origin_dir: Option<PathBuf>,
+    paths: Vec<PathBuf>,
+    start_pos: egui::Pos2,
+    active: bool,
+}
+
+#[derive(Debug, Clone)]
+enum ItemContextAction {
+    Open { path: PathBuf, is_dir: bool },
+    OpenWithApp { path: PathBuf, target: String },
+    OpenWithPicker(PathBuf),
+    OpenNewTab(PathBuf),
+    RevealInFolder { parent: PathBuf, item: PathBuf },
+    TogglePin(PathBuf),
+    CopyOrCut { op: ClipboardOp, path: PathBuf },
+    Duplicate(PathBuf),
+    CopyPaths(PathBuf),
+    Rename { target: PathBuf, name: String },
+    OpenTerminal(PathBuf),
+    Delete { path: PathBuf, permanent: bool },
+    Properties(PathBuf),
+}
+
+#[derive(Debug, Clone)]
 enum ModalState {
     None,
     NewFolder { parent: PathBuf, name: String },
     NewFile { parent: PathBuf, name: String },
     Rename { target: PathBuf, new_name: String },
+    OpenWith { target: PathBuf, cmd: String },
     ConfirmDelete { paths: Vec<PathBuf>, permanent: bool },
     Properties(ItemProperties),
     Settings,
@@ -253,6 +309,13 @@ pub struct VektorApp {
     new_root_input: String,
     status_notice: Option<(String, bool, Instant)>,
     fonts_configured: bool,
+    marquee: Option<MarqueeDrag>,
+    marquee_candidate: Option<MarqueeCandidate>,
+    internal_drag: Option<InternalDrag>,
+    drop_hover_dir: Option<PathBuf>,
+    pane_drop_zones: [Option<(ActivePane, egui::Rect, PathBuf)>; 2],
+    open_with_cache: Option<(PathBuf, Vec<AppChoice>)>,
+    pending_open_with_picker: Option<PathBuf>,
 }
 
 impl VektorApp {
@@ -346,6 +409,13 @@ impl VektorApp {
             new_root_input: String::new(),
             status_notice: None,
             fonts_configured: true,
+            marquee: None,
+            marquee_candidate: None,
+            internal_drag: None,
+            drop_hover_dir: None,
+            pane_drop_zones: [None, None],
+            open_with_cache: None,
+            pending_open_with_picker: None,
         }
     }
 
@@ -389,12 +459,17 @@ impl VektorApp {
     }
 
     fn navigate_to(&mut self, loc: Location) {
+        self.marquee = None;
+        self.marquee_candidate = None;
+        self.internal_drag = None;
         let idx = self.active_tab;
         let tab = &mut self.tabs[idx];
         tab.active_mut().navigate_to(loc.clone(), &self.settings);
         tab.search_query.clear();
         tab.search_response = None;
         tab.search_selected = None;
+        tab.search_multi.clear();
+        tab.search_anchor = None;
         tab.last_search_key.clear();
         self.editing_address = false;
         self.sync_address_from_active();
@@ -409,6 +484,7 @@ impl VektorApp {
         let pane = self.tabs[self.active_tab].active_mut();
         pane.selected.clear();
         pane.selected.insert(select_target.clone());
+        pane.selection_anchor = Some(select_target.clone());
         if self.preview.open {
             self.preview.request_for(select_target);
         }
@@ -419,10 +495,15 @@ impl VektorApp {
             .active_mut()
             .go_back(&self.settings);
         if changed {
+            self.marquee = None;
+            self.marquee_candidate = None;
+            self.internal_drag = None;
             let tab = &mut self.tabs[self.active_tab];
             tab.search_query.clear();
             tab.search_response = None;
             tab.search_selected = None;
+            tab.search_multi.clear();
+            tab.search_anchor = None;
             self.sync_address_from_active();
         }
     }
@@ -432,10 +513,15 @@ impl VektorApp {
             .active_mut()
             .go_forward(&self.settings);
         if changed {
+            self.marquee = None;
+            self.marquee_candidate = None;
+            self.internal_drag = None;
             let tab = &mut self.tabs[self.active_tab];
             tab.search_query.clear();
             tab.search_response = None;
             tab.search_selected = None;
+            tab.search_multi.clear();
+            tab.search_anchor = None;
             self.sync_address_from_active();
         }
     }
@@ -475,6 +561,9 @@ impl VektorApp {
     }
 
     fn open_new_tab(&mut self, loc: Location) {
+        self.marquee = None;
+        self.marquee_candidate = None;
+        self.internal_drag = None;
         let mut tab = TabState::new(loc);
         reload_pane_dir(&mut tab.left, &self.settings);
         self.tabs.push(tab);
@@ -487,6 +576,9 @@ impl VektorApp {
         if self.tabs.len() <= 1 {
             return;
         }
+        self.marquee = None;
+        self.marquee_candidate = None;
+        self.internal_drag = None;
         let closed = self.tabs.remove(idx);
         if let Some(ref ps) = closed.pending_search {
             ps.cancel.store(true, Ordering::Relaxed);
@@ -560,9 +652,33 @@ impl VektorApp {
     fn active_selected_paths(&self) -> Vec<PathBuf> {
         let tab = &self.tabs[self.active_tab];
         if !tab.search_query.trim().is_empty() {
+            if !tab.search_multi.is_empty() {
+                if let Some(ref resp) = tab.search_response {
+                    let ordered: Vec<PathBuf> = resp
+                        .hits
+                        .iter()
+                        .filter(|h| tab.search_multi.contains(&h.full_path))
+                        .map(|h| h.full_path.clone())
+                        .collect();
+                    if !ordered.is_empty() {
+                        return ordered;
+                    }
+                }
+                return tab.search_multi.iter().cloned().collect();
+            }
             return tab.search_selected.iter().cloned().collect();
         }
-        tab.active().selected.iter().cloned().collect()
+        let pane = tab.active();
+        let ordered: Vec<PathBuf> = pane
+            .items
+            .iter()
+            .filter(|it| pane.selected.contains(&it.path))
+            .map(|it| it.path.clone())
+            .collect();
+        if !ordered.is_empty() {
+            return ordered;
+        }
+        pane.selected.iter().cloned().collect()
     }
 
     fn current_preview_candidate(&self) -> Option<PathBuf> {
@@ -668,6 +784,9 @@ impl VektorApp {
                 };
                 let target = resp.hits[next_idx].full_path.clone();
                 tab.search_selected = Some(target.clone());
+                tab.search_multi.clear();
+                tab.search_multi.insert(target.clone());
+                tab.search_anchor = Some(target.clone());
                 newly_selected = Some(target);
             }
         } else {
@@ -684,6 +803,7 @@ impl VektorApp {
                 let target = pane.items[next_idx].path.clone();
                 pane.selected.clear();
                 pane.selected.insert(target.clone());
+                pane.selection_anchor = Some(target.clone());
                 newly_selected = Some(target);
             }
         }
@@ -699,7 +819,10 @@ impl VektorApp {
     fn open_modal(&mut self, modal: ModalState) {
         self.focus_modal_next = matches!(
             modal,
-            ModalState::NewFolder { .. } | ModalState::NewFile { .. } | ModalState::Rename { .. }
+            ModalState::NewFolder { .. }
+                | ModalState::NewFile { .. }
+                | ModalState::Rename { .. }
+                | ModalState::OpenWith { .. }
         );
         self.modal = modal;
     }
@@ -791,10 +914,10 @@ impl VektorApp {
         if !completed.is_empty() {
             let is_ru = self.is_ru();
             self.refresh_all_folder_tabs();
-            let mut had_delete = false;
+            let mut had_delete_or_move = false;
             for job in completed {
-                if matches!(job.kind, JobKind::Delete | JobKind::Trash) {
-                    had_delete = true;
+                if matches!(job.kind, JobKind::Delete | JobKind::Trash | JobKind::Move) {
+                    had_delete_or_move = true;
                 }
                 let err_opt = job.error.lock().ok().and_then(|mut g| g.take());
                 if let Some(err) = err_opt {
@@ -830,7 +953,7 @@ impl VektorApp {
                     self.set_notice(format!("{verb}: {}", job.label), false);
                 }
             }
-            if had_delete {
+            if had_delete_or_move {
                 let tab = &mut self.tabs[self.active_tab];
                 if tab
                     .search_selected
@@ -838,6 +961,15 @@ impl VektorApp {
                     .is_some_and(|p| std::fs::symlink_metadata(p).is_err())
                 {
                     tab.search_selected = None;
+                }
+                tab.search_multi
+                    .retain(|p| std::fs::symlink_metadata(p).is_ok());
+                if tab
+                    .search_anchor
+                    .as_ref()
+                    .is_some_and(|p| std::fs::symlink_metadata(p).is_err())
+                {
+                    tab.search_anchor = None;
                 }
                 if !tab.search_query.trim().is_empty() {
                     tab.last_search_key.clear();
@@ -890,6 +1022,8 @@ impl VektorApp {
             tab.pending_search = None;
             tab.search_response = None;
             tab.search_selected = None;
+            tab.search_multi.clear();
+            tab.search_anchor = None;
             tab.last_search_key.clear();
             tab.cached_candidates_raw.clear();
             tab.cached_candidates_filter_key.clear();
@@ -1086,9 +1220,23 @@ impl VektorApp {
             self.toggle_split_view();
         }
         let search_active = !self.tabs[self.active_tab].search_query.trim().is_empty();
-        if cmd_a && !search_active {
-            let pane = self.tabs[self.active_tab].active_mut();
-            pane.selected = pane.items.iter().map(|it| it.path.clone()).collect();
+        if cmd_a {
+            if search_active {
+                let tab = &mut self.tabs[self.active_tab];
+                if let Some(ref resp) = tab.search_response {
+                    tab.search_multi = resp.hits.iter().map(|h| h.full_path.clone()).collect();
+                    if tab.search_selected.is_none() {
+                        tab.search_selected = resp.hits.first().map(|h| h.full_path.clone());
+                    }
+                    if tab.search_anchor.is_none() {
+                        tab.search_anchor = resp.hits.first().map(|h| h.full_path.clone());
+                    }
+                }
+            } else {
+                let pane = self.tabs[self.active_tab].active_mut();
+                pane.selected = pane.items.iter().map(|it| it.path.clone()).collect();
+                pane.selection_anchor = pane.items.first().map(|it| it.path.clone());
+            }
         }
         if cmd_c {
             self.copy_selected(ClipboardOp::Copy);
@@ -1151,7 +1299,14 @@ impl VektorApp {
             }
         }
         if esc {
-            if self.editing_address {
+            if self.marquee.is_some()
+                || self.marquee_candidate.is_some()
+                || self.internal_drag.is_some()
+            {
+                self.marquee = None;
+                self.marquee_candidate = None;
+                self.internal_drag = None;
+            } else if self.editing_address {
                 self.editing_address = false;
             } else if self.preview.open {
                 self.preview.close();
@@ -1159,6 +1314,8 @@ impl VektorApp {
                 self.tabs[self.active_tab].search_query.clear();
                 self.tabs[self.active_tab].search_response = None;
                 self.tabs[self.active_tab].search_selected = None;
+                self.tabs[self.active_tab].search_multi.clear();
+                self.tabs[self.active_tab].search_anchor = None;
             }
         }
         if backspace && !search_active {
@@ -1191,8 +1348,10 @@ impl eframe::App for VektorApp {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.drop_hover_dir = None;
+        self.pane_drop_zones = [None, None];
         if !self.fonts_configured {
             configure_fonts(&ctx);
             self.fonts_configured = true;
@@ -1225,6 +1384,8 @@ impl eframe::App for VektorApp {
         self.render_preview_panel(ui, &palette);
         self.render_main_content(ui, &palette);
         self.render_modals(&ctx, &palette);
+        self.handle_pending_open_with_picker(frame);
+        self.process_drag_and_drop(&ctx, frame, &palette);
     }
 }
 
@@ -1764,6 +1925,16 @@ impl VektorApp {
             return;
         }
 
+        let drag_active = self.is_dragging_files(ui.ctx());
+        let drag_paths: Vec<PathBuf> = self
+            .internal_drag
+            .as_ref()
+            .filter(|d| d.active)
+            .map(|d| d.paths.clone())
+            .unwrap_or_default();
+        let hover_ptr = ui.input(|i| i.pointer.hover_pos());
+        let mut bread_drop: Option<PathBuf> = None;
+
         let mut nav_target: Option<Location> = None;
         let box_rect = egui::Frame::new()
             .fill(p.window_bg)
@@ -1777,9 +1948,18 @@ impl VektorApp {
                 let loc = self.tabs[self.active_tab].active().location.clone();
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
-                    if let Some(target) =
-                        render_breadcrumbs_tail(ui, p, is_ru, true, &loc, 5, 24)
-                    {
+                    if let Some(target) = render_breadcrumbs_tail(
+                        ui,
+                        p,
+                        is_ru,
+                        true,
+                        &loc,
+                        5,
+                        24,
+                        if drag_active { Some(&drag_paths) } else { None },
+                        hover_ptr,
+                        &mut bread_drop,
+                    ) {
                         nav_target = Some(target);
                     }
 
@@ -1806,6 +1986,9 @@ impl VektorApp {
                     });
                 });
             });
+        if let Some(bd) = bread_drop {
+            self.drop_hover_dir = Some(bd);
+        }
 
         if let Some(target) = nav_target {
             self.navigate_to(target);
@@ -1836,9 +2019,12 @@ impl VektorApp {
                         ui,
                         p,
                         is_home,
+                        false,
                         self.t("Главная", "Home"),
                         |painter, rect| icons::draw_home_icon(painter, rect, p.accent),
-                    ) {
+                    )
+                    .clicked()
+                    {
                         self.navigate_to(Location::Home);
                     }
 
@@ -1856,6 +2042,9 @@ impl VektorApp {
                         let mut nav_target = None;
                         let mut unpin_target = None;
 
+                        let drag_active = self.is_dragging_files(ui.ctx());
+                        let hover_ptr = ui.input(|i| i.pointer.hover_pos());
+
                         for pf in &pinned_clone {
                             let name = localized_folder_name(pf, is_ru);
                             let active = matches!(&active_loc, Location::Folder(cur) if cur == pf);
@@ -1864,11 +2053,25 @@ impl VektorApp {
                                 Vec2::new(ui.available_width(), 24.0),
                                 Sense::click(),
                             );
-                            if active || resp.hovered() {
+                            let drop_ok = drag_active
+                                && !self.drag_contains_path(pf)
+                                && hover_ptr.is_some_and(|hp| rect.contains(hp));
+                            if drop_ok {
+                                self.drop_hover_dir = Some(pf.clone());
+                            }
+                            if active || resp.hovered() || drop_ok {
                                 ui.painter().rect_filled(
                                     rect,
                                     CornerRadius::same(4),
-                                    if active { p.selected_bg } else { p.card_hover },
+                                    if active || drop_ok { p.selected_bg } else { p.card_hover },
+                                );
+                            }
+                            if drop_ok {
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    CornerRadius::same(4),
+                                    Stroke::new(1.5, p.accent),
+                                    egui::StrokeKind::Inside,
                                 );
                             }
                             let icon_rect = egui::Rect::from_min_size(
@@ -1911,14 +2114,34 @@ impl VektorApp {
                     ui.add_space(4.0);
 
                     let std_folders = self.standard_folders.clone();
+                    let std_drag_active = self.is_dragging_files(ui.ctx());
+                    let std_hover_ptr = ui.input(|i| i.pointer.hover_pos());
+                    let mut std_drop_candidate = None;
                     for sf in std_folders {
                         let title = localized_folder_name(&sf.path, is_ru);
                         let active = matches!(&active_loc, Location::Folder(cur) if cur == &sf.path);
-                        if sidebar_row(ui, p, active, &title, |painter, rect| {
+                        let expected_rect = egui::Rect::from_min_size(
+                            ui.cursor().min,
+                            Vec2::new(ui.available_width(), 24.0),
+                        );
+                        let drop_ok = std_drag_active
+                            && !self.drag_contains_path(&sf.path)
+                            && std_hover_ptr.is_some_and(|hp| expected_rect.contains(hp));
+                        let row_resp = sidebar_row(ui, p, active, drop_ok, &title, |painter, rect| {
                             icons::draw_standard_folder_icon(painter, rect, p, sf.kind);
-                        }) {
+                        });
+                        if std_drag_active
+                            && !self.drag_contains_path(&sf.path)
+                            && std_hover_ptr.is_some_and(|hp| row_resp.rect.contains(hp))
+                        {
+                            std_drop_candidate = Some(sf.path.clone());
+                        }
+                        if row_resp.clicked() {
                             self.navigate_to(Location::Folder(sf.path));
                         }
+                    }
+                    if let Some(sd) = std_drop_candidate {
+                        self.drop_hover_dir = Some(sd);
                     }
 
                     ui.add_space(12.0);
@@ -2888,6 +3111,16 @@ impl VektorApp {
             let bar_col = if is_active { p.accent } else { p.border };
             let bg_col = if is_active { p.card_hover } else { p.card_bg };
 
+            let drag_active = self.is_dragging_files(ui.ctx());
+            let drag_paths: Vec<PathBuf> = self
+                .internal_drag
+                .as_ref()
+                .filter(|d| d.active)
+                .map(|d| d.paths.clone())
+                .unwrap_or_default();
+            let hover_ptr = ui.input(|i| i.pointer.hover_pos());
+            let mut bread_drop: Option<PathBuf> = None;
+
             let frame_resp = egui::Frame::new()
                 .fill(bg_col)
                 .corner_radius(CornerRadius::same(3))
@@ -2896,9 +3129,18 @@ impl VektorApp {
                     ui.set_min_width((ui.available_width() - 12.0).max(80.0));
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 3.0;
-                        if let Some(target) =
-                            render_breadcrumbs_tail(ui, p, is_ru, is_active, &loc, 3, 18)
-                        {
+                        if let Some(target) = render_breadcrumbs_tail(
+                            ui,
+                            p,
+                            is_ru,
+                            is_active,
+                            &loc,
+                            3,
+                            18,
+                            if drag_active { Some(&drag_paths) } else { None },
+                            hover_ptr,
+                            &mut bread_drop,
+                        ) {
                             switch_and_nav = Some(target);
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2925,6 +3167,9 @@ impl VektorApp {
                     });
                 });
 
+            if let Some(bd) = bread_drop {
+                self.drop_hover_dir = Some(bd);
+            }
             let hdr_rect = frame_resp.response.rect;
             let top_strip = egui::Rect::from_min_size(
                 hdr_rect.min,
@@ -2944,6 +3189,19 @@ impl VektorApp {
                 self.sync_address_from_active();
             }
             ui.add_space(4.0);
+        }
+
+        let pane_top = ui.cursor().top();
+        let pane_bounds = egui::Rect::from_min_max(
+            egui::Pos2::new(ui.max_rect().left(), pane_top),
+            ui.max_rect().max,
+        );
+        if let Location::Folder(ref path) = loc {
+            let slot = match side {
+                ActivePane::Left => 0,
+                ActivePane::Right => 1,
+            };
+            self.pane_drop_zones[slot] = Some((side, pane_bounds, path.clone()));
         }
 
         ui.push_id(
@@ -3177,18 +3435,30 @@ impl VektorApp {
         }
 
         let is_ru = self.is_ru();
+        let ordered_paths: Vec<PathBuf> = items.iter().map(|it| it.path.clone()).collect();
         let mut open_dir: Option<PathBuf> = None;
         let mut open_file: Option<PathBuf> = None;
-        let mut open_new_tab: Option<PathBuf> = None;
-        let mut click_select: Option<(PathBuf, bool)> = None;
+        let mut click_select: Option<(PathBuf, bool, bool)> = None;
+        let mut right_select: Option<PathBuf> = None;
+        let mut context_action: Option<ItemContextAction> = None;
         let mut modal_req: Option<ModalState> = None;
-        let mut props_req: Option<PathBuf> = None;
-        let mut copy_req: Option<(ClipboardOp, PathBuf)> = None;
-        let mut pin_req: Option<PathBuf> = None;
-        let mut copy_path_req: Option<PathBuf> = None;
         let mut term_req: Option<PathBuf> = None;
-
         let mut sort_req: Option<SortField> = None;
+
+        let mut rendered_rects: Vec<(PathBuf, egui::Rect)> = Vec::new();
+        let mut list_clip_rect: Option<egui::Rect> = None;
+        let drag_active = self.is_dragging_files(ui.ctx());
+        let (primary_pressed, press_origin, hover_ptr, mods) = ui.ctx().input(|i| {
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.press_origin(),
+                i.pointer.hover_pos(),
+                i.modifiers,
+            )
+        });
+        let mod_cmd = mods.command || mods.ctrl;
+        let mod_shift = mods.shift;
+        let mut any_item_hovered_on_press = false;
 
         if items.is_empty() {
             ui.label(
@@ -3205,6 +3475,7 @@ impl VektorApp {
                     let date_w = 130.0;
                     let cur_sort = self.settings.sort_by;
                     let cur_asc = self.settings.sort_asc;
+                    let gutter = if avail_w > 260.0 { 28.0 } else { 0.0 };
 
                     ui.horizontal(|ui| {
                         ui.add_space(32.0);
@@ -3268,19 +3539,35 @@ impl VektorApp {
                         None
                     };
 
-                    list_scroll_area(ui, "folder_list_scroll", sel_row_idx, row_h)
+                    let sa_out = list_scroll_area(ui, "folder_list_scroll", sel_row_idx, row_h)
                         .show_rows(ui, row_h, total_rows, |ui, row_range| {
                         for idx in row_range {
                             let it = &items[idx];
                             let is_sel = selected_set.contains(&it.path);
                             let (rect, resp) = ui.allocate_exact_size(
                                 Vec2::new(ui.available_width(), row_h),
-                                Sense::click(),
+                                Sense::click_and_drag(),
                             );
+                            let hit_rect = egui::Rect::from_min_max(
+                                rect.min,
+                                egui::Pos2::new(
+                                    (rect.max.x - gutter).max(rect.min.x + 64.0),
+                                    rect.max.y,
+                                ),
+                            );
+                            rendered_rects.push((it.path.clone(), hit_rect));
+
+                            let drop_target_ok = it.is_dir
+                                && drag_active
+                                && !self.drag_contains_path(&it.path)
+                                && hover_ptr.is_some_and(|hp| rect.contains(hp));
+                            if drop_target_ok {
+                                self.drop_hover_dir = Some(it.path.clone());
+                            }
 
                             let bg = if is_sel {
                                 p.selected_bg
-                            } else if resp.hovered() {
+                            } else if drop_target_ok || resp.hovered() {
                                 p.card_hover
                             } else if idx % 2 == 1 {
                                 p.row_alt
@@ -3288,6 +3575,14 @@ impl VektorApp {
                                 p.window_bg
                             };
                             ui.painter().rect_filled(rect, CornerRadius::same(3), bg);
+                            if drop_target_ok {
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    CornerRadius::same(3),
+                                    Stroke::new(2.0, p.accent),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
 
                             let icon_sz = (row_h - 8.0).clamp(14.0, 22.0);
                             let icon_rect = egui::Rect::from_min_size(
@@ -3417,142 +3712,130 @@ impl VektorApp {
                                 );
                             }
 
-                            if resp.clicked() {
-                                let multi = ui.input(|i| i.modifiers.command);
-                                click_select = Some((it.path.clone(), multi));
+                            let in_hit = resp
+                                .interact_pointer_pos()
+                                .or(press_origin)
+                                .is_none_or(|pt| hit_rect.contains(pt));
+                            if primary_pressed && hover_ptr.is_some_and(|hp| hit_rect.contains(hp)) {
+                                any_item_hovered_on_press = true;
                             }
-                            if resp.double_clicked() {
+
+                            if resp.clicked() {
+                                if in_hit {
+                                    click_select = Some((it.path.clone(), mod_cmd, mod_shift));
+                                } else if !mod_cmd
+                                    && !mod_shift
+                                    && self.marquee.is_none()
+                                    && self.internal_drag.is_none()
+                                {
+                                    self.tabs[self.active_tab].active_pane = side;
+                                    let pane = self.tabs[self.active_tab].pane_mut(side);
+                                    pane.selected.clear();
+                                    pane.selection_anchor = None;
+                                    self.sync_address_from_active();
+                                }
+                            }
+                            if resp.double_clicked() && in_hit {
                                 if it.is_dir {
                                     open_dir = Some(it.path.clone());
                                 } else {
                                     open_file = Some(it.path.clone());
                                 }
                             }
+                            if resp.drag_started_by(egui::PointerButton::Primary)
+                                && in_hit
+                                && !mod_shift
+                                && self.marquee.is_none()
+                                && self.marquee_candidate.is_none()
+                            {
+                                let drag_paths = if selected_set.contains(&it.path) {
+                                    items
+                                        .iter()
+                                        .filter(|entry| selected_set.contains(&entry.path))
+                                        .map(|entry| entry.path.clone())
+                                        .collect()
+                                } else {
+                                    click_select = Some((it.path.clone(), false, false));
+                                    vec![it.path.clone()]
+                                };
+                                self.internal_drag = Some(InternalDrag {
+                                    origin_pane: Some(side),
+                                    origin_dir: Some(dir.to_path_buf()),
+                                    paths: drag_paths,
+                                    start_pos: press_origin.or(hover_ptr).unwrap_or(rect.center()),
+                                    active: false,
+                                });
+                            }
+
+                            let right_just_clicked = resp.secondary_clicked();
+                            if right_just_clicked {
+                                if !selected_set.contains(&it.path) {
+                                    right_select = Some(it.path.clone());
+                                }
+                                if !it.is_dir {
+                                    let _ = self.cached_open_with_apps(&it.path);
+                                }
+                            }
+                            let eff_sel_count = if selected_set.contains(&it.path) {
+                                selected_set.len().max(1)
+                            } else {
+                                1
+                            };
+                            let is_pinned = it.is_dir
+                                && self.settings.pinned_folders.iter().any(|pf| pf == &it.path);
+                            let cached_apps = if !it.is_dir {
+                                self.open_with_cache
+                                    .as_ref()
+                                    .filter(|(cp, _)| cp == &it.path)
+                                    .map(|(_, a)| a.clone())
+                                    .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
                             resp.context_menu(|ui| {
-                                if ui.button(if is_ru { "Открыть" } else { "Open" }).clicked() {
-                                    if it.is_dir {
-                                        open_dir = Some(it.path.clone());
-                                    } else {
-                                        open_file = Some(it.path.clone());
-                                    }
-                                    ui.close();
-                                }
-                                if it.is_dir
-                                    && ui
-                                        .button(if is_ru {
-                                            "Открыть в новой вкладке"
-                                        } else {
-                                            "Open in new tab"
-                                        })
-                                        .clicked()
-                                {
-                                    open_new_tab = Some(it.path.clone());
-                                    ui.close();
-                                }
-                                if it.is_dir
-                                    && ui
-                                        .button(if is_ru {
-                                            "В избранное / Убрать"
-                                        } else {
-                                            "Pin / Unpin"
-                                        })
-                                        .clicked()
-                                {
-                                    pin_req = Some(it.path.clone());
-                                    ui.close();
-                                }
-                                ui.separator();
-                                if ui.button(if is_ru { "Копировать" } else { "Copy" }).clicked() {
-                                    copy_req = Some((ClipboardOp::Copy, it.path.clone()));
-                                    ui.close();
-                                }
-                                if ui.button(if is_ru { "Вырезать" } else { "Cut" }).clicked() {
-                                    copy_req = Some((ClipboardOp::Cut, it.path.clone()));
-                                    ui.close();
-                                }
-                                if ui
-                                    .button(if is_ru { "Копировать путь" } else { "Copy path" })
-                                    .clicked()
-                                {
-                                    copy_path_req = Some(it.path.clone());
-                                    ui.close();
-                                }
-                                if ui
-                                    .button(if is_ru { "Переименовать" } else { "Rename" })
-                                    .clicked()
-                                {
-                                    modal_req = Some(ModalState::Rename {
-                                        target: it.path.clone(),
-                                        new_name: it.name.clone(),
-                                    });
-                                    ui.close();
-                                }
-                                if ui
-                                    .button(if is_ru {
-                                        "Открыть в терминале"
-                                    } else {
-                                        "Open in terminal"
-                                    })
-                                    .clicked()
-                                {
-                                    term_req = Some(it.path.clone());
-                                    ui.close();
-                                }
-                                ui.separator();
-                                if ui
-                                    .button(if is_ru { "В корзину" } else { "Move to trash" })
-                                    .clicked()
-                                {
-                                    let paths = if selected_set.contains(&it.path) {
-                                        selected_set.iter().cloned().collect()
-                                    } else {
-                                        vec![it.path.clone()]
-                                    };
-                                    modal_req = Some(ModalState::ConfirmDelete {
-                                        paths,
-                                        permanent: false,
-                                    });
-                                    ui.close();
-                                }
-                                if ui
-                                    .button(if is_ru {
-                                        "Удалить навсегда"
-                                    } else {
-                                        "Delete permanently"
-                                    })
-                                    .clicked()
-                                {
-                                    let paths = if selected_set.contains(&it.path) {
-                                        selected_set.iter().cloned().collect()
-                                    } else {
-                                        vec![it.path.clone()]
-                                    };
-                                    modal_req = Some(ModalState::ConfirmDelete {
-                                        paths,
-                                        permanent: true,
-                                    });
-                                    ui.close();
-                                }
-                                ui.separator();
-                                if ui.button(if is_ru { "Свойства" } else { "Properties" }).clicked() {
-                                    props_req = Some(it.path.clone());
-                                    ui.close();
+                                if let Some(act) = render_item_context_menu(
+                                    ui,
+                                    p,
+                                    is_ru,
+                                    &it.path,
+                                    &it.name,
+                                    it.is_dir,
+                                    eff_sel_count,
+                                    false,
+                                    is_pinned,
+                                    &cached_apps,
+                                ) {
+                                    context_action = Some(act);
                                 }
                             });
                         }
                     });
+                    list_clip_rect = Some(sa_out.inner_rect);
                 }
                 ViewMode::Tiles => {
                     let show_ext = self.settings.show_extensions;
-                    ScrollArea::vertical().show(ui, |ui| {
+                    let mut tile_interacted = false;
+                    let sa_out = ScrollArea::vertical().show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             for it in &items {
                                 let is_sel = selected_set.contains(&it.path);
-                                let (rect, resp) =
-                                    ui.allocate_exact_size(Vec2::new(132.0, 96.0), Sense::click());
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(132.0, 96.0),
+                                    Sense::click_and_drag(),
+                                );
+                                rendered_rects.push((it.path.clone(), rect));
+
+                                let drop_target_ok = it.is_dir
+                                    && drag_active
+                                    && !self.drag_contains_path(&it.path)
+                                    && hover_ptr.is_some_and(|hp| rect.contains(hp));
+                                if drop_target_ok {
+                                    self.drop_hover_dir = Some(it.path.clone());
+                                }
+
                                 let bg = if is_sel {
                                     p.selected_bg
-                                } else if resp.hovered() {
+                                } else if drop_target_ok || resp.hovered() {
                                     p.card_hover
                                 } else {
                                     p.card_bg
@@ -3561,7 +3844,10 @@ impl VektorApp {
                                 ui.painter().rect_stroke(
                                     rect,
                                     CornerRadius::same(6),
-                                    Stroke::new(1.0, if is_sel { p.accent } else { p.border }),
+                                    Stroke::new(
+                                        if drop_target_ok { 2.0 } else { 1.0 },
+                                        if is_sel || drop_target_ok { p.accent } else { p.border },
+                                    ),
                                     egui::StrokeKind::Inside,
                                 );
 
@@ -3617,76 +3903,128 @@ impl VektorApp {
                                     p.text_secondary,
                                 );
 
+                                if primary_pressed && hover_ptr.is_some_and(|hp| rect.contains(hp)) {
+                                    any_item_hovered_on_press = true;
+                                }
                                 if resp.clicked() {
-                                    let multi = ui.input(|i| i.modifiers.command);
-                                    click_select = Some((it.path.clone(), multi));
+                                    tile_interacted = true;
+                                    click_select = Some((it.path.clone(), mod_cmd, mod_shift));
                                 }
                                 if resp.double_clicked() {
+                                    tile_interacted = true;
                                     if it.is_dir {
                                         open_dir = Some(it.path.clone());
                                     } else {
                                         open_file = Some(it.path.clone());
                                     }
                                 }
+                                if resp.drag_started_by(egui::PointerButton::Primary)
+                                    && !mod_shift
+                                    && self.marquee.is_none()
+                                    && self.marquee_candidate.is_none()
+                                {
+                                    tile_interacted = true;
+                                    let drag_paths = if selected_set.contains(&it.path) {
+                                        items
+                                            .iter()
+                                            .filter(|entry| selected_set.contains(&entry.path))
+                                            .map(|entry| entry.path.clone())
+                                            .collect()
+                                    } else {
+                                        click_select = Some((it.path.clone(), false, false));
+                                        vec![it.path.clone()]
+                                    };
+                                    self.internal_drag = Some(InternalDrag {
+                                        origin_pane: Some(side),
+                                        origin_dir: Some(dir.to_path_buf()),
+                                        paths: drag_paths,
+                                        start_pos: press_origin.or(hover_ptr).unwrap_or(rect.center()),
+                                        active: false,
+                                    });
+                                }
+
+                                if resp.secondary_clicked() {
+                                    if !selected_set.contains(&it.path) {
+                                        right_select = Some(it.path.clone());
+                                    }
+                                    if !it.is_dir {
+                                        let _ = self.cached_open_with_apps(&it.path);
+                                    }
+                                }
+                                let eff_sel_count = if selected_set.contains(&it.path) {
+                                    selected_set.len().max(1)
+                                } else {
+                                    1
+                                };
+                                let is_pinned = it.is_dir
+                                    && self.settings.pinned_folders.iter().any(|pf| pf == &it.path);
+                                let cached_apps = if !it.is_dir {
+                                    self.open_with_cache
+                                        .as_ref()
+                                        .filter(|(cp, _)| cp == &it.path)
+                                        .map(|(_, a)| a.clone())
+                                        .unwrap_or_default()
+                                } else {
+                                    Vec::new()
+                                };
                                 resp.context_menu(|ui| {
-                                    if ui.button(if is_ru { "Открыть" } else { "Open" }).clicked() {
-                                        if it.is_dir {
-                                            open_dir = Some(it.path.clone());
-                                        } else {
-                                            open_file = Some(it.path.clone());
-                                        }
-                                        ui.close();
-                                    }
-                                    if ui
-                                        .button(if is_ru { "Копировать" } else { "Copy" })
-                                        .clicked()
-                                    {
-                                        copy_req = Some((ClipboardOp::Copy, it.path.clone()));
-                                        ui.close();
-                                    }
-                                    if ui
-                                        .button(if is_ru { "Переименовать" } else { "Rename" })
-                                        .clicked()
-                                    {
-                                        modal_req = Some(ModalState::Rename {
-                                            target: it.path.clone(),
-                                            new_name: it.name.clone(),
-                                        });
-                                        ui.close();
-                                    }
-                                    if ui.button(if is_ru { "В корзину" } else { "Trash" }).clicked() {
-                                        let paths = if selected_set.contains(&it.path) {
-                                            selected_set.iter().cloned().collect()
-                                        } else {
-                                            vec![it.path.clone()]
-                                        };
-                                        modal_req = Some(ModalState::ConfirmDelete {
-                                            paths,
-                                            permanent: false,
-                                        });
-                                        ui.close();
-                                    }
-                                    if ui
-                                        .button(if is_ru { "Свойства" } else { "Properties" })
-                                        .clicked()
-                                    {
-                                        props_req = Some(it.path.clone());
-                                        ui.close();
+                                    if let Some(act) = render_item_context_menu(
+                                        ui,
+                                        p,
+                                        is_ru,
+                                        &it.path,
+                                        &it.name,
+                                        it.is_dir,
+                                        eff_sel_count,
+                                        false,
+                                        is_pinned,
+                                        &cached_apps,
+                                    ) {
+                                        context_action = Some(act);
                                     }
                                 });
                             }
                         });
                     });
+                    list_clip_rect = Some(sa_out.inner_rect);
+                    if ui.ctx().input(|i| i.pointer.primary_clicked())
+                        && !tile_interacted
+                        && hover_ptr.is_some_and(|hp| {
+                            sa_out.inner_rect.contains(hp) && hp.x < sa_out.inner_rect.max.x - 14.0
+                        })
+                        && matches!(self.modal, ModalState::None)
+                        && !egui::Popup::is_any_open(ui.ctx())
+                        && self.marquee.is_none()
+                        && self.internal_drag.is_none()
+                        && !mod_cmd
+                        && !mod_shift
+                    {
+                        self.tabs[self.active_tab].active_pane = side;
+                        let pane = self.tabs[self.active_tab].pane_mut(side);
+                        pane.selected.clear();
+                        pane.selection_anchor = None;
+                        self.sync_address_from_active();
+                    }
                 }
             }
         }
 
         let avail = ui.available_size();
         if avail.x > 10.0 && avail.y > 10.0 {
-            let empty_resp = ui.allocate_response(avail, Sense::click());
-            if empty_resp.clicked() {
+            let empty_alloc = Vec2::new(avail.x, avail.y.max(48.0));
+            let empty_resp = ui.allocate_response(empty_alloc, Sense::click_and_drag());
+            let union_clip = list_clip_rect
+                .map(|c| c.union(empty_resp.rect))
+                .unwrap_or(empty_resp.rect);
+            list_clip_rect = Some(union_clip);
+
+            if empty_resp.clicked()
+                && self.marquee.is_none()
+                && self.internal_drag.is_none()
+            {
                 self.tabs[self.active_tab].active_pane = side;
-                self.tabs[self.active_tab].active_mut().selected.clear();
+                self.tabs[self.active_tab].pane_mut(side).selected.clear();
+                self.tabs[self.active_tab].pane_mut(side).selection_anchor = None;
                 self.sync_address_from_active();
             }
             let has_clip = self.clipboard.is_some();
@@ -3744,20 +4082,52 @@ impl VektorApp {
             }
         }
 
+        if let Some(clip) = list_clip_rect {
+            if primary_pressed
+                && matches!(self.modal, ModalState::None)
+                && !egui::Popup::is_any_open(ui.ctx())
+                && self.marquee.is_none()
+                && self.marquee_candidate.is_none()
+                && self.internal_drag.is_none()
+                && let Some(pos) = hover_ptr
+                && clip.contains(pos)
+                && pos.x < clip.max.x - 14.0
+                && (!any_item_hovered_on_press || mod_shift)
+            {
+                self.marquee_candidate = Some(MarqueeCandidate {
+                    pane: Some(side),
+                    origin: pos,
+                    clip_rect: clip,
+                    additive: mod_cmd || mod_shift,
+                    baseline: selected_set.clone(),
+                });
+            }
+            let ctx = ui.ctx().clone();
+            self.update_marquee_selection(&ctx, p, Some(side), clip, &rendered_rects);
+        }
+
         if let Some(field) = sort_req {
             self.toggle_sort_column(field);
         }
-        if let Some((path, multi)) = click_select {
+        if let Some(rs) = right_select {
             self.tabs[self.active_tab].active_pane = side;
             let pane = self.tabs[self.active_tab].pane_mut(side);
-            if multi {
-                if !pane.selected.remove(&path) {
-                    pane.selected.insert(path.clone());
-                }
-            } else {
-                pane.selected.clear();
-                pane.selected.insert(path.clone());
-            }
+            pane.selected.clear();
+            pane.selected.insert(rs.clone());
+            pane.selection_anchor = Some(rs);
+            self.sync_address_from_active();
+        }
+        if let Some((path, multi_cmd, shift)) = click_select {
+            self.tabs[self.active_tab].active_pane = side;
+            let pane = self.tabs[self.active_tab].pane_mut(side);
+            apply_click_selection(
+                &ordered_paths,
+                &mut pane.selected,
+                &mut pane.selection_anchor,
+                &path,
+                multi_cmd,
+                shift,
+            );
             self.sync_address_from_active();
             if self.preview.open {
                 self.preview.request_for(path);
@@ -3772,24 +4142,9 @@ impl VektorApp {
         {
             self.set_notice(e, true);
         }
-        if let Some(d) = open_new_tab {
-            self.open_new_tab(Location::Folder(d));
-        }
-        if let Some((op, path)) = copy_req {
-            self.tabs[self.active_tab].active_pane = side;
-            let pane = self.tabs[self.active_tab].pane_mut(side);
-            if !pane.selected.contains(&path) {
-                pane.selected.clear();
-                pane.selected.insert(path);
-            }
-            self.copy_selected(op);
-        }
-        if let Some(p_target) = pin_req {
-            self.toggle_pin(&p_target);
-        }
-        if let Some(cp) = copy_path_req {
-            ui.ctx().copy_text(cp.to_string_lossy().to_string());
-            self.set_notice(self.t("Путь скопирован", "Path copied"), false);
+        if let Some(act) = context_action {
+            let ctx = ui.ctx().clone();
+            self.execute_item_context_action(&ctx, Some(side), act);
         }
         if let Some(t) = term_req
             && let Err(e) = fs_ops::open_in_terminal(&t)
@@ -3798,9 +4153,6 @@ impl VektorApp {
         }
         if let Some(m) = modal_req {
             self.open_modal(m);
-        }
-        if let Some(pr) = props_req {
-            self.request_properties(pr);
         }
     }
 
@@ -3900,6 +4252,8 @@ impl VektorApp {
         let row_h = self.settings.row_density.row_height();
         let total = resp.hits.len();
         let selected_hit = self.tabs[self.active_tab].search_selected.clone();
+        let selected_multi = self.tabs[self.active_tab].search_multi.clone();
+        let ordered_paths: Vec<PathBuf> = resp.hits.iter().map(|h| h.full_path.clone()).collect();
         let want_scroll = self.scroll_to_selected_next;
         let sel_row_idx = if want_scroll {
             self.scroll_to_selected_next = false;
@@ -3912,20 +4266,42 @@ impl VektorApp {
 
         let mut open_dir = None;
         let mut open_file = None;
-        let mut reveal_parent: Option<(PathBuf, PathBuf)> = None;
-        let mut click_select: Option<PathBuf> = None;
-        let mut copy_path_req: Option<PathBuf> = None;
-        let mut props_req: Option<PathBuf> = None;
+        let mut click_select: Option<(PathBuf, bool, bool)> = None;
+        let mut right_select: Option<PathBuf> = None;
+        let mut context_action: Option<ItemContextAction> = None;
+        let mut rendered_rects: Vec<(PathBuf, egui::Rect)> = Vec::new();
+        let gutter = if avail_w > 260.0 { 28.0 } else { 0.0 };
+        let (primary_pressed, press_origin, hover_ptr, mods) = ui.ctx().input(|i| {
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.press_origin(),
+                i.pointer.hover_pos(),
+                i.modifiers,
+            )
+        });
+        let mod_cmd = mods.command || mods.ctrl;
+        let mod_shift = mods.shift;
+        let mut any_item_hovered_on_press = false;
 
-        list_scroll_area(ui, "search_list_scroll", sel_row_idx, row_h)
+        let sa_out = list_scroll_area(ui, "search_list_scroll", sel_row_idx, row_h)
             .show_rows(ui, row_h, total, |ui, range| {
             for idx in range {
                 let hit = &resp.hits[idx];
-                let is_sel = selected_hit.as_ref() == Some(&hit.full_path);
+                let is_sel = selected_multi.contains(&hit.full_path)
+                    || (selected_multi.is_empty() && selected_hit.as_ref() == Some(&hit.full_path));
                 let (rect, item_resp) = ui.allocate_exact_size(
                     Vec2::new(ui.available_width(), row_h),
-                    Sense::click(),
+                    Sense::click_and_drag(),
                 );
+                let hit_rect = egui::Rect::from_min_max(
+                    rect.min,
+                    egui::Pos2::new(
+                        (rect.max.x - gutter).max(rect.min.x + 64.0),
+                        rect.max.y,
+                    ),
+                );
+                rendered_rects.push((hit.full_path.clone(), hit_rect));
+
                 let bg = if is_sel {
                     p.selected_bg
                 } else if item_resp.hovered() {
@@ -4041,56 +4417,156 @@ impl VektorApp {
                     p.text_secondary,
                 );
 
-                if item_resp.clicked() {
-                    click_select = Some(hit.full_path.clone());
+                let in_hit = item_resp
+                    .interact_pointer_pos()
+                    .or(press_origin)
+                    .is_none_or(|pt| hit_rect.contains(pt));
+                if primary_pressed && hover_ptr.is_some_and(|hp| hit_rect.contains(hp)) {
+                    any_item_hovered_on_press = true;
                 }
-                if item_resp.double_clicked() {
+
+                if item_resp.clicked() && in_hit {
+                    click_select = Some((hit.full_path.clone(), mod_cmd, mod_shift));
+                }
+                if item_resp.double_clicked() && in_hit {
                     if hit.is_dir {
                         open_dir = Some(hit.full_path.clone());
                     } else {
                         open_file = Some(hit.full_path.clone());
                     }
                 }
+                if item_resp.drag_started_by(egui::PointerButton::Primary)
+                    && in_hit
+                    && !mod_shift
+                    && self.marquee.is_none()
+                    && self.marquee_candidate.is_none()
+                {
+                    let drag_paths = if selected_multi.contains(&hit.full_path) {
+                        resp.hits
+                            .iter()
+                            .filter(|h| selected_multi.contains(&h.full_path))
+                            .map(|h| h.full_path.clone())
+                            .collect()
+                    } else {
+                        click_select = Some((hit.full_path.clone(), false, false));
+                        vec![hit.full_path.clone()]
+                    };
+                    self.internal_drag = Some(InternalDrag {
+                        origin_pane: None,
+                        origin_dir: None,
+                        paths: drag_paths,
+                        start_pos: press_origin.or(hover_ptr).unwrap_or(rect.center()),
+                        active: false,
+                    });
+                }
+
+                if item_resp.secondary_clicked() {
+                    if !selected_multi.contains(&hit.full_path) {
+                        right_select = Some(hit.full_path.clone());
+                    }
+                    if !hit.is_dir {
+                        let _ = self.cached_open_with_apps(&hit.full_path);
+                    }
+                }
+                let eff_sel_count = if selected_multi.contains(&hit.full_path) {
+                    selected_multi.len().max(1)
+                } else {
+                    1
+                };
+                let is_pinned = hit.is_dir
+                    && self
+                        .settings
+                        .pinned_folders
+                        .iter()
+                        .any(|pf| pf == &hit.full_path);
+                let cached_apps = if !hit.is_dir {
+                    self.open_with_cache
+                        .as_ref()
+                        .filter(|(cp, _)| cp == &hit.full_path)
+                        .map(|(_, a)| a.clone())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 item_resp.context_menu(|ui| {
-                    if ui.button(if is_ru { "Открыть" } else { "Open" }).clicked() {
-                        if hit.is_dir {
-                            open_dir = Some(hit.full_path.clone());
-                        } else {
-                            open_file = Some(hit.full_path.clone());
-                        }
-                        ui.close();
-                    }
-                    if ui
-                        .button(if is_ru {
-                            "Показать в папке"
-                        } else {
-                            "Reveal in folder"
-                        })
-                        .clicked()
-                    {
-                        reveal_parent =
-                            Some((PathBuf::from(&hit.parent_path), hit.full_path.clone()));
-                        ui.close();
-                    }
-                    if ui
-                        .button(if is_ru { "Копировать путь" } else { "Copy path" })
-                        .clicked()
-                    {
-                        copy_path_req = Some(hit.full_path.clone());
-                        ui.close();
-                    }
-                    if ui.button(if is_ru { "Свойства" } else { "Properties" }).clicked() {
-                        props_req = Some(hit.full_path.clone());
-                        ui.close();
+                    if let Some(act) = render_item_context_menu(
+                        ui,
+                        p,
+                        is_ru,
+                        &hit.full_path,
+                        &hit.name,
+                        hit.is_dir,
+                        eff_sel_count,
+                        true,
+                        is_pinned,
+                        &cached_apps,
+                    ) {
+                        context_action = Some(act);
                     }
                 });
             }
         });
 
-        if let Some(p_sel) = click_select {
-            self.tabs[self.active_tab].search_selected = Some(p_sel.clone());
-            if self.preview.open {
-                self.preview.request_for(p_sel);
+        let mut clip_rect = sa_out.inner_rect;
+        let avail = ui.available_size();
+        if avail.x > 10.0 && avail.y > 10.0 {
+            let empty_resp = ui.allocate_response(Vec2::new(avail.x, avail.y.max(40.0)), Sense::click_and_drag());
+            clip_rect = clip_rect.union(empty_resp.rect);
+            if empty_resp.clicked() && self.marquee.is_none() && self.internal_drag.is_none() {
+                let tab = &mut self.tabs[self.active_tab];
+                tab.search_multi.clear();
+                tab.search_selected = None;
+                tab.search_anchor = None;
+            }
+        }
+        if primary_pressed
+            && matches!(self.modal, ModalState::None)
+            && !egui::Popup::is_any_open(ui.ctx())
+            && self.marquee.is_none()
+            && self.marquee_candidate.is_none()
+            && self.internal_drag.is_none()
+            && let Some(pos) = hover_ptr
+            && clip_rect.contains(pos)
+            && pos.x < clip_rect.max.x - 14.0
+            && (!any_item_hovered_on_press || mod_shift)
+        {
+            self.marquee_candidate = Some(MarqueeCandidate {
+                pane: None,
+                origin: pos,
+                clip_rect,
+                additive: mod_cmd || mod_shift,
+                baseline: selected_multi.clone(),
+            });
+        }
+        let ctx = ui.ctx().clone();
+        self.update_marquee_selection(&ctx, p, None, clip_rect, &rendered_rects);
+
+        if let Some(rs) = right_select {
+            let tab = &mut self.tabs[self.active_tab];
+            tab.search_selected = Some(rs.clone());
+            tab.search_multi.clear();
+            tab.search_multi.insert(rs.clone());
+            tab.search_anchor = Some(rs);
+        }
+        if let Some((p_sel, multi_cmd, shift)) = click_select {
+            let tab = &mut self.tabs[self.active_tab];
+            apply_click_selection(
+                &ordered_paths,
+                &mut tab.search_multi,
+                &mut tab.search_anchor,
+                &p_sel,
+                multi_cmd,
+                shift,
+            );
+            if tab.search_multi.contains(&p_sel) {
+                tab.search_selected = Some(p_sel.clone());
+            } else {
+                tab.search_selected = tab.search_multi.iter().next().cloned();
+            }
+            if self.preview.open
+                && let Some(prev_p) = tab.search_selected.clone()
+            {
+                self.preview.request_for(prev_p);
             }
         }
         if let Some(d) = open_dir {
@@ -4101,15 +4577,9 @@ impl VektorApp {
         {
             self.set_notice(e, true);
         }
-        if let Some((parent, item)) = reveal_parent {
-            self.navigate_and_select(parent, item);
-        }
-        if let Some(cp) = copy_path_req {
-            ui.ctx().copy_text(cp.to_string_lossy().to_string());
-            self.set_notice(self.t("Путь скопирован", "Path copied"), false);
-        }
-        if let Some(pr) = props_req {
-            self.request_properties(pr);
+        if let Some(act) = context_action {
+            let ctx = ui.ctx().clone();
+            self.execute_item_context_action(&ctx, None, act);
         }
     }
 
@@ -4219,9 +4689,25 @@ impl VektorApp {
                                                 .push((renamed.clone(), target.clone()));
                                         }
                                         self.refresh_all_folder_tabs();
-                                        let pane = self.tabs[self.active_tab].active_mut();
+                                        let tab = &mut self.tabs[self.active_tab];
+                                        if tab.search_multi.remove(&target) {
+                                            tab.search_multi.insert(renamed.clone());
+                                        }
+                                        if tab.search_selected.as_ref() == Some(&target) {
+                                            tab.search_selected = Some(renamed.clone());
+                                        }
+                                        if tab.search_anchor.as_ref() == Some(&target) {
+                                            tab.search_anchor = Some(renamed.clone());
+                                        }
+                                        if !tab.search_query.trim().is_empty() {
+                                            tab.last_search_key.clear();
+                                            tab.cached_candidates_filter_key.clear();
+                                            tab.cached_candidates = Arc::new(Vec::new());
+                                        }
+                                        let pane = tab.active_mut();
                                         pane.selected.clear();
                                         pane.selected.insert(renamed.clone());
+                                        pane.selection_anchor = Some(renamed.clone());
                                         if self.preview.open {
                                             self.preview.request_for(renamed);
                                         }
@@ -4233,6 +4719,54 @@ impl VektorApp {
                                 next_modal = Some(ModalState::None);
                             } else {
                                 next_modal = Some(ModalState::Rename { target, new_name });
+                            }
+                        });
+                    });
+            }
+            ModalState::OpenWith { target, mut cmd } => {
+                egui::Window::new(if is_ru { "Открыть с помощью" } else { "Open With" })
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .show(ctx, |ui| {
+                        let name = target
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| target.to_string_lossy().to_string());
+                        ui.label(name);
+                        ui.label(
+                            RichText::new(if is_ru {
+                                "Команда или путь к программе (например: code, subl, gimp):"
+                            } else {
+                                "Application command or path (e.g. code, subl, gimp):"
+                            })
+                            .size(11.5)
+                            .color(p.text_secondary),
+                        );
+                        let resp = ui.text_edit_singleline(&mut cmd);
+                        if self.focus_modal_next || ui.memory(|m| m.focused()).is_none() {
+                            resp.request_focus();
+                            self.focus_modal_next = false;
+                        }
+                        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        ui.horizontal(|ui| {
+                            let valid = !cmd.trim().is_empty();
+                            if ui
+                                .add_enabled(
+                                    valid,
+                                    egui::Button::new(if is_ru { "Открыть" } else { "Open" }),
+                                )
+                                .clicked()
+                                || (enter && valid)
+                            {
+                                if let Err(e) = dnd::open_with_app(&target, cmd.trim()) {
+                                    self.set_notice(e, true);
+                                }
+                                next_modal = Some(ModalState::None);
+                            } else if ui.button(if is_ru { "Отмена" } else { "Cancel" }).clicked() {
+                                next_modal = Some(ModalState::None);
+                            } else {
+                                next_modal = Some(ModalState::OpenWith { target, cmd });
                             }
                         });
                     });
@@ -4736,6 +5270,582 @@ impl VektorApp {
     }
 }
 
+impl VektorApp {
+    fn is_dragging_files(&self, ctx: &Context) -> bool {
+        self.internal_drag.as_ref().is_some_and(|d| d.active)
+            || ctx.input(|i| !i.raw.hovered_files.is_empty())
+    }
+
+    fn drag_contains_path(&self, dir: &Path) -> bool {
+        self.internal_drag.as_ref().is_some_and(|d| {
+            d.paths
+                .iter()
+                .any(|src| dir == src.as_path() || dir.starts_with(src))
+        })
+    }
+
+    fn cached_open_with_apps(&mut self, path: &Path) -> Vec<AppChoice> {
+        if let Some((ref cached_path, ref apps)) = self.open_with_cache
+            && cached_path == path
+        {
+            return apps.clone();
+        }
+        let apps = dnd::list_open_with_apps(path);
+        self.open_with_cache = Some((path.to_path_buf(), apps.clone()));
+        apps
+    }
+
+    fn handle_pending_open_with_picker(&mut self, frame: &eframe::Frame) {
+        let Some(target) = self.pending_open_with_picker.take() else {
+            return;
+        };
+        match dnd::open_with_os_picker(Some(frame), &target) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.open_modal(ModalState::OpenWith {
+                    target,
+                    cmd: String::new(),
+                });
+            }
+            Err(e) => self.set_notice(e, true),
+        }
+    }
+
+    fn execute_item_context_action(
+        &mut self,
+        ctx: &Context,
+        side: Option<ActivePane>,
+        action: ItemContextAction,
+    ) {
+        match action {
+            ItemContextAction::Open { path, is_dir } => {
+                if let Some(s) = side {
+                    self.tabs[self.active_tab].active_pane = s;
+                }
+                if is_dir {
+                    self.navigate_to(Location::Folder(path));
+                } else if let Err(e) = fs_ops::open_with_system(&path) {
+                    self.set_notice(e, true);
+                }
+            }
+            ItemContextAction::OpenWithApp { path, target } => {
+                if let Err(e) = dnd::open_with_app(&path, &target) {
+                    self.set_notice(e, true);
+                }
+            }
+            ItemContextAction::OpenWithPicker(path) => {
+                self.pending_open_with_picker = Some(path);
+            }
+            ItemContextAction::OpenNewTab(dir) => {
+                self.open_new_tab(Location::Folder(dir));
+            }
+            ItemContextAction::RevealInFolder { parent, item } => {
+                self.navigate_and_select(parent, item);
+            }
+            ItemContextAction::TogglePin(dir) => {
+                self.toggle_pin(&dir);
+            }
+            ItemContextAction::CopyOrCut { op, path } => {
+                let paths = self.selected_paths_for_target(side, &path);
+                let count = paths.len();
+                self.clipboard = Some(FileClipboard { op, paths });
+                let msg = match (op, self.is_ru()) {
+                    (ClipboardOp::Copy, true) => format!("Скопировано объектов: {count}"),
+                    (ClipboardOp::Copy, false) => format!("Copied {count} item(s)"),
+                    (ClipboardOp::Cut, true) => format!("Вырезано объектов: {count}"),
+                    (ClipboardOp::Cut, false) => format!("Cut {count} item(s)"),
+                };
+                self.set_notice(msg, false);
+            }
+            ItemContextAction::Duplicate(path) => {
+                let paths = self.selected_paths_for_target(side, &path);
+                let mut by_parent: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+                for p in paths {
+                    let Some(parent) = p.parent().map(Path::to_path_buf) else {
+                        continue;
+                    };
+                    if let Some((_, list)) = by_parent.iter_mut().find(|(dir, _)| *dir == parent) {
+                        list.push(p);
+                    } else {
+                        by_parent.push((parent, vec![p]));
+                    }
+                }
+                for (parent, group) in by_parent {
+                    self.job_mgr.spawn_paste(
+                        FileClipboard {
+                            op: ClipboardOp::Copy,
+                            paths: group,
+                        },
+                        parent,
+                    );
+                }
+            }
+            ItemContextAction::CopyPaths(path) => {
+                let paths = self.selected_paths_for_target(side, &path);
+                let joined = paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let count = paths.len();
+                ctx.copy_text(joined);
+                let msg = if count > 1 {
+                    if self.is_ru() {
+                        format!("Скопировано путей: {count}")
+                    } else {
+                        format!("Copied {count} path(s)")
+                    }
+                } else {
+                    String::from(self.t("Путь скопирован", "Path copied"))
+                };
+                self.set_notice(msg, false);
+            }
+            ItemContextAction::Rename { target, name } => {
+                self.open_modal(ModalState::Rename {
+                    target,
+                    new_name: name,
+                });
+            }
+            ItemContextAction::OpenTerminal(path) => {
+                if let Err(e) = fs_ops::open_in_terminal(&path) {
+                    self.set_notice(e, true);
+                }
+            }
+            ItemContextAction::Delete { path, permanent } => {
+                let paths = self.selected_paths_for_target(side, &path);
+                self.open_modal(ModalState::ConfirmDelete { paths, permanent });
+            }
+            ItemContextAction::Properties(path) => {
+                self.request_properties(path);
+            }
+        }
+    }
+
+    fn selected_paths_for_target(&mut self, side: Option<ActivePane>, clicked: &Path) -> Vec<PathBuf> {
+        let tab = &mut self.tabs[self.active_tab];
+        if let Some(s) = side {
+            tab.active_pane = s;
+            let pane = tab.pane_mut(s);
+            if pane.selected.contains(clicked) && !pane.selected.is_empty() {
+                let ordered: Vec<PathBuf> = pane
+                    .items
+                    .iter()
+                    .filter(|it| pane.selected.contains(&it.path))
+                    .map(|it| it.path.clone())
+                    .collect();
+                if !ordered.is_empty() {
+                    return ordered;
+                }
+                return pane.selected.iter().cloned().collect();
+            }
+            pane.selected.clear();
+            pane.selected.insert(clicked.to_path_buf());
+            pane.selection_anchor = Some(clicked.to_path_buf());
+            return vec![clicked.to_path_buf()];
+        }
+
+        if tab.search_multi.contains(clicked) && !tab.search_multi.is_empty() {
+            if let Some(ref resp) = tab.search_response {
+                let ordered: Vec<PathBuf> = resp
+                    .hits
+                    .iter()
+                    .filter(|h| tab.search_multi.contains(&h.full_path))
+                    .map(|h| h.full_path.clone())
+                    .collect();
+                if !ordered.is_empty() {
+                    return ordered;
+                }
+            }
+            return tab.search_multi.iter().cloned().collect();
+        }
+        tab.search_selected = Some(clicked.to_path_buf());
+        tab.search_multi.clear();
+        tab.search_multi.insert(clicked.to_path_buf());
+        tab.search_anchor = Some(clicked.to_path_buf());
+        vec![clicked.to_path_buf()]
+    }
+
+    fn update_marquee_selection(
+        &mut self,
+        ctx: &Context,
+        p: &Palette,
+        pane_side: Option<ActivePane>,
+        clip_rect: egui::Rect,
+        rendered_rects: &[(PathBuf, egui::Rect)],
+    ) {
+        let (primary_down, cur_pos) = ctx.input(|i| {
+            (
+                i.pointer.primary_down(),
+                i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()),
+            )
+        });
+
+        if !primary_down {
+            if self
+                .marquee_candidate
+                .as_ref()
+                .is_some_and(|c| c.pane == pane_side)
+            {
+                self.marquee_candidate = None;
+            }
+            if self.marquee.as_ref().is_some_and(|m| m.pane == pane_side) {
+                self.marquee = None;
+            }
+            return;
+        }
+
+        if let Some(cand) = self.marquee_candidate.clone()
+            && cand.pane == pane_side
+            && let Some(cur) = cur_pos
+            && cur.distance(cand.origin) >= 5.0
+        {
+            self.marquee_candidate = None;
+            self.marquee = Some(MarqueeDrag {
+                pane: cand.pane,
+                origin: cand.origin,
+                current: cur,
+                clip_rect: cand.clip_rect,
+                additive: cand.additive,
+                baseline: cand.baseline,
+            });
+        }
+
+        let Some(ref mut mq) = self.marquee else {
+            return;
+        };
+        if mq.pane != pane_side {
+            return;
+        }
+        if let Some(cur) = cur_pos {
+            mq.current = cur;
+        }
+        mq.clip_rect = clip_rect;
+
+        let sel_rect = egui::Rect::from_two_pos(mq.origin, mq.current).intersect(clip_rect);
+        let fill = Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 42);
+        let overlay = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::from(ctx.viewport_id()).with("marquee_overlay"),
+        ));
+        overlay
+            .with_clip_rect(clip_rect)
+            .rect_filled(sel_rect, CornerRadius::same(2), fill);
+        overlay.with_clip_rect(clip_rect).rect_stroke(
+            sel_rect,
+            CornerRadius::same(2),
+            Stroke::new(1.5, p.accent),
+            egui::StrokeKind::Inside,
+        );
+
+        let additive = mq.additive;
+        let baseline = mq.baseline.clone();
+
+        if let Some(side) = pane_side {
+            self.tabs[self.active_tab].active_pane = side;
+            let pane = self.tabs[self.active_tab].pane_mut(side);
+            pane.selected = if additive { baseline } else { HashSet::new() };
+            let mut first_hit: Option<PathBuf> = None;
+            for (path, rect) in rendered_rects {
+                if rect.intersects(sel_rect) {
+                    if first_hit.is_none() {
+                        first_hit = Some(path.clone());
+                    }
+                    pane.selected.insert(path.clone());
+                }
+            }
+            if pane.selection_anchor.is_none() {
+                pane.selection_anchor = first_hit;
+            }
+        } else {
+            let tab = &mut self.tabs[self.active_tab];
+            tab.search_multi = if additive { baseline } else { HashSet::new() };
+            let mut first_hit: Option<PathBuf> = None;
+            for (path, rect) in rendered_rects {
+                if rect.intersects(sel_rect) {
+                    if first_hit.is_none() {
+                        first_hit = Some(path.clone());
+                    }
+                    tab.search_multi.insert(path.clone());
+                }
+            }
+            if let Some(fh) = first_hit {
+                if tab.search_selected.is_none() || !tab.search_multi.contains(tab.search_selected.as_ref().unwrap_or(&fh)) {
+                    tab.search_selected = Some(fh.clone());
+                }
+                if tab.search_anchor.is_none() {
+                    tab.search_anchor = Some(fh);
+                }
+            } else if !additive {
+                tab.search_selected = None;
+            }
+        }
+    }
+
+    fn process_drag_and_drop(&mut self, ctx: &Context, frame: &eframe::Frame, p: &Palette) {
+        let is_ru = self.is_ru();
+        let (dropped, hovered_os, primary_down, modifiers, hover_pos, latest_pos) = ctx.input(|i| {
+            (
+                i.raw.dropped_files.clone(),
+                !i.raw.hovered_files.is_empty(),
+                i.pointer.primary_down(),
+                i.modifiers,
+                i.pointer.hover_pos(),
+                i.pointer.latest_pos(),
+            )
+        });
+        let cursor = hover_pos.or(latest_pos);
+
+        if !dropped.is_empty() {
+            let paths: Vec<PathBuf> = dropped
+                .into_iter()
+                .map(|df| df.path().to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect();
+            let dest = self
+                .drop_hover_dir
+                .clone()
+                .or_else(|| cursor.and_then(|pos| self.pane_dir_at(pos)))
+                .or_else(|| self.active_folder_path());
+            if !paths.is_empty()
+                && let Some(dest_dir) = dest
+            {
+                let op = if modifiers.shift {
+                    ClipboardOp::Cut
+                } else {
+                    ClipboardOp::Copy
+                };
+                self.job_mgr
+                    .spawn_paste(FileClipboard { op, paths }, dest_dir);
+            }
+            self.internal_drag = None;
+            return;
+        }
+
+        if hovered_os {
+            let target_dir = self
+                .drop_hover_dir
+                .clone()
+                .or_else(|| cursor.and_then(|pos| self.pane_dir_at(pos)))
+                .or_else(|| self.active_folder_path());
+            if self.drop_hover_dir.is_none()
+                && let Some(pos) = cursor
+                && let Some((_, pane_rect, _)) = self.pane_zone_at(pos)
+            {
+                let overlay = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::from(ctx.viewport_id()).with("os_drop_overlay"),
+                ));
+                overlay.rect_stroke(
+                    pane_rect.shrink(3.0),
+                    CornerRadius::same(6),
+                    Stroke::new(2.0, p.accent),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if let Some(dest) = target_dir {
+                let folder_name = localized_folder_name(&dest, is_ru);
+                let verb = if modifiers.shift {
+                    if is_ru { "Переместить в" } else { "Move to" }
+                } else if is_ru {
+                    "Копировать в"
+                } else {
+                    "Copy into"
+                };
+                self.paint_drag_badge(ctx, p, cursor, &format!("{verb}: {folder_name}"));
+            }
+        }
+
+        let Some(mut drag) = self.internal_drag.take() else {
+            return;
+        };
+
+        if !primary_down {
+            if drag.active {
+                    let target_zone = cursor.and_then(|pos| self.pane_zone_at(pos));
+                    let same_origin_bg = self.drop_hover_dir.is_none()
+                        && target_zone.as_ref().is_some_and(|(tp, _, pd)| {
+                            drag.origin_pane == Some(*tp)
+                                && drag.origin_dir.as_deref() == Some(pd.as_path())
+                        });
+                    if !same_origin_bg
+                        && let Some(dest) = self
+                            .drop_hover_dir
+                            .clone()
+                            .or_else(|| target_zone.map(|(_, _, d)| d))
+                    {
+                    let copy_mod = if cfg!(target_os = "macos") {
+                        modifiers.alt
+                    } else {
+                        modifiers.ctrl
+                    };
+                    let op = if copy_mod {
+                        ClipboardOp::Copy
+                    } else {
+                        ClipboardOp::Cut
+                    };
+                    let via_pane_bg = self.drop_hover_dir.is_none();
+                    let valid_paths: Vec<PathBuf> = drag
+                        .paths
+                        .into_iter()
+                        .filter(|src| {
+                            if src == &dest || dest.starts_with(src) {
+                                return false;
+                            }
+                            if via_pane_bg && drag.origin_dir.as_deref() == Some(dest.as_path()) {
+                                return false;
+                            }
+                            if op == ClipboardOp::Cut && src.parent() == Some(dest.as_path()) {
+                                return false;
+                            }
+                            true
+                        })
+                        .collect();
+                    if !valid_paths.is_empty() {
+                        self.job_mgr.spawn_paste(
+                            FileClipboard {
+                                op,
+                                paths: valid_paths,
+                            },
+                            dest,
+                        );
+                    }
+                } else if !dnd::supports_external_drag_out()
+                    && hover_pos.is_none()
+                {
+                    self.set_notice(
+                        self.t(
+                            "Перетаскивание в другие приложения поддерживается на macOS и Windows",
+                            "Dragging out to external apps is supported on macOS and Windows",
+                        ),
+                        false,
+                    );
+                }
+            }
+            return;
+        }
+
+        if !drag.active
+            && let Some(cur) = cursor
+            && cur.distance(drag.start_pos) >= 6.0
+        {
+            drag.active = true;
+        }
+
+        if drag.active {
+            let outside_window = hover_pos.is_none()
+                || latest_pos.is_some_and(|lp| !ctx.content_rect().shrink(2.0).contains(lp));
+            if outside_window && !drag.paths.is_empty() && dnd::start_external_file_drag(Some(frame), &drag.paths) {
+                return;
+            }
+
+            if self.drop_hover_dir.is_none()
+                && let Some(pos) = cursor
+                && let Some((target_pane, pane_rect, pane_dir)) = self.pane_zone_at(pos)
+                && !(drag.origin_pane == Some(target_pane)
+                    && drag.origin_dir.as_deref() == Some(pane_dir.as_path()))
+            {
+                let overlay = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::from(ctx.viewport_id()).with("internal_drop_overlay"),
+                ));
+                overlay.rect_stroke(
+                    pane_rect.shrink(3.0),
+                    CornerRadius::same(6),
+                    Stroke::new(2.0, p.accent),
+                    egui::StrokeKind::Inside,
+                );
+            }
+
+            let count = drag.paths.len();
+            let copy_mod = if cfg!(target_os = "macos") {
+                modifiers.alt
+            } else {
+                modifiers.ctrl
+            };
+            let target_dir = self.drop_hover_dir.clone().or_else(|| {
+                cursor.and_then(|pos| {
+                    self.pane_zone_at(pos)
+                        .filter(|(tp, _, pd)| {
+                            !(drag.origin_pane == Some(*tp)
+                                && drag.origin_dir.as_deref() == Some(pd.as_path()))
+                        })
+                        .map(|(_, _, pd)| pd)
+                })
+            });
+            let mut label = if count == 1 {
+                drag.paths[0]
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| drag.paths[0].to_string_lossy().to_string())
+            } else if is_ru {
+                format!("{count} объектов")
+            } else {
+                format!("{count} items")
+            };
+            if let Some(ref td) = target_dir {
+                let verb = if copy_mod {
+                    if is_ru { "Копировать в" } else { "Copy to" }
+                } else if is_ru {
+                    "Переместить в"
+                } else {
+                    "Move to"
+                };
+                label = format!("{label} -> {verb}: {}", localized_folder_name(td, is_ru));
+            }
+            self.paint_drag_badge(ctx, p, cursor, &label);
+            ctx.request_repaint();
+        }
+
+        self.internal_drag = Some(drag);
+    }
+
+    fn pane_zone_at(&self, pos: egui::Pos2) -> Option<(ActivePane, egui::Rect, PathBuf)> {
+        self.pane_drop_zones
+            .iter()
+            .flatten()
+            .find(|(_, rect, _)| rect.contains(pos))
+            .cloned()
+    }
+
+    fn pane_dir_at(&self, pos: egui::Pos2) -> Option<PathBuf> {
+        self.pane_zone_at(pos).map(|(_, _, dir)| dir)
+    }
+
+    fn paint_drag_badge(
+        &self,
+        ctx: &Context,
+        p: &Palette,
+        cursor: Option<egui::Pos2>,
+        text: &str,
+    ) {
+        let Some(pos) = cursor else {
+            return;
+        };
+        let overlay = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Tooltip,
+            egui::Id::from(ctx.viewport_id()).with("dnd_drag_badge"),
+        ));
+        let galley = overlay.layout_no_wrap(
+            truncate_text(text, 48),
+            egui::FontId::proportional(12.0),
+            p.text_primary,
+        );
+        let box_pos = egui::Pos2::new(pos.x + 14.0, pos.y + 14.0);
+        let bg_rect = egui::Rect::from_min_size(
+            box_pos,
+            Vec2::new(galley.size().x + 16.0, galley.size().y + 10.0),
+        );
+        overlay.rect_filled(bg_rect, CornerRadius::same(6), p.sidebar_bg);
+        overlay.rect_stroke(
+            bg_rect,
+            CornerRadius::same(6),
+            Stroke::new(1.5, p.accent),
+            egui::StrokeKind::Inside,
+        );
+        overlay.galley(box_pos + Vec2::new(8.0, 5.0), galley, p.text_primary);
+    }
+}
+
 fn poll_pane_read(pane: &mut PaneState) -> bool {
     let Some(ref pr) = pane.pending_read else {
         return false;
@@ -4752,11 +5862,19 @@ fn poll_pane_read(pane: &mut PaneState) -> bool {
             Ok(items) => {
                 pane.selected
                     .retain(|sel| items.iter().any(|it| &it.path == sel));
+                if pane
+                    .selection_anchor
+                    .as_ref()
+                    .is_some_and(|a| !items.iter().any(|it| &it.path == a))
+                {
+                    pane.selection_anchor = None;
+                }
                 pane.items = items;
                 pane.last_dir_error = None;
             }
             Err(e) => {
                 pane.selected.clear();
+                pane.selection_anchor = None;
                 pane.items.clear();
                 pane.last_dir_error = Some(e);
             }
@@ -4845,15 +5963,24 @@ fn sidebar_row(
     ui: &mut egui::Ui,
     p: &Palette,
     active: bool,
+    drop_highlight: bool,
     label: &str,
     draw_icon: impl FnOnce(&egui::Painter, egui::Rect),
-) -> bool {
+) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
-    if active || resp.hovered() {
+    if active || resp.hovered() || drop_highlight {
         ui.painter().rect_filled(
             rect,
             CornerRadius::same(4),
-            if active { p.selected_bg } else { p.card_hover },
+            if active || drop_highlight { p.selected_bg } else { p.card_hover },
+        );
+    }
+    if drop_highlight {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(4),
+            Stroke::new(1.5, p.accent),
+            egui::StrokeKind::Inside,
         );
     }
     let icon_rect = egui::Rect::from_min_size(rect.min + Vec2::new(6.0, 4.0), Vec2::splat(16.0));
@@ -4865,7 +5992,7 @@ fn sidebar_row(
         egui::FontId::proportional(13.0),
         p.text_primary,
     );
-    resp.clicked()
+    resp
 }
 
 fn expand_tilde(raw: &str) -> PathBuf {
@@ -4961,6 +6088,7 @@ fn list_scroll_area(
     sa
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_breadcrumbs_tail(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -4969,6 +6097,9 @@ fn render_breadcrumbs_tail(
     loc: &Location,
     max_tail_crumbs: usize,
     max_label_chars: usize,
+    drag_paths: Option<&[PathBuf]>,
+    hover_ptr: Option<egui::Pos2>,
+    drop_hover_dir: &mut Option<PathBuf>,
 ) -> Option<Location> {
     let mut clicked_loc: Option<Location> = None;
     let text_col = if is_active {
@@ -5043,7 +6174,20 @@ fn render_breadcrumbs_tail(
                 if is_last && is_active {
                     rt = rt.strong();
                 }
-                if ui.add(egui::Button::new(rt).frame(false)).clicked() {
+                let btn = ui.add(egui::Button::new(rt).frame(false));
+                if let Some(dp) = drag_paths
+                    && !dp.iter().any(|src| src == target || target.starts_with(src))
+                    && hover_ptr.is_some_and(|hp| btn.rect.expand(2.0).contains(hp))
+                {
+                    ui.painter().rect_stroke(
+                        btn.rect.expand(2.0),
+                        CornerRadius::same(4),
+                        Stroke::new(1.5, p.accent),
+                        egui::StrokeKind::Inside,
+                    );
+                    *drop_hover_dir = Some(target.clone());
+                }
+                if btn.clicked() {
                     clicked_loc = Some(Location::Folder(target.clone()));
                 }
             }
@@ -5960,5 +7104,347 @@ fn configure_fonts(ctx: &Context) {
             ctx.set_fonts(fonts);
             return;
         }
+    }
+}
+
+fn apply_click_selection(
+    ordered_paths: &[PathBuf],
+    selected: &mut HashSet<PathBuf>,
+    anchor: &mut Option<PathBuf>,
+    clicked: &Path,
+    cmd_or_ctrl: bool,
+    shift: bool,
+) {
+    if shift {
+        let clicked_idx = ordered_paths.iter().position(|p| p.as_path() == clicked);
+        let anchor_idx = anchor
+            .as_ref()
+            .and_then(|a| ordered_paths.iter().position(|p| p == a))
+            .or_else(|| ordered_paths.iter().position(|p| selected.contains(p)));
+        if let (Some(c_idx), Some(a_idx)) = (clicked_idx, anchor_idx) {
+            let (lo, hi) = if a_idx <= c_idx {
+                (a_idx, c_idx)
+            } else {
+                (c_idx, a_idx)
+            };
+            if !cmd_or_ctrl {
+                selected.clear();
+            }
+            for item in &ordered_paths[lo..=hi] {
+                selected.insert(item.clone());
+            }
+            if anchor.is_none() {
+                *anchor = Some(clicked.to_path_buf());
+            }
+            return;
+        }
+    }
+
+    if cmd_or_ctrl {
+        if !selected.remove(clicked) {
+            selected.insert(clicked.to_path_buf());
+        }
+        *anchor = Some(clicked.to_path_buf());
+    } else {
+        selected.clear();
+        selected.insert(clicked.to_path_buf());
+        *anchor = Some(clicked.to_path_buf());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_item_context_menu(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    is_ru: bool,
+    path: &Path,
+    name: &str,
+    is_dir: bool,
+    selected_count: usize,
+    is_search_view: bool,
+    is_pinned: bool,
+    open_with_apps: &[AppChoice],
+) -> Option<ItemContextAction> {
+    let mut action: Option<ItemContextAction> = None;
+
+    if ui.button(if is_ru { "Открыть" } else { "Open" }).clicked() {
+        action = Some(ItemContextAction::Open {
+            path: path.to_path_buf(),
+            is_dir,
+        });
+        ui.close();
+    }
+
+    if !is_dir {
+        ui.menu_button(
+            if is_ru {
+                "Открыть с помощью"
+            } else {
+                "Open with"
+            },
+            |ui| {
+                if open_with_apps.is_empty() {
+                    ui.label(
+                        RichText::new(if is_ru {
+                            "Нет готового списка"
+                        } else {
+                            "No suggested apps"
+                        })
+                        .size(11.5)
+                        .color(p.text_secondary),
+                    );
+                } else {
+                    for app in open_with_apps {
+                        if ui.button(&app.name).clicked() {
+                            action = Some(ItemContextAction::OpenWithApp {
+                                path: path.to_path_buf(),
+                                target: app.target.clone(),
+                            });
+                            ui.close();
+                        }
+                    }
+                }
+                ui.separator();
+                if ui
+                    .button(if is_ru {
+                        "Выбрать программу..."
+                    } else {
+                        "Choose application..."
+                    })
+                    .clicked()
+                {
+                    action = Some(ItemContextAction::OpenWithPicker(path.to_path_buf()));
+                    ui.close();
+                }
+            },
+        );
+    }
+
+    if is_search_view
+        && ui
+            .button(if is_ru {
+                "Показать в папке"
+            } else {
+                "Reveal in folder"
+            })
+            .clicked()
+    {
+        if let Some(parent) = path.parent() {
+            action = Some(ItemContextAction::RevealInFolder {
+                parent: parent.to_path_buf(),
+                item: path.to_path_buf(),
+            });
+        }
+        ui.close();
+    }
+
+    if is_dir
+        && ui
+            .button(if is_ru {
+                "Открыть в новой вкладке"
+            } else {
+                "Open in new tab"
+            })
+            .clicked()
+    {
+        action = Some(ItemContextAction::OpenNewTab(path.to_path_buf()));
+        ui.close();
+    }
+
+    if is_dir
+        && ui
+            .button(if is_pinned {
+                if is_ru {
+                    "Убрать из избранного"
+                } else {
+                    "Unpin from Favorites"
+                }
+            } else if is_ru {
+                "В избранное"
+            } else {
+                "Pin to Favorites"
+            })
+            .clicked()
+    {
+        action = Some(ItemContextAction::TogglePin(path.to_path_buf()));
+        ui.close();
+    }
+
+    ui.separator();
+
+    let copy_lbl = if selected_count > 1 {
+        if is_ru {
+            format!("Копировать ({selected_count})")
+        } else {
+            format!("Copy ({selected_count})")
+        }
+    } else if is_ru {
+        String::from("Копировать")
+    } else {
+        String::from("Copy")
+    };
+    if ui.button(copy_lbl).clicked() {
+        action = Some(ItemContextAction::CopyOrCut {
+            op: ClipboardOp::Copy,
+            path: path.to_path_buf(),
+        });
+        ui.close();
+    }
+
+    let cut_lbl = if selected_count > 1 {
+        if is_ru {
+            format!("Вырезать ({selected_count})")
+        } else {
+            format!("Cut ({selected_count})")
+        }
+    } else if is_ru {
+        String::from("Вырезать")
+    } else {
+        String::from("Cut")
+    };
+    if ui.button(cut_lbl).clicked() {
+        action = Some(ItemContextAction::CopyOrCut {
+            op: ClipboardOp::Cut,
+            path: path.to_path_buf(),
+        });
+        ui.close();
+    }
+
+    if ui
+        .button(if is_ru { "Дублировать" } else { "Duplicate" })
+        .clicked()
+    {
+        action = Some(ItemContextAction::Duplicate(path.to_path_buf()));
+        ui.close();
+    }
+
+    let copy_path_lbl = if selected_count > 1 {
+        if is_ru {
+            format!("Копировать пути ({selected_count})")
+        } else {
+            format!("Copy paths ({selected_count})")
+        }
+    } else if is_ru {
+        String::from("Копировать путь")
+    } else {
+        String::from("Copy path")
+    };
+    if ui.button(copy_path_lbl).clicked() {
+        action = Some(ItemContextAction::CopyPaths(path.to_path_buf()));
+        ui.close();
+    }
+
+    if selected_count <= 1
+        && ui
+            .button(if is_ru { "Переименовать" } else { "Rename" })
+            .clicked()
+    {
+        action = Some(ItemContextAction::Rename {
+            target: path.to_path_buf(),
+            name: name.to_string(),
+        });
+        ui.close();
+    }
+
+    if ui
+        .button(if is_ru {
+            "Открыть в терминале"
+        } else {
+            "Open in terminal"
+        })
+        .clicked()
+    {
+        action = Some(ItemContextAction::OpenTerminal(path.to_path_buf()));
+        ui.close();
+    }
+
+    ui.separator();
+
+    if ui
+        .button(if is_ru { "В корзину" } else { "Move to trash" })
+        .clicked()
+    {
+        action = Some(ItemContextAction::Delete {
+            path: path.to_path_buf(),
+            permanent: false,
+        });
+        ui.close();
+    }
+
+    if ui
+        .button(
+            RichText::new(if is_ru {
+                "Удалить навсегда"
+            } else {
+                "Delete permanently"
+            })
+            .color(p.danger),
+        )
+        .clicked()
+    {
+        action = Some(ItemContextAction::Delete {
+            path: path.to_path_buf(),
+            permanent: true,
+        });
+        ui.close();
+    }
+
+    if selected_count <= 1 {
+        ui.separator();
+        if ui.button(if is_ru { "Свойства" } else { "Properties" }).clicked() {
+            action = Some(ItemContextAction::Properties(path.to_path_buf()));
+            ui.close();
+        }
+    }
+
+    action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_click_selection;
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+
+    #[test]
+    fn selection_supports_ctrl_shift_range() {
+        let items: Vec<PathBuf> = ["a", "b", "c", "d", "e"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        let mut selected = HashSet::new();
+        let mut anchor = None;
+
+        // Plain click selects single item and sets anchor.
+        apply_click_selection(&items, &mut selected, &mut anchor, &items[1], false, false);
+        assert_eq!(selected, HashSet::from([items[1].clone()]));
+        assert_eq!(anchor, Some(items[1].clone()));
+
+        // Shift+click selects contiguous range from anchor ("b".."d").
+        apply_click_selection(&items, &mut selected, &mut anchor, &items[3], false, true);
+        assert_eq!(
+            selected,
+            HashSet::from([items[1].clone(), items[2].clone(), items[3].clone()])
+        );
+
+        // Ctrl/Cmd+click toggles single item off and keeps others.
+        apply_click_selection(&items, &mut selected, &mut anchor, &items[2], true, false);
+        assert_eq!(
+            selected,
+            HashSet::from([items[1].clone(), items[3].clone()])
+        );
+        assert_eq!(anchor, Some(items[2].clone()));
+
+        // Ctrl/Cmd+Shift+click adds range to existing selection.
+        apply_click_selection(&items, &mut selected, &mut anchor, &items[4], true, true);
+        assert_eq!(
+            selected,
+            HashSet::from([
+                items[1].clone(),
+                items[2].clone(),
+                items[3].clone(),
+                items[4].clone(),
+            ])
+        );
     }
 }
