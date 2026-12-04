@@ -52,10 +52,14 @@ pub fn get_clipboard_files() -> Vec<PathBuf> {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn path_to_file_uri(path: &Path) -> String {
     let abs = ensure_absolute_for_exec(path);
-    let raw = abs.to_string_lossy();
-    let mut out = String::from("file://");
+    let raw = abs.to_string_lossy().replace('\\', "/");
+    let mut out = if raw.starts_with('/') {
+        String::from("file://")
+    } else {
+        String::from("file:///")
+    };
     for &b in raw.as_bytes() {
-        let keep = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~');
+        let keep = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~' | b':');
         if keep {
             out.push(b as char);
         } else {
@@ -1700,13 +1704,24 @@ mod tests {
             strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\a.txt")),
             r"\\server\share\a.txt"
         );
-        let uri = path_to_file_uri(Path::new("/tmp/hello world/test file.txt"));
+        #[cfg(not(windows))]
+        let sample_path = Path::new("/tmp/hello world/test file.txt");
+        #[cfg(windows)]
+        let sample_path = Path::new(r"C:\hello world\test file.txt");
+        let uri = path_to_file_uri(sample_path);
+        #[cfg(not(windows))]
         assert_eq!(uri, "file:///tmp/hello%20world/test%20file.txt");
+        #[cfg(windows)]
+        assert_eq!(uri, "file:///C:/hello%20world/test%20file.txt");
         assert_eq!(
             parse_file_uri_list(&format!(
                 "#comment\n{uri}\r\nfile://evil-host/share/pwn.txt\nfile:///tmp/nul%00bad\n"
             )),
-            vec![PathBuf::from("/tmp/hello world/test file.txt")]
+            vec![PathBuf::from(if cfg!(windows) {
+                "C:/hello world/test file.txt"
+            } else {
+                "/tmp/hello world/test file.txt"
+            })]
         );
     }
 }

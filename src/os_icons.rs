@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 
 const MAX_CACHED_EXT_ICONS: usize = 512;
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 const TARGET_ICON_PX: usize = 36;
 
 #[derive(Debug, Clone)]

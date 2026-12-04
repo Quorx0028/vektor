@@ -1,7 +1,6 @@
 use crate::settings::{AutoUpdateMode, app_data_dir, ensure_private_dir};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -685,6 +684,7 @@ fn replace_unix_binary(
     updates_dir: &Path,
     relaunch: bool,
 ) -> Result<(), String> {
+    use std::ffi::OsString;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
     let current_exe =
