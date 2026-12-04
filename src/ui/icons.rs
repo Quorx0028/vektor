@@ -293,10 +293,14 @@ pub fn draw_star_toggle(painter: &Painter, rect: Rect, color: Color32, filled: b
         pts.push(Pos2::new(c.x + rad * angle.cos(), c.y + rad * angle.sin()));
     }
     if filled {
-        for i in 0..10 {
-            let tri = vec![c, pts[i], pts[(i + 1) % 10]];
+        let inner_pentagon = vec![pts[1], pts[3], pts[5], pts[7], pts[9]];
+        painter.add(Shape::convex_polygon(inner_pentagon.clone(), color, Stroke::NONE));
+        painter.add(Shape::closed_line(inner_pentagon, Stroke::new(1.0, color)));
+        for i in (0..10).step_by(2) {
+            let tri = vec![pts[(i + 9) % 10], pts[i], pts[(i + 1) % 10]];
             painter.add(Shape::convex_polygon(tri, color, Stroke::NONE));
         }
+        painter.add(Shape::closed_line(pts, Stroke::new(1.0, color)));
     } else {
         painter.add(Shape::closed_line(pts, Stroke::new(1.4, color)));
     }
@@ -327,26 +331,96 @@ pub fn draw_standard_folder_icon(
     p: &Palette,
     kind: FolderKind,
 ) {
+    let col = p.text_secondary;
+    let s = Stroke::new(1.4, col);
+    let r = rect.shrink(1.5);
     match kind {
         FolderKind::Home => draw_home_icon(painter, rect, p.accent),
-        FolderKind::Downloads => {
-            draw_folder_icon(painter, rect, p, false);
-            let c = rect.center();
-            let s = Stroke::new(1.5, p.text_primary);
+        FolderKind::Desktop => {
+            let scr = Rect::from_min_max(
+                r.min,
+                Pos2::new(r.right(), r.bottom() - r.height() * 0.25),
+            );
+            painter.rect_stroke(scr, CornerRadius::same(2), s, egui::StrokeKind::Inside);
+            let cx = r.center().x;
             painter.line_segment(
-                [Pos2::new(c.x, c.y - 2.0), Pos2::new(c.x, c.y + 4.0)],
+                [Pos2::new(cx, scr.bottom()), Pos2::new(cx, r.bottom())],
                 s,
             );
             painter.line_segment(
-                [Pos2::new(c.x - 3.0, c.y + 1.0), Pos2::new(c.x, c.y + 4.0)],
-                s,
-            );
-            painter.line_segment(
-                [Pos2::new(c.x + 3.0, c.y + 1.0), Pos2::new(c.x, c.y + 4.0)],
+                [
+                    Pos2::new(cx - r.width() * 0.25, r.bottom()),
+                    Pos2::new(cx + r.width() * 0.25, r.bottom()),
+                ],
                 s,
             );
         }
-        _ => draw_folder_icon(painter, rect, p, false),
+        FolderKind::Downloads => {
+            let cx = r.center().x;
+            painter.line_segment(
+                [Pos2::new(cx, r.top() + 1.0), Pos2::new(cx, r.bottom() - 3.5)],
+                s,
+            );
+            painter.line_segment(
+                [Pos2::new(cx - 3.5, r.bottom() - 6.5), Pos2::new(cx, r.bottom() - 3.5)],
+                s,
+            );
+            painter.line_segment(
+                [Pos2::new(cx + 3.5, r.bottom() - 6.5), Pos2::new(cx, r.bottom() - 3.5)],
+                s,
+            );
+            painter.line_segment(
+                [Pos2::new(r.left() + 1.5, r.bottom() - 1.0), Pos2::new(r.right() - 1.5, r.bottom() - 1.0)],
+                s,
+            );
+        }
+        FolderKind::Documents => {
+            let doc = r.shrink2(Vec2::new(1.5, 0.5));
+            painter.rect_stroke(doc, CornerRadius::same(2), s, egui::StrokeKind::Inside);
+            let l = doc.left() + 3.0;
+            let ri = doc.right() - 3.0;
+            painter.line_segment([Pos2::new(l, doc.top() + 4.5), Pos2::new(ri, doc.top() + 4.5)], s);
+            painter.line_segment([Pos2::new(l, doc.center().y), Pos2::new(ri, doc.center().y)], s);
+            painter.line_segment(
+                [Pos2::new(l, doc.bottom() - 3.5), Pos2::new(ri - 2.0, doc.bottom() - 3.5)],
+                s,
+            );
+        }
+        FolderKind::Pictures => {
+            painter.rect_stroke(r, CornerRadius::same(2), s, egui::StrokeKind::Inside);
+            painter.circle_filled(Pos2::new(r.left() + 4.0, r.top() + 4.0), 1.3, col);
+            let pts = vec![
+                Pos2::new(r.left() + 1.5, r.bottom() - 2.0),
+                Pos2::new(r.center().x - 1.0, r.center().y + 0.5),
+                Pos2::new(r.center().x + 1.5, r.bottom() - 3.0),
+                Pos2::new(r.right() - 2.5, r.center().y),
+                Pos2::new(r.right() - 1.5, r.bottom() - 2.0),
+            ];
+            painter.add(Shape::line(pts, s));
+        }
+        FolderKind::Videos => {
+            painter.rect_stroke(r, CornerRadius::same(2), s, egui::StrokeKind::Inside);
+            let c = r.center();
+            let d = r.width().min(r.height()) * 0.24;
+            let tri = vec![
+                Pos2::new(c.x - d * 0.6, c.y - d),
+                Pos2::new(c.x + d * 0.9, c.y),
+                Pos2::new(c.x - d * 0.6, c.y + d),
+            ];
+            painter.add(Shape::convex_polygon(tri, col, Stroke::NONE));
+        }
+        FolderKind::Music => {
+            let x1 = r.left() + r.width() * 0.36;
+            let x2 = r.right() - r.width() * 0.18;
+            let top = r.top() + 1.5;
+            let bot1 = r.bottom() - 2.5;
+            let bot2 = r.bottom() - 3.5;
+            painter.line_segment([Pos2::new(x1, top + 1.5), Pos2::new(x2, top)], s);
+            painter.line_segment([Pos2::new(x1, top + 1.5), Pos2::new(x1, bot1)], s);
+            painter.line_segment([Pos2::new(x2, top), Pos2::new(x2, bot2)], s);
+            painter.circle_filled(Pos2::new(x1 - 1.6, bot1), 2.1, col);
+            painter.circle_filled(Pos2::new(x2 - 1.6, bot2), 2.1, col);
+        }
     }
 }
 
@@ -468,4 +542,65 @@ pub fn draw_volume_icon(painter: &Painter, rect: Rect, color: Color32, muted: bo
             s,
         );
     }
+}
+
+pub fn draw_list_icon(painter: &Painter, rect: Rect, color: Color32) {
+    let r = rect.shrink(1.5);
+    let s = Stroke::new(1.4, color);
+    for row in 0..3 {
+        let y = r.top() + r.height() * (0.2 + (row as f32) * 0.3);
+        painter.line_segment([Pos2::new(r.left(), y), Pos2::new(r.right(), y)], s);
+    }
+}
+
+pub fn draw_tiles_icon(painter: &Painter, rect: Rect, color: Color32) {
+    let r = rect.shrink(1.5);
+    let s = Stroke::new(1.2, color);
+    let cell = (r.width().min(r.height()) - 2.5) * 0.5;
+    for dx in [0.0f32, cell + 2.5] {
+        for dy in [0.0f32, cell + 2.5] {
+            let box_r = Rect::from_min_size(r.min + Vec2::new(dx, dy), Vec2::splat(cell));
+            painter.rect_stroke(box_r, CornerRadius::same(1), s, egui::StrokeKind::Inside);
+        }
+    }
+}
+
+pub fn draw_split_icon(painter: &Painter, rect: Rect, color: Color32) {
+    let r = rect.shrink(1.5);
+    let s = Stroke::new(1.3, color);
+    painter.rect_stroke(r, CornerRadius::same(2), s, egui::StrokeKind::Inside);
+    let cx = r.center().x;
+    painter.line_segment([Pos2::new(cx, r.top() + 1.0), Pos2::new(cx, r.bottom() - 1.0)], s);
+}
+
+pub fn draw_preview_icon(painter: &Painter, rect: Rect, color: Color32) {
+    let r = rect.shrink(1.5);
+    let s = Stroke::new(1.3, color);
+    painter.rect_stroke(r, CornerRadius::same(2), s, egui::StrokeKind::Inside);
+    let div_x = r.left() + r.width() * 0.60;
+    painter.line_segment(
+        [Pos2::new(div_x, r.top() + 1.0), Pos2::new(div_x, r.bottom() - 1.0)],
+        s,
+    );
+}
+
+pub fn draw_gear_icon(painter: &Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let rad = rect.width().min(rect.height()) * 0.28;
+    let s = Stroke::new(1.4, color);
+    painter.circle_stroke(c, rad, s);
+    for i in 0..8 {
+        let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+        let p0 = Pos2::new(c.x + (rad + 0.8) * a.cos(), c.y + (rad + 0.8) * a.sin());
+        let p1 = Pos2::new(c.x + (rad + 2.4) * a.cos(), c.y + (rad + 2.4) * a.sin());
+        painter.line_segment([p0, p1], s);
+    }
+}
+
+pub fn draw_chevron_right(painter: &Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let d = rect.width().min(rect.height()) * 0.28;
+    let s = Stroke::new(1.5, color);
+    painter.line_segment([Pos2::new(c.x - d * 0.4, c.y - d), Pos2::new(c.x + d * 0.6, c.y)], s);
+    painter.line_segment([Pos2::new(c.x + d * 0.6, c.y), Pos2::new(c.x - d * 0.4, c.y + d)], s);
 }

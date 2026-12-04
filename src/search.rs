@@ -2,11 +2,13 @@ use crate::asm;
 use crate::fs_ops::classify_kind;
 use crate::indexer::{FileIndex, IndexedEntry};
 use rayon::prelude::*;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 const MAX_INCREMENTAL_CANDIDATES: usize = 200_000;
+const MAX_CONTENT_SCAN_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_CONTENT_HITS_SCAN_CAP: usize = 25_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchTypeFilter {
@@ -22,6 +24,7 @@ pub struct SearchQuery {
     pub type_filter: SearchTypeFilter,
     pub scope_dir: Option<PathBuf>,
     pub max_results: usize,
+    pub content_mode: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -35,6 +38,7 @@ pub struct SearchHit {
     pub modified_secs: i64,
     pub kind_label: String,
     pub rank: u8,
+    pub snippet: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -288,7 +292,325 @@ fn glob_match(pat: &[char], text: &[char]) -> bool {
     p == pat.len()
 }
 
-/// Runs an exact/prefix/substring name search across the indexed entries using
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CmpOp {
+    Eq,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+}
+
+impl CmpOp {
+    fn matches_u64(self, val: u64, target: u64) -> bool {
+        match self {
+            Self::Eq => val == target,
+            Self::Gt => val > target,
+            Self::Gte => val >= target,
+            Self::Lt => val < target,
+            Self::Lte => val <= target,
+        }
+    }
+}
+
+struct ParsedSearchQuery {
+    name_query: CompiledQuery,
+    exts: Vec<String>,
+    size_filter: Option<(CmpOp, u64)>,
+    min_mtime: Option<i64>,
+    max_mtime: Option<i64>,
+    only_dirs: Option<bool>,
+    require_hidden: bool,
+    content_needle: Option<String>,
+}
+
+impl ParsedSearchQuery {
+    fn has_structured_filters(&self) -> bool {
+        !self.exts.is_empty()
+            || self.size_filter.is_some()
+            || self.min_mtime.is_some()
+            || self.max_mtime.is_some()
+            || self.only_dirs.is_some()
+            || self.require_hidden
+            || self.content_needle.is_some()
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!(self.name_query, CompiledQuery::Empty) && !self.has_structured_filters()
+    }
+
+    fn parse(raw: &str, content_mode: bool, now_secs: i64) -> Self {
+        let mut exts = Vec::new();
+        let mut size_filter = None;
+        let mut min_mtime = None;
+        let mut max_mtime = None;
+        let mut only_dirs = None;
+        let mut require_hidden = false;
+        let mut content_needle: Option<String> = None;
+        let mut free_terms: Vec<String> = Vec::new();
+
+        for tok in tokenize_search_query(raw) {
+            if let Some((key, val)) = tok.split_once(':') {
+                let k_low = key.to_ascii_lowercase();
+                if !val.is_empty() {
+                    match k_low.as_str() {
+                        "ext" | "type" => {
+                            for part in val.split(',') {
+                                let cleaned = part.trim().trim_start_matches('.').to_ascii_lowercase();
+                                if !cleaned.is_empty() {
+                                    exts.push(cleaned);
+                                }
+                            }
+                            continue;
+                        }
+                        "size" => {
+                            if let Some(parsed) = parse_size_filter(val) {
+                                size_filter = Some(parsed);
+                                continue;
+                            }
+                        }
+                        "modified" | "date" | "mtime" => {
+                            if let Some((lo, hi)) = parse_modified_filter(val, now_secs) {
+                                min_mtime = lo.or(min_mtime);
+                                max_mtime = hi.or(max_mtime);
+                                continue;
+                            }
+                        }
+                        "is" => {
+                            match val.to_ascii_lowercase().as_str() {
+                                "dir" | "folder" => {
+                                    only_dirs = Some(true);
+                                    continue;
+                                }
+                                "file" => {
+                                    only_dirs = Some(false);
+                                    continue;
+                                }
+                                "hidden" => {
+                                    require_hidden = true;
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                        "in" | "text" | "content" => {
+                            content_needle = Some(val.to_string());
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            free_terms.push(tok);
+        }
+
+        let joined_free = free_terms.join(" ");
+        let (name_query, final_content) = if content_mode && content_needle.is_none() {
+            let trimmed = joined_free.trim().to_string();
+            (
+                CompiledQuery::Empty,
+                if trimmed.is_empty() { None } else { Some(trimmed) },
+            )
+        } else {
+            (CompiledQuery::parse(&joined_free), content_needle)
+        };
+
+        Self {
+            name_query,
+            exts,
+            size_filter,
+            min_mtime,
+            max_mtime,
+            only_dirs,
+            require_hidden,
+            content_needle: final_content,
+        }
+    }
+}
+
+fn tokenize_search_query(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    for ch in raw.chars() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if ch.is_whitespace() && !in_quotes {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        cur.push(ch);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn parse_cmp_prefix(s: &str) -> (CmpOp, &str) {
+    if let Some(rest) = s.strip_prefix(">=") {
+        (CmpOp::Gte, rest)
+    } else if let Some(rest) = s.strip_prefix("<=") {
+        (CmpOp::Lte, rest)
+    } else if let Some(rest) = s.strip_prefix('>') {
+        (CmpOp::Gt, rest)
+    } else if let Some(rest) = s.strip_prefix('<') {
+        (CmpOp::Lt, rest)
+    } else if let Some(rest) = s.strip_prefix('=') {
+        (CmpOp::Eq, rest)
+    } else {
+        (CmpOp::Eq, s)
+    }
+}
+
+fn parse_size_filter(raw: &str) -> Option<(CmpOp, u64)> {
+    let (op, rest) = parse_cmp_prefix(raw.trim());
+    let low = rest.trim().to_ascii_lowercase();
+    let (num_str, mult): (&str, u64) = if let Some(n) = low.strip_suffix("gb") {
+        (n, 1024 * 1024 * 1024)
+    } else if let Some(n) = low.strip_suffix('g') {
+        (n, 1024 * 1024 * 1024)
+    } else if let Some(n) = low.strip_suffix("mb") {
+        (n, 1024 * 1024)
+    } else if let Some(n) = low.strip_suffix('m') {
+        (n, 1024 * 1024)
+    } else if let Some(n) = low.strip_suffix("kb") {
+        (n, 1024)
+    } else if let Some(n) = low.strip_suffix('k') {
+        (n, 1024)
+    } else if let Some(n) = low.strip_suffix('b') {
+        (n, 1)
+    } else {
+        (low.as_str(), 1)
+    };
+    let val = num_str.trim().parse::<u64>().ok()?;
+    Some((op, val.saturating_mul(mult)))
+}
+
+fn parse_modified_filter(raw: &str, now_secs: i64) -> Option<(Option<i64>, Option<i64>)> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed == "today" {
+        return Some((Some(now_secs.saturating_sub(86_400)), None));
+    }
+    if trimmed == "week" {
+        return Some((Some(now_secs.saturating_sub(7 * 86_400)), None));
+    }
+    let (op, rest) = parse_cmp_prefix(&trimmed);
+    let r = rest.trim();
+    // Relative duration syntax: e.g. 7d, <24h, >30d
+    let dur_secs: Option<i64> = if let Some(d) = r.strip_suffix('d') {
+        d.parse::<i64>().ok().map(|v| v.saturating_mul(86_400))
+    } else if let Some(h) = r.strip_suffix('h') {
+        h.parse::<i64>().ok().map(|v| v.saturating_mul(3600))
+    } else if let Some(m) = r.strip_suffix('m') {
+        m.parse::<i64>().ok().map(|v| v.saturating_mul(60))
+    } else {
+        None
+    };
+    if let Some(secs) = dur_secs {
+        let cutoff = now_secs.saturating_sub(secs);
+        return match op {
+            CmpOp::Eq | CmpOp::Lt | CmpOp::Lte => Some((Some(cutoff), None)),
+            CmpOp::Gt | CmpOp::Gte => Some((None, Some(cutoff))),
+        };
+    }
+
+    // Calendar date YYYY-MM-DD
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(r, "%Y-%m-%d")
+        && let Some(dt_start) = date.and_hms_opt(0, 0, 0)
+    {
+        let ts_start = dt_start.and_utc().timestamp();
+        let ts_end = ts_start + 86_399;
+        return match op {
+            CmpOp::Gt | CmpOp::Gte => Some((Some(ts_start), None)),
+            CmpOp::Lt | CmpOp::Lte => Some((None, Some(ts_end))),
+            CmpOp::Eq => Some((Some(ts_start), Some(ts_end))),
+        };
+    }
+    None
+}
+
+fn find_content_snippet(path: &Path, needle: &str, require_ext: bool) -> Option<String> {
+    use std::io::Read;
+
+    if !require_ext
+        && let Some(ext) = path.extension().and_then(|e| e.to_str())
+    {
+        let low = ext.to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "mp4" | "mkv" | "mov"
+                | "avi" | "mp3" | "wav" | "flac" | "ogg" | "zip" | "tar" | "gz" | "tgz"
+                | "7z" | "rar" | "exe" | "dll" | "so" | "dylib" | "bin" | "dmg" | "iso"
+                | "pdf" | "ttf" | "otf" | "woff" | "woff2"
+        ) {
+            return None;
+        }
+    }
+
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_CONTENT_SCAN_BYTES {
+        return None;
+    }
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut head = [0u8; 4096];
+    let n = file.read(&mut head).ok()?;
+    if n == 0 || asm::has_nul(&head[..n]) {
+        return None;
+    }
+
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_CONTENT_SCAN_BYTES as usize));
+    buf.extend_from_slice(&head[..n]);
+    let remaining_cap = (MAX_CONTENT_SCAN_BYTES as usize).saturating_sub(n);
+    if remaining_cap > 0 {
+        (&mut file)
+            .take((remaining_cap + 1) as u64)
+            .read_to_end(&mut buf)
+            .ok()?;
+    }
+    if buf.len() as u64 > MAX_CONTENT_SCAN_BYTES || asm::has_nul(&buf) {
+        return None;
+    }
+
+    if needle.is_ascii() {
+        let lower_needle = needle.to_ascii_lowercase();
+        let pos = asm::find_ascii_ci(&buf, lower_needle.as_bytes())?;
+        return Some(extract_line_snippet(&buf, pos));
+    }
+
+    let text = std::str::from_utf8(&buf).ok()?;
+    let lower_text = text.to_lowercase();
+    let lower_needle = needle.to_lowercase();
+    let pos = lower_text.find(&lower_needle)?;
+    Some(extract_line_snippet(lower_text.as_bytes(), pos))
+}
+
+fn extract_line_snippet(bytes: &[u8], pos: usize) -> String {
+    let mut line_start = pos;
+    while line_start > 0 && bytes[line_start - 1] != b'\n' && pos - line_start < 120 {
+        line_start -= 1;
+    }
+    let mut line_end = pos;
+    while line_end < bytes.len() && bytes[line_end] != b'\n' && line_end - line_start < 160 {
+        line_end += 1;
+    }
+    let raw = String::from_utf8_lossy(&bytes[line_start..line_end]);
+    let trimmed = raw.trim();
+    if trimmed.chars().count() > 96 {
+        let mut out: String = trimmed.chars().take(93).collect();
+        out.push_str("...");
+        out
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Runs an exact/prefix/substring name + metadata/content search across the indexed entries using
 /// the pure Assembly SIMD matcher and parallel Rayon scan.
 pub fn execute_search(index: &FileIndex, query: &SearchQuery) -> SearchResponse {
     execute_search_with_candidates(index, query, None, None).0
@@ -303,8 +625,9 @@ pub fn execute_search_with_candidates(
     cancel: Option<&AtomicBool>,
 ) -> (SearchResponse, Vec<usize>) {
     let started = Instant::now();
-    let compiled = CompiledQuery::parse(&query.raw);
-    if matches!(compiled, CompiledQuery::Empty) {
+    let now_secs = crate::fs_ops::system_time_to_secs(Some(std::time::SystemTime::now()));
+    let parsed = ParsedSearchQuery::parse(&query.raw, query.content_mode, now_secs);
+    if parsed.is_empty() {
         return (
             SearchResponse {
                 hits: Vec::new(),
@@ -314,6 +637,7 @@ pub fn execute_search_with_candidates(
             Vec::new(),
         );
     }
+    let has_content_query = parsed.content_needle.is_some();
 
     let allowed_parents: Option<Vec<bool>> = if candidates.is_some() {
         None
@@ -352,7 +676,15 @@ pub fn execute_search_with_candidates(
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return None;
         }
-        if !query.include_hidden && entry.is_hidden() {
+        if !query.include_hidden && !parsed.require_hidden && entry.is_hidden() {
+            return None;
+        }
+        if parsed.require_hidden && !entry.is_hidden() {
+            return None;
+        }
+        if let Some(expect_dir) = parsed.only_dirs
+            && entry.is_dir() != expect_dir
+        {
             return None;
         }
         match query.type_filter {
@@ -361,13 +693,59 @@ pub fn execute_search_with_candidates(
             SearchTypeFilter::FoldersOnly if !entry.is_dir() => return None,
             _ => {}
         }
+        if has_content_query && entry.is_dir() {
+            return None;
+        }
         if let Some(ref mask) = allowed_parents {
             let allowed = mask.get(entry.parent_id as usize).copied().unwrap_or(false);
             if !allowed {
                 return None;
             }
         }
-        let rank = compiled.match_rank(index.entry_name(entry))?;
+        let name = index.entry_name(entry);
+        if !parsed.exts.is_empty() {
+            if entry.is_dir() {
+                return None;
+            }
+            let ext = std::path::Path::new(name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase());
+            if !ext.is_some_and(|e| parsed.exts.iter().any(|want| want == &e)) {
+                return None;
+            }
+        }
+        let mut eff_size = entry.size;
+        let mut eff_mtime = entry.modified_secs;
+        if (parsed.size_filter.is_some() || parsed.min_mtime.is_some() || parsed.max_mtime.is_some())
+            && !entry.is_dir()
+            && (eff_size == 0 || eff_mtime == 0)
+            && let Ok(m) = std::fs::symlink_metadata(index.full_path(entry))
+        {
+            eff_size = m.len();
+            eff_mtime = crate::fs_ops::system_time_to_secs(m.modified().ok());
+        }
+        if let Some((op, target_sz)) = parsed.size_filter
+            && (entry.is_dir() || !op.matches_u64(eff_size, target_sz))
+        {
+            return None;
+        }
+        if let Some(lo) = parsed.min_mtime
+            && eff_mtime < lo
+        {
+            return None;
+        }
+        if let Some(hi) = parsed.max_mtime
+            && eff_mtime > hi
+        {
+            return None;
+        }
+
+        let rank = if matches!(parsed.name_query, CompiledQuery::Empty) {
+            0
+        } else {
+            parsed.name_query.match_rank(name)?
+        };
         Some((rank, idx))
     };
 
@@ -396,8 +774,53 @@ pub fn execute_search_with_candidates(
         );
     }
 
+    let limit = query.max_results.max(1);
+
+    if let Some(ref needle) = parsed.content_needle {
+        let explicit_exts = !parsed.exts.is_empty();
+        let cand_limit = matched.len().min(MAX_CONTENT_HITS_SCAN_CAP);
+        let content_matched: Vec<(u8, usize, String)> = matched[..cand_limit]
+            .par_iter()
+            .filter_map(|&(rank, idx)| {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return None;
+                }
+                let entry = index.entries.get(idx)?;
+                let full_path = index.full_path(entry);
+                let snippet = find_content_snippet(&full_path, needle, explicit_exts)?;
+                Some((rank, idx, snippet))
+            })
+            .collect();
+
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return (
+                SearchResponse {
+                    hits: Vec::new(),
+                    total_matches: 0,
+                    elapsed_us: started.elapsed().as_micros() as u64,
+                },
+                Vec::new(),
+            );
+        }
+
+        let total_matches = content_matched.len();
+        let hits = content_matched
+            .into_iter()
+            .take(limit)
+            .map(|(rank, idx, snippet)| build_hit(index, idx, rank, Some(snippet)))
+            .collect();
+        return (
+            SearchResponse {
+                hits,
+                total_matches,
+                elapsed_us: started.elapsed().as_micros() as u64,
+            },
+            Vec::new(),
+        );
+    }
+
     let total_matches = matched.len();
-    let cache_indices = if matched.len() <= MAX_INCREMENTAL_CANDIDATES {
+    let cache_indices = if !parsed.has_structured_filters() && matched.len() <= MAX_INCREMENTAL_CANDIDATES {
         matched.iter().map(|&(_, idx)| idx).collect()
     } else {
         Vec::new()
@@ -415,38 +838,10 @@ pub fn execute_search_with_candidates(
             .then_with(|| na.to_ascii_lowercase().cmp(&nb.to_ascii_lowercase()))
     });
 
-    let limit = query.max_results.max(1);
     let hits = matched
         .into_iter()
         .take(limit)
-        .map(|(rank, idx)| {
-            let entry = &index.entries[idx];
-            let name = index.entry_name(entry).to_string();
-            let parent_path = index.parent_path(entry).to_string();
-            let full_path = index.full_path(entry);
-            let (kind_label, _) = classify_kind(&name, entry.is_dir());
-            let (size, modified_secs) =
-                if entry.size == 0 && entry.modified_secs == 0 && !entry.is_dir() {
-                    if let Ok(m) = std::fs::symlink_metadata(&full_path) {
-                        (m.len(), crate::fs_ops::system_time_to_secs(m.modified().ok()))
-                    } else {
-                        (0, 0)
-                    }
-                } else {
-                    (entry.size, entry.modified_secs)
-                };
-            SearchHit {
-                name,
-                parent_path,
-                full_path,
-                is_dir: entry.is_dir(),
-                is_hidden: entry.is_hidden(),
-                size,
-                modified_secs,
-                kind_label,
-                rank,
-            }
-        })
+        .map(|(rank, idx)| build_hit(index, idx, rank, None))
         .collect();
 
     (
@@ -457,6 +852,36 @@ pub fn execute_search_with_candidates(
         },
         cache_indices,
     )
+}
+
+fn build_hit(index: &FileIndex, idx: usize, rank: u8, snippet: Option<String>) -> SearchHit {
+    let entry = &index.entries[idx];
+    let name = index.entry_name(entry).to_string();
+    let parent_path = index.parent_path(entry).to_string();
+    let full_path = index.full_path(entry);
+    let (kind_label, _) = classify_kind(&name, entry.is_dir());
+    let (size, modified_secs) =
+        if entry.size == 0 && entry.modified_secs == 0 && !entry.is_dir() {
+            if let Ok(m) = std::fs::symlink_metadata(&full_path) {
+                (m.len(), crate::fs_ops::system_time_to_secs(m.modified().ok()))
+            } else {
+                (0, 0)
+            }
+        } else {
+            (entry.size, entry.modified_secs)
+        };
+    SearchHit {
+        name,
+        parent_path,
+        full_path,
+        is_dir: entry.is_dir(),
+        is_hidden: entry.is_hidden(),
+        size,
+        modified_secs,
+        kind_label,
+        rank,
+        snippet,
+    }
 }
 
 #[cfg(test)]
@@ -496,6 +921,7 @@ mod tests {
                 type_filter: SearchTypeFilter::All,
                 scope_dir: None,
                 max_results: 100,
+                content_mode: false,
             },
         );
         let names: Vec<&str> = resp.hits.iter().map(|h| h.name.as_str()).collect();
@@ -524,6 +950,7 @@ mod tests {
                 type_filter: SearchTypeFilter::All,
                 scope_dir: None,
                 max_results: 100,
+                content_mode: false,
             },
         );
         let names: Vec<&str> = resp.hits.iter().map(|h| h.name.as_str()).collect();
@@ -541,6 +968,7 @@ mod tests {
                 type_filter: SearchTypeFilter::All,
                 scope_dir: None,
                 max_results: 100,
+                content_mode: false,
             },
         );
         assert_eq!(resp.hits.len(), 1);
@@ -554,6 +982,7 @@ mod tests {
                 type_filter: SearchTypeFilter::All,
                 scope_dir: None,
                 max_results: 100,
+                content_mode: false,
             },
         );
         assert_eq!(glob_resp.hits.len(), 1);
@@ -571,6 +1000,7 @@ mod tests {
                 type_filter: SearchTypeFilter::All,
                 scope_dir: None,
                 max_results: 100,
+                content_mode: false,
             },
             None,
             None,
@@ -583,6 +1013,7 @@ mod tests {
                 type_filter: SearchTypeFilter::All,
                 scope_dir: None,
                 max_results: 100,
+                content_mode: false,
             },
             Some(&cands),
             None,
@@ -595,6 +1026,7 @@ mod tests {
                 type_filter: SearchTypeFilter::All,
                 scope_dir: None,
                 max_results: 100,
+                content_mode: false,
             },
         );
         let n1: Vec<&str> = narrow.hits.iter().map(|h| h.name.as_str()).collect();
@@ -618,9 +1050,77 @@ mod tests {
                 type_filter: SearchTypeFilter::All,
                 scope_dir: Some(PathBuf::from("/Users/test/Documents")),
                 max_results: 20,
+                content_mode: false,
             },
         );
         let names: Vec<&str> = resp.hits.iter().map(|h| h.name.as_str()).collect();
         assert_eq!(names, vec!["inside.txt"]);
+    }
+
+    #[test]
+    fn structured_filters_and_content_grep_work() {
+        let dir = std::env::temp_dir().join(format!("vektor_search_flt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = dir.join("big.mp4");
+        let code = dir.join("notes.rs");
+        std::fs::write(&big, b"fake video header").unwrap();
+        std::fs::write(&code, "fn main() {\n    // TODO: fix fast search\n}\n").unwrap();
+
+        let mut idx = FileIndex::default();
+        let pid = idx.intern_parent(&dir.to_string_lossy());
+        let now = crate::fs_ops::system_time_to_secs(Some(std::time::SystemTime::now()));
+        idx.add_entry("big.mp4", pid, 0, 12_000_000, now);
+        idx.add_entry("notes.rs", pid, 0, 48, now);
+
+        let ext_size = execute_search(
+            &idx,
+            &SearchQuery {
+                raw: String::from("ext:mp4 size:>5mb"),
+                include_hidden: true,
+                type_filter: SearchTypeFilter::All,
+                scope_dir: None,
+                max_results: 20,
+                content_mode: false,
+            },
+        );
+        assert_eq!(ext_size.hits.len(), 1);
+        assert_eq!(ext_size.hits[0].name, "big.mp4");
+
+        let content_hits = execute_search(
+            &idx,
+            &SearchQuery {
+                raw: String::from("ext:rs in:\"TODO: fix\""),
+                include_hidden: true,
+                type_filter: SearchTypeFilter::All,
+                scope_dir: None,
+                max_results: 20,
+                content_mode: false,
+            },
+        );
+        assert_eq!(content_hits.hits.len(), 1);
+        assert_eq!(content_hits.hits[0].name, "notes.rs");
+        assert!(
+            content_hits.hits[0]
+                .snippet
+                .as_deref()
+                .is_some_and(|s| s.contains("TODO: fix"))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_ascii_content_grep_handles_expanding_case_offsets() {
+        let dir = std::env::temp_dir().join(format!("vektor_grep_utf8_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sample = dir.join("case.txt");
+        // Turkish capital I-dot expands in UTF-8 byte length under to_lowercase().
+        std::fs::write(&sample, "İİİİİİ\nПривет мир\n").unwrap();
+
+        let snip = find_content_snippet(&sample, "ПРИВЕТ", false);
+        assert!(snip.as_deref().is_some_and(|s| s.contains("привет")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

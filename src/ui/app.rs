@@ -1,27 +1,31 @@
+use crate::archive;
 use crate::dnd::{self, AppChoice};
 use crate::drives::{self, DriveInfo, StandardFolder, format_bytes_localized, localized_folder_name};
 use crate::fs_ops::{
-    self, ClipboardOp, FileClipboard, FileItem, ItemProperties, format_timestamp,
+    self, BatchCaseMode, BatchRenameOptions, ClipboardOp, FileClipboard, FileItem,
+    ItemProperties, format_timestamp,
 };
 use crate::indexer::IndexManager;
-use crate::jobs::{self, JobKind, JobManager, PendingDirRead, PendingProperties};
+use crate::jobs::{
+    self, JobKind, JobManager, PendingDirRead, PendingFolderSizes, PendingProperties,
+};
 use crate::media;
 use crate::os_icons::OsIconCache;
 use crate::pdf::{PdfBookData, PdfViewMode};
 use crate::preview::{PreviewData, PreviewManager, PreviewMeta};
 use crate::search::{self, SearchQuery, SearchResponse, SearchTypeFilter};
 use crate::settings::{
-    AppSettings, AutoUpdateMode, Language, RowDensity, SearchScope, SortField, StartView,
-    ThemeMode, ViewMode,
+    AccentPreset, AppSettings, AutoUpdateMode, Language, RowDensity, SearchScope, SortField,
+    StartView, ThemeMode, ViewMode,
 };
 use crate::ui::icons;
-use crate::ui::theme::{Palette, apply_theme};
+use crate::ui::theme::{Palette, apply_theme, resolve_accent_color};
 use crate::updater::{CURRENT_VERSION, UpdateManager, UpdateStatus};
 use egui::{
     Align, Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, Key, Layout,
     RichText, ScrollArea, Sense, Stroke, TextEdit, Vec2,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -31,6 +35,11 @@ use std::time::{Duration, Instant};
 pub enum Location {
     Home,
     Folder(PathBuf),
+    Archive { archive: PathBuf, inner: String },
+}
+
+fn archive_virtual_key(archive: &Path, inner: &str) -> PathBuf {
+    PathBuf::from(format!("vektor-arc://{}#{}", archive.to_string_lossy(), inner))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +55,8 @@ struct PaneState {
     items: Vec<FileItem>,
     selected: HashSet<PathBuf>,
     selection_anchor: Option<PathBuf>,
+    folder_sizes: HashMap<PathBuf, u64>,
+    folder_size_max: u64,
     last_dir_error: Option<String>,
     pending_read: Option<PendingDirRead>,
     is_loading: bool,
@@ -60,6 +71,8 @@ impl PaneState {
             items: Vec::new(),
             selected: HashSet::new(),
             selection_anchor: None,
+            folder_sizes: HashMap::new(),
+            folder_size_max: 0,
             last_dir_error: None,
             pending_read: None,
             is_loading: false,
@@ -82,6 +95,8 @@ impl PaneState {
             } else {
                 self.items.clear();
             }
+            self.folder_sizes.clear();
+            self.folder_size_max = 0;
         }
         self.selected.clear();
         self.selection_anchor = None;
@@ -97,6 +112,8 @@ impl PaneState {
             } else {
                 self.items.clear();
             }
+            self.folder_sizes.clear();
+            self.folder_size_max = 0;
             self.selected.clear();
             self.selection_anchor = None;
             reload_pane_dir(self, settings);
@@ -115,6 +132,8 @@ impl PaneState {
             } else {
                 self.items.clear();
             }
+            self.folder_sizes.clear();
+            self.folder_size_max = 0;
             self.selected.clear();
             self.selection_anchor = None;
             reload_pane_dir(self, settings);
@@ -134,6 +153,18 @@ impl PaneState {
                 }
             }
             Location::Folder(p) => localized_folder_name(p, is_ru),
+            Location::Archive { archive, inner } => {
+                let arc_name = archive
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| archive.to_string_lossy().to_string());
+                if inner.is_empty() {
+                    arc_name
+                } else {
+                    let sub = inner.rsplit('/').next().unwrap_or(inner.as_str());
+                    format!("{arc_name}/{sub}")
+                }
+            }
         }
     }
 }
@@ -157,6 +188,7 @@ struct TabState {
     active_pane: ActivePane,
     search_query: String,
     search_type: SearchTypeFilter,
+    search_content_mode: bool,
     search_response: Option<SearchResponse>,
     search_selected: Option<PathBuf>,
     search_multi: HashSet<PathBuf>,
@@ -168,6 +200,7 @@ struct TabState {
     cached_candidates_raw: String,
     cached_candidates_filter_key: String,
     cached_candidates: Arc<Vec<usize>>,
+    cached_content_mode: bool,
 }
 
 impl TabState {
@@ -178,6 +211,7 @@ impl TabState {
             active_pane: ActivePane::Left,
             search_query: String::new(),
             search_type: SearchTypeFilter::All,
+            search_content_mode: false,
             search_response: None,
             search_selected: None,
             search_multi: HashSet::new(),
@@ -189,6 +223,7 @@ impl TabState {
             cached_candidates_raw: String::new(),
             cached_candidates_filter_key: String::new(),
             cached_candidates: Arc::new(Vec::new()),
+            cached_content_mode: false,
         }
     }
 
@@ -256,6 +291,7 @@ struct InternalDrag {
 #[derive(Debug, Clone)]
 enum ItemContextAction {
     Open { path: PathBuf, is_dir: bool },
+    OpenSystem(PathBuf),
     OpenWithApp { path: PathBuf, target: String },
     OpenWithPicker(PathBuf),
     OpenNewTab(PathBuf),
@@ -263,8 +299,12 @@ enum ItemContextAction {
     TogglePin(PathBuf),
     CopyOrCut { op: ClipboardOp, path: PathBuf },
     Duplicate(PathBuf),
+    CompressZip(PathBuf),
+    ExtractArchive { archive: PathBuf, to_subdir: bool },
+    ExtractArchiveEntry { archive: PathBuf, inner: String },
     CopyPaths(PathBuf),
     Rename { target: PathBuf, name: String },
+    BatchRename(PathBuf),
     OpenTerminal(PathBuf),
     Delete { path: PathBuf, permanent: bool },
     Properties(PathBuf),
@@ -276,6 +316,7 @@ enum ModalState {
     NewFolder { parent: PathBuf, name: String },
     NewFile { parent: PathBuf, name: String },
     Rename { target: PathBuf, new_name: String },
+    BatchRename { targets: Vec<PathBuf>, opts: BatchRenameOptions },
     OpenWith { target: PathBuf, cmd: String },
     ConfirmDelete { paths: Vec<PathBuf>, permanent: bool },
     Properties(ItemProperties),
@@ -291,7 +332,8 @@ pub struct VektorApp {
     updater: UpdateManager,
     update_status: UpdateStatus,
     pending_props: Option<PendingProperties>,
-    rename_undo_stack: Vec<(PathBuf, PathBuf)>,
+    pending_folder_sizes: Option<PendingFolderSizes>,
+    rename_undo_stack: Vec<Vec<(PathBuf, PathBuf)>>,
     watcher_warn_shown: bool,
     tabs: Vec<TabState>,
     active_tab: usize,
@@ -299,6 +341,9 @@ pub struct VektorApp {
     standard_folders: Vec<StandardFolder>,
     last_drive_refresh: Instant,
     clipboard: Option<FileClipboard>,
+    clipboard_os_snapshot: Vec<PathBuf>,
+    os_clipboard_has_files: bool,
+    was_window_focused: bool,
     editing_address: bool,
     address_input: String,
     focus_search_next: bool,
@@ -316,13 +361,14 @@ pub struct VektorApp {
     pane_drop_zones: [Option<(ActivePane, egui::Rect, PathBuf)>; 2],
     open_with_cache: Option<(PathBuf, Vec<AppChoice>)>,
     pending_open_with_picker: Option<PathBuf>,
+    archive_temp_dir: PathBuf,
 }
 
 impl VektorApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<PathBuf>) -> Self {
         configure_fonts(&cc.egui_ctx);
         let settings = AppSettings::load();
-        apply_theme(&cc.egui_ctx, settings.theme);
+        apply_theme(&cc.egui_ctx, settings.theme, settings.accent);
 
         let mut initial_select: Option<PathBuf> = None;
         let start_loc = if let Some(raw_p) = initial_path {
@@ -376,11 +422,19 @@ impl VektorApp {
         let address_input = match &first_tab.left.location {
             Location::Home => String::new(),
             Location::Folder(p) => p.to_string_lossy().to_string(),
+            Location::Archive { archive, inner } => {
+                if inner.is_empty() {
+                    archive.to_string_lossy().to_string()
+                } else {
+                    format!("{}::{inner}", archive.to_string_lossy())
+                }
+            }
         };
 
         let updater = UpdateManager::new();
         updater.maybe_schedule_startup_check(settings.auto_update, settings.last_update_check_secs);
         let update_status = updater.status();
+        let initial_os_clip = dnd::get_clipboard_files();
 
         Self {
             settings,
@@ -391,6 +445,7 @@ impl VektorApp {
             updater,
             update_status,
             pending_props: None,
+            pending_folder_sizes: None,
             rename_undo_stack: Vec::new(),
             watcher_warn_shown: false,
             tabs: vec![first_tab],
@@ -399,6 +454,9 @@ impl VektorApp {
             standard_folders: drives::standard_folders(),
             last_drive_refresh: Instant::now(),
             clipboard: None,
+            clipboard_os_snapshot: Vec::new(),
+            os_clipboard_has_files: !initial_os_clip.is_empty(),
+            was_window_focused: true,
             editing_address: false,
             address_input,
             focus_search_next: false,
@@ -416,6 +474,9 @@ impl VektorApp {
             pane_drop_zones: [None, None],
             open_with_cache: None,
             pending_open_with_picker: None,
+            archive_temp_dir: crate::settings::app_data_dir()
+                .join("tmp")
+                .join(format!("arc_{}", std::process::id())),
         }
     }
 
@@ -455,7 +516,20 @@ impl VektorApp {
         self.address_input = match &self.tabs[self.active_tab].active().location {
             Location::Home => String::new(),
             Location::Folder(p) => p.to_string_lossy().to_string(),
+            Location::Archive { archive, inner } => {
+                if inner.is_empty() {
+                    archive.to_string_lossy().to_string()
+                } else {
+                    format!("{}::{inner}", archive.to_string_lossy())
+                }
+            }
         };
+    }
+
+    fn begin_address_edit(&mut self) {
+        self.sync_address_from_active();
+        self.editing_address = true;
+        self.focus_address_next = true;
     }
 
     fn navigate_to(&mut self, loc: Location) {
@@ -533,6 +607,24 @@ impl VektorApp {
                 Some(parent) => Some(Location::Folder(parent.to_path_buf())),
                 None => Some(Location::Home),
             },
+            Location::Archive { archive, inner } => {
+                if let Some((parent_inner, _)) = inner.rsplit_once('/') {
+                    Some(Location::Archive {
+                        archive: archive.clone(),
+                        inner: parent_inner.to_string(),
+                    })
+                } else if !inner.is_empty() {
+                    Some(Location::Archive {
+                        archive: archive.clone(),
+                        inner: String::new(),
+                    })
+                } else {
+                    match archive.parent() {
+                        Some(p) => Some(Location::Folder(p.to_path_buf())),
+                        None => Some(Location::Home),
+                    }
+                }
+            }
         };
         if let Some(loc) = next {
             self.navigate_to(loc);
@@ -645,8 +737,52 @@ impl VektorApp {
     fn active_folder_path(&self) -> Option<PathBuf> {
         match &self.tabs[self.active_tab].active().location {
             Location::Folder(p) => Some(p.clone()),
-            Location::Home => None,
+            Location::Home | Location::Archive { .. } => None,
         }
+    }
+
+    fn is_in_archive(&self) -> bool {
+        matches!(
+            self.tabs[self.active_tab].active().location,
+            Location::Archive { .. }
+        )
+    }
+
+    fn has_paste_available(&self) -> bool {
+        self.clipboard.is_some() || self.os_clipboard_has_files
+    }
+
+    fn refresh_os_clipboard_flag(&mut self) {
+        self.os_clipboard_has_files = !dnd::get_clipboard_files().is_empty();
+    }
+
+    fn start_folder_size_scan(&mut self) {
+        let Some(dir) = self.active_folder_path() else {
+            return;
+        };
+        if let Some(ref prev) = self.pending_folder_sizes {
+            prev.cancel.store(true, Ordering::Relaxed);
+        }
+        let subdirs: Vec<PathBuf> = self.tabs[self.active_tab]
+            .active()
+            .items
+            .iter()
+            .filter(|it| it.is_dir)
+            .map(|it| it.path.clone())
+            .collect();
+        if subdirs.is_empty() {
+            let max_file = self.tabs[self.active_tab]
+                .active()
+                .items
+                .iter()
+                .map(|it| it.size)
+                .max()
+                .unwrap_or(0);
+            self.tabs[self.active_tab].active_mut().folder_size_max = max_file;
+            self.pending_folder_sizes = None;
+            return;
+        }
+        self.pending_folder_sizes = Some(jobs::spawn_calculate_folder_sizes(dir, subdirs));
     }
 
     fn active_selected_paths(&self) -> Vec<PathBuf> {
@@ -711,11 +847,20 @@ impl VektorApp {
     }
 
     fn copy_selected(&mut self, op: ClipboardOp) {
+        if self.is_in_archive() && self.tabs[self.active_tab].search_query.trim().is_empty() {
+            return;
+        }
         let paths = self.active_selected_paths();
         if paths.is_empty() {
             return;
         }
         let count = paths.len();
+        if dnd::set_clipboard_files(&paths) {
+            self.clipboard_os_snapshot = paths.clone();
+            self.os_clipboard_has_files = true;
+        } else {
+            self.clipboard_os_snapshot.clear();
+        }
         self.clipboard = Some(FileClipboard { op, paths });
         let msg = match (op, self.is_ru()) {
             (ClipboardOp::Copy, true) => format!("Скопировано объектов: {count}"),
@@ -730,13 +875,31 @@ impl VektorApp {
         let Some(dest) = self.active_folder_path() else {
             return;
         };
-        let Some(clip) = self.clipboard.clone() else {
+        let os_files = dnd::get_clipboard_files();
+        self.os_clipboard_has_files = !os_files.is_empty();
+
+        let clip = if !os_files.is_empty() {
+            if let Some(ref internal) = self.clipboard
+                && self.clipboard_os_snapshot == os_files
+            {
+                internal.clone()
+            } else {
+                FileClipboard {
+                    op: ClipboardOp::Copy,
+                    paths: os_files,
+                }
+            }
+        } else if let Some(internal) = self.clipboard.clone() {
+            internal
+        } else {
             return;
         };
+
         let is_cut = clip.op == ClipboardOp::Cut;
         self.job_mgr.spawn_paste(clip, dest);
         if is_cut {
             self.clipboard = None;
+            self.clipboard_os_snapshot.clear();
         }
     }
 
@@ -745,25 +908,42 @@ impl VektorApp {
     }
 
     fn undo_last_rename(&mut self) {
-        let Some((current_path, original_path)) = self.rename_undo_stack.pop() else {
+        let Some(batch) = self.rename_undo_stack.pop() else {
             return;
         };
-        match fs_ops::undo_rename(&current_path, &original_path) {
-            Ok(restored) => {
-                self.refresh_all_folder_tabs();
-                let pane = self.tabs[self.active_tab].active_mut();
-                pane.selected.clear();
-                pane.selected.insert(restored.clone());
-                if self.preview.open {
-                    self.preview.request_for(restored);
+        let mut restored_paths = Vec::with_capacity(batch.len());
+        let mut undone_reversed = Vec::with_capacity(batch.len());
+        let mut err_msg = None;
+        for (current_path, original_path) in batch.into_iter().rev() {
+            match fs_ops::undo_rename(&current_path, &original_path) {
+                Ok(restored) => {
+                    undone_reversed.push((current_path, original_path));
+                    restored_paths.push(restored);
                 }
-                self.set_notice(
-                    self.t("Переименование отменено", "Rename undone"),
-                    false,
-                );
+                Err(e) => {
+                    err_msg = Some(e);
+                    break;
+                }
             }
-            Err(e) => self.set_notice(e, true),
         }
+        if let Some(e) = err_msg {
+            // Roll back partial undo on conflict so undo stack stays consistent.
+            for (prev_cur, prev_orig) in undone_reversed.into_iter().rev() {
+                let _ = fs_ops::undo_rename(&prev_orig, &prev_cur);
+            }
+            self.set_notice(e, true);
+            return;
+        }
+        self.refresh_all_folder_tabs();
+        if let Some(first) = restored_paths.first().cloned() {
+            let pane = self.tabs[self.active_tab].active_mut();
+            pane.selected = restored_paths.into_iter().collect();
+            pane.selection_anchor = Some(first.clone());
+            if self.preview.open {
+                self.preview.request_for(first);
+            }
+        }
+        self.set_notice(self.t("Переименование отменено", "Rename undone"), false);
     }
 
     fn move_selection_by(&mut self, delta: isize) {
@@ -850,6 +1030,7 @@ impl VektorApp {
                     tab.cached_candidates_raw = finished.raw_query;
                     tab.cached_candidates_filter_key = finished.base_filter_key;
                     tab.cached_candidates = Arc::new(new_cands);
+                    tab.cached_content_mode = tab.search_content_mode;
                 }
             }
         }
@@ -876,6 +1057,43 @@ impl VektorApp {
             UpdateStatus::Checking | UpdateStatus::Downloading { .. }
         ) {
             any_pending = true;
+        }
+
+        if let Some(ref pfs) = self.pending_folder_sizes {
+            if let Ok(map) = pfs.sizes.try_lock() {
+                let target_dir = pfs.dir.clone();
+                let pane = self.tabs[self.active_tab].active_mut();
+                if matches!(&pane.location, Location::Folder(d) if d == &target_dir) {
+                    let mut changed = false;
+                    for (sub, sz) in map.iter() {
+                        if pane.folder_sizes.insert(sub.clone(), *sz) != Some(*sz) {
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        let mut max_b = 0u64;
+                        for it in &mut pane.items {
+                            if it.is_dir
+                                && let Some(&dsz) = pane.folder_sizes.get(&it.path)
+                            {
+                                it.size = dsz;
+                            }
+                            if it.size > max_b {
+                                max_b = it.size;
+                            }
+                        }
+                        pane.folder_size_max = max_b;
+                    }
+                }
+            }
+            if pfs.done.load(Ordering::Acquire) {
+                self.pending_folder_sizes = None;
+                if self.settings.sort_by == SortField::Size {
+                    self.resort_all_folder_tabs();
+                }
+            } else {
+                any_pending = true;
+            }
         }
 
         let mut finished_props = None;
@@ -949,6 +1167,10 @@ impl VektorApp {
                         (JobKind::Trash, false) => "Moved to trash",
                         (JobKind::Delete, true) => "Удалено",
                         (JobKind::Delete, false) => "Deleted",
+                        (JobKind::Compress, true) => "Сжато",
+                        (JobKind::Compress, false) => "Compressed",
+                        (JobKind::Extract, true) => "Распаковано",
+                        (JobKind::Extract, false) => "Extracted",
                     };
                     self.set_notice(format!("{verb}: {}", job.label), false);
                 }
@@ -1035,6 +1257,7 @@ impl VektorApp {
             SearchScope::AllIndexed => None,
             SearchScope::CurrentFolder => match &tab.active().location {
                 Location::Folder(p) => Some(p.clone()),
+                Location::Archive { archive, .. } => archive.parent().map(Path::to_path_buf),
                 Location::Home => None,
             },
         };
@@ -1045,11 +1268,12 @@ impl VektorApp {
         };
 
         let base_filter_key = format!(
-            "{}|{}|{:?}|{:?}",
+            "{}|{}|{:?}|{:?}|{}",
             include_hidden,
             current_gen,
             tab.search_type,
-            scope_dir.as_ref().map(|p| p.to_string_lossy().to_string())
+            scope_dir.as_ref().map(|p| p.to_string_lossy().to_string()),
+            tab.search_content_mode,
         );
         let key = format!("{trimmed}|{base_filter_key}");
 
@@ -1068,8 +1292,10 @@ impl VektorApp {
 
         let can_narrow = base_filter_key == tab.cached_candidates_filter_key
             && !tab.cached_candidates.is_empty()
-            && !trimmed.contains(['*', '?', '^'])
-            && !tab.cached_candidates_raw.contains(['*', '?', '^'])
+            && !tab.search_content_mode
+            && !tab.cached_content_mode
+            && !trimmed.contains(['*', '?', '^', ':'])
+            && !tab.cached_candidates_raw.contains(['*', '?', '^', ':'])
             && trimmed
                 .to_lowercase()
                 .contains(&tab.cached_candidates_raw.to_lowercase());
@@ -1085,6 +1311,7 @@ impl VektorApp {
             type_filter: tab.search_type,
             scope_dir,
             max_results: 500,
+            content_mode: tab.search_content_mode,
         };
 
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1199,8 +1426,7 @@ impl VektorApp {
             self.focus_search_next = true;
         }
         if cmd_l {
-            self.editing_address = true;
-            self.focus_address_next = true;
+            self.begin_address_edit();
         }
         if cmd_t {
             self.open_new_tab(Location::Home);
@@ -1259,7 +1485,7 @@ impl VektorApp {
                 name: String::from(self.t("Новая папка", "New Folder")),
             });
         }
-        if f2 {
+        if f2 && (!self.is_in_archive() || search_active) {
             let sel = self.active_selected_paths();
             if sel.len() == 1 {
                 let target = sel[0].clone();
@@ -1268,6 +1494,11 @@ impl VektorApp {
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_default();
                 self.open_modal(ModalState::Rename { target, new_name });
+            } else if sel.len() > 1 {
+                self.open_modal(ModalState::BatchRename {
+                    targets: sel,
+                    opts: BatchRenameOptions::default(),
+                });
             }
         }
         if space_preview {
@@ -1291,8 +1522,32 @@ impl VektorApp {
             let sel = self.active_selected_paths();
             if sel.len() == 1 {
                 let target = sel[0].clone();
-                if target.is_dir() {
+                if !search_active
+                    && let Location::Archive { ref archive, .. } =
+                        self.tabs[self.active_tab].active().location
+                {
+                    let arc = archive.clone();
+                    let inner = target.to_string_lossy().to_string();
+                    let is_dir = self.tabs[self.active_tab]
+                        .active()
+                        .items
+                        .iter()
+                        .any(|it| it.path == target && it.is_dir);
+                    if is_dir {
+                        self.navigate_to(Location::Archive {
+                            archive: arc,
+                            inner,
+                        });
+                    } else {
+                        self.open_archive_entry(&arc, &inner);
+                    }
+                } else if target.is_dir() {
                     self.navigate_to(Location::Folder(target));
+                } else if archive::is_browsable_archive(&target) {
+                    self.navigate_to(Location::Archive {
+                        archive: target,
+                        inner: String::new(),
+                    });
                 } else if let Err(e) = fs_ops::open_with_system(&target) {
                     self.set_notice(e, true);
                 }
@@ -1321,7 +1576,7 @@ impl VektorApp {
         if backspace && !search_active {
             self.go_up();
         }
-        if del_shift {
+        if del_shift && (!self.is_in_archive() || search_active) {
             let sel = self.active_selected_paths();
             if !sel.is_empty() {
                 self.modal = ModalState::ConfirmDelete {
@@ -1329,7 +1584,7 @@ impl VektorApp {
                     permanent: true,
                 };
             }
-        } else if del_only {
+        } else if del_only && (!self.is_in_archive() || search_active) {
             let sel = self.active_selected_paths();
             if !sel.is_empty() {
                 self.modal = ModalState::ConfirmDelete {
@@ -1343,6 +1598,7 @@ impl VektorApp {
 
 impl eframe::App for VektorApp {
     fn on_exit(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.archive_temp_dir);
         if self.settings.auto_update == AutoUpdateMode::Auto {
             let _ = self.updater.apply_ready_update(false);
         }
@@ -1352,11 +1608,16 @@ impl eframe::App for VektorApp {
         let ctx = ui.ctx().clone();
         self.drop_hover_dir = None;
         self.pane_drop_zones = [None, None];
+        let focused_now = ctx.input(|i| i.focused);
+        if focused_now && !self.was_window_focused {
+            self.refresh_os_clipboard_flag();
+        }
+        self.was_window_focused = focused_now;
         if !self.fonts_configured {
             configure_fonts(&ctx);
             self.fonts_configured = true;
         }
-        let palette = apply_theme(&ctx, self.settings.theme);
+        let palette = apply_theme(&ctx, self.settings.theme, self.settings.accent);
 
         if self.last_drive_refresh.elapsed() >= Duration::from_secs(5) {
             self.drives = drives::list_drives();
@@ -1469,7 +1730,15 @@ impl VektorApp {
                     let mut trigger_download = false;
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let settings_lbl = self.t("Настройки", "Settings");
-                        if ui.button(settings_lbl).clicked() {
+                        if toolbar_chip(
+                            ui,
+                            p,
+                            matches!(self.modal, ModalState::Settings),
+                            settings_lbl,
+                            icons::draw_gear_icon,
+                        )
+                        .clicked()
+                        {
                             self.modal = ModalState::Settings;
                         }
                         match &self.update_status {
@@ -1557,8 +1826,8 @@ impl VektorApp {
                     }
 
                     let total_avail = ui.available_width();
-                    let search_area_w = (total_avail * 0.36).clamp(240.0, 420.0);
-                    let addr_w = (total_avail - search_area_w - 16.0).max(180.0);
+                    let search_area_w = (total_avail * 0.44).clamp(360.0, 520.0);
+                    let addr_w = (total_avail - search_area_w - 16.0).max(160.0);
 
                     ui.allocate_ui_with_layout(
                         Vec2::new(addr_w, 24.0),
@@ -1570,16 +1839,16 @@ impl VektorApp {
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let scope_lbl = match (self.settings.search_scope, self.is_ru()) {
-                            (SearchScope::AllIndexed, true) => "Везде",
-                            (SearchScope::AllIndexed, false) => "All",
-                            (SearchScope::CurrentFolder, true) => "В папке",
-                            (SearchScope::CurrentFolder, false) => "Folder",
+                            (SearchScope::AllIndexed, true) => "Все диски",
+                            (SearchScope::AllIndexed, false) => "All drives",
+                            (SearchScope::CurrentFolder, true) => "Эта папка",
+                            (SearchScope::CurrentFolder, false) => "This folder",
                         };
                         if ui
                             .button(scope_lbl)
                             .on_hover_text(self.t(
-                                "Область поиска: все диски или текущая папка",
-                                "Search scope: all indexed drives or current folder",
+                                "Где искать: все диски или текущая папка",
+                                "Where to search: all indexed drives or current folder",
                             ))
                             .clicked()
                         {
@@ -1591,15 +1860,43 @@ impl VektorApp {
                             self.tabs[self.active_tab].last_search_key.clear();
                         }
 
-                        let type_lbl = match (self.tabs[self.active_tab].search_type, self.is_ru()) {
-                            (SearchTypeFilter::All, true) => "Все",
-                            (SearchTypeFilter::All, false) => "All",
-                            (SearchTypeFilter::FilesOnly, true) => "Файлы",
-                            (SearchTypeFilter::FilesOnly, false) => "Files",
-                            (SearchTypeFilter::FoldersOnly, true) => "Папки",
-                            (SearchTypeFilter::FoldersOnly, false) => "Dirs",
+                        let content_lbl = if self.is_ru() {
+                            "Внутри файлов"
+                        } else {
+                            "Inside files"
                         };
-                        if ui.button(type_lbl).clicked() {
+                        if ui
+                            .selectable_label(
+                                self.tabs[self.active_tab].search_content_mode,
+                                content_lbl,
+                            )
+                            .on_hover_text(self.t(
+                                "Искать текст внутри файлов (или используйте in:\"фраза\")",
+                                "Search inside file contents (or use in:\"phrase\")",
+                            ))
+                            .clicked()
+                        {
+                            let tab = &mut self.tabs[self.active_tab];
+                            tab.search_content_mode = !tab.search_content_mode;
+                            tab.last_search_key.clear();
+                        }
+
+                        let type_lbl = match (self.tabs[self.active_tab].search_type, self.is_ru()) {
+                            (SearchTypeFilter::All, true) => "Тип: Все",
+                            (SearchTypeFilter::All, false) => "Type: All",
+                            (SearchTypeFilter::FilesOnly, true) => "Только файлы",
+                            (SearchTypeFilter::FilesOnly, false) => "Files only",
+                            (SearchTypeFilter::FoldersOnly, true) => "Только папки",
+                            (SearchTypeFilter::FoldersOnly, false) => "Dirs only",
+                        };
+                        if ui
+                            .button(type_lbl)
+                            .on_hover_text(self.t(
+                                "Фильтр по типу: все, только файлы или только папки",
+                                "Filter by kind: all, files only, or folders only",
+                            ))
+                            .clicked()
+                        {
                             let tab = &mut self.tabs[self.active_tab];
                             tab.search_type = match tab.search_type {
                                 SearchTypeFilter::All => SearchTypeFilter::FilesOnly,
@@ -1616,13 +1913,15 @@ impl VektorApp {
                             tab.search_query.clear();
                             tab.search_response = None;
                             tab.search_selected = None;
+                            tab.search_multi.clear();
+                            tab.search_anchor = None;
                             tab.last_search_key.clear();
                         }
 
                         let hint = self.t("Поиск...", "Search...");
                         let tip = self.t(
-                            "Поиск по имени (Ctrl/Cmd+F). ^имя — строгое начало, *.ext — маска",
-                            "Search by name (Ctrl/Cmd+F). ^name = starts with, *.ext = wildcard",
+                            "Поиск (Ctrl/Cmd+F). ^начало, *.ext, ext:rs,md, size:>10mb, modified:7d, is:file, in:\"текст\"",
+                            "Search (Ctrl/Cmd+F). ^prefix, *.ext, ext:rs,md, size:>10mb, modified:7d, is:file, in:\"text\"",
                         );
                         let search_w = ui.available_width().max(130.0);
                         let resp = ui
@@ -1646,7 +1945,7 @@ impl VektorApp {
                 );
             });
 
-        // 3. View & Actions bar (single clean non-wrapping row)
+        // 3. View & Actions bar (adaptive 1 or 2 rows, never overlapping)
         egui::Panel::top("action_bar")
             .frame(
                 egui::Frame::new()
@@ -1656,6 +1955,34 @@ impl VektorApp {
             .show(ui, |ui| {
                 let panel_rect = ui.max_rect();
                 let is_ru = self.is_ru();
+
+                let search_active = !self.tabs[self.active_tab].search_query.trim().is_empty();
+                let in_folder = self.active_folder_path().is_some();
+                let in_archive = self.is_in_archive();
+                let has_sel = !self.active_selected_paths().is_empty();
+                let has_clip = self.has_paste_available();
+                let has_context_actions =
+                    (!search_active && (in_folder || in_archive)) || (has_sel && (!in_archive || search_active)) || (!search_active && in_folder && has_clip);
+
+                let mut need_actions_w = if !search_active && (in_folder || in_archive) {
+                    300.0
+                } else {
+                    12.0
+                };
+                if (in_folder || search_active || in_archive)
+                    && has_sel
+                    && (!in_archive || search_active)
+                {
+                    need_actions_w += 250.0;
+                }
+                if !search_active && in_folder && has_clip {
+                    need_actions_w += 95.0;
+                }
+                let need_right_w = if in_folder { 395.0 } else { 205.0 };
+
+                let mut actions_inline = false;
+                let mut right_inline = false;
+
                 ui.horizontal(|ui| {
                     let mut changed_view_opts = false;
 
@@ -1695,16 +2022,26 @@ impl VektorApp {
                     ui.separator();
 
                     let is_list = self.settings.view_mode == ViewMode::List;
-                    if ui
-                        .selectable_label(is_list, if is_ru { "Список" } else { "List" })
-                        .clicked()
+                    if toolbar_chip(
+                        ui,
+                        p,
+                        is_list,
+                        if is_ru { "Список" } else { "List" },
+                        icons::draw_list_icon,
+                    )
+                    .clicked()
                     {
                         self.settings.view_mode = ViewMode::List;
                         self.save_settings();
                     }
-                    if ui
-                        .selectable_label(!is_list, if is_ru { "Плитка" } else { "Tiles" })
-                        .clicked()
+                    if toolbar_chip(
+                        ui,
+                        p,
+                        !is_list,
+                        if is_ru { "Плитка" } else { "Tiles" },
+                        icons::draw_tiles_icon,
+                    )
+                    .clicked()
                     {
                         self.settings.view_mode = ViewMode::Tiles;
                         self.save_settings();
@@ -1743,144 +2080,263 @@ impl VektorApp {
                             }
                         });
 
-                    let search_active = !self.tabs[self.active_tab].search_query.trim().is_empty();
-                    if self.active_folder_path().is_some() || search_active {
-                        let has_sel = !self.active_selected_paths().is_empty();
-                        let has_clip = self.clipboard.is_some();
-
-                        if !search_active
-                            && let Some(cur) = self.active_folder_path()
-                        {
-                            ui.separator();
-                            if ui
-                                .button(if is_ru { "+ Папка" } else { "+ Folder" })
-                                .clicked()
-                            {
-                                self.open_modal(ModalState::NewFolder {
-                                    parent: cur.clone(),
-                                    name: String::from(if is_ru {
-                                        "Новая папка"
-                                    } else {
-                                        "New Folder"
-                                    }),
-                                });
-                            }
-                            if ui
-                                .button(if is_ru { "+ Файл" } else { "+ File" })
-                                .clicked()
-                            {
-                                self.open_modal(ModalState::NewFile {
-                                    parent: cur.clone(),
-                                    name: String::from("new_file.txt"),
-                                });
-                            }
-                        } else if has_sel {
-                            ui.separator();
-                        }
-                        if has_sel {
-                            if ui.button(if is_ru { "Копировать" } else { "Copy" }).clicked() {
-                                self.copy_selected(ClipboardOp::Copy);
-                            }
-                            if ui.button(if is_ru { "Вырезать" } else { "Cut" }).clicked() {
-                                self.copy_selected(ClipboardOp::Cut);
-                            }
-                            if ui.button(if is_ru { "В корзину" } else { "Trash" }).clicked() {
-                                let paths = self.active_selected_paths();
-                                self.open_modal(ModalState::ConfirmDelete {
-                                    paths,
-                                    permanent: false,
-                                });
-                            }
-                        }
-                        if !search_active
-                            && self.active_folder_path().is_some()
-                            && has_clip
-                            && ui.button(if is_ru { "Вставить" } else { "Paste" }).clicked()
-                        {
-                            self.paste_into_active();
-                        }
+                    let avail = ui.available_width();
+                    actions_inline = has_context_actions && avail >= need_actions_w + need_right_w;
+                    if actions_inline {
+                        ui.separator();
+                        self.render_action_bar_context_buttons(ui, is_ru);
                     }
 
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let preview_active = self.preview.open;
-                        if ui
-                            .selectable_label(preview_active, if is_ru { "Превью" } else { "Preview" })
-                            .on_hover_text(if is_ru {
-                                "Быстрый просмотр (Пробел)"
-                            } else {
-                                "Quick Preview (Space)"
-                            })
-                            .clicked()
-                        {
-                            self.toggle_preview();
-                        }
+                    right_inline = ui.available_width() >= need_right_w;
+                    if right_inline {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            self.render_action_bar_right_toggles(ui, p, is_ru, true);
+                        });
+                    }
+                });
 
-                        let split_active = self.tabs[self.active_tab].right.is_some();
-                        if ui
-                            .selectable_label(
-                                split_active,
-                                if is_ru { "2 панели" } else { "Split" },
-                            )
-                            .on_hover_text(if is_ru {
-                                "Двухпанельный режим (Ctrl/Cmd+\\)"
-                            } else {
-                                "Split View (Ctrl/Cmd+\\)"
-                            })
-                            .clicked()
-                        {
-                            self.toggle_split_view();
+                if (has_context_actions && !actions_inline) || !right_inline {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if has_context_actions && !actions_inline {
+                            self.render_action_bar_context_buttons(ui, is_ru);
                         }
-
-                        if let Some(cur) = self.active_folder_path() {
-                            if ui.button(if is_ru { "Терминал" } else { "Terminal" }).clicked()
-                                && let Err(e) = fs_ops::open_in_terminal(&cur)
-                            {
-                                self.set_notice(e, true);
+                        if !right_inline {
+                            if has_context_actions && !actions_inline {
+                                ui.separator();
                             }
-                            let is_pinned = self.settings.pinned_folders.contains(&cur);
-                            let pin_tip = if is_pinned {
-                                if is_ru {
-                                    "Убрать из избранного"
-                                } else {
-                                    "Remove from pinned"
-                                }
-                            } else if is_ru {
-                                "Добавить в избранное"
-                            } else {
-                                "Pin folder"
-                            };
-                            let (star_btn_rect, star_resp) =
-                                ui.allocate_exact_size(Vec2::new(26.0, 22.0), Sense::click());
-                            if star_resp.hovered() || is_pinned {
-                                ui.painter().rect_filled(
-                                    star_btn_rect,
-                                    CornerRadius::same(4),
-                                    if star_resp.hovered() { p.card_hover } else { p.card_bg },
-                                );
-                            }
-                            let star_rect = egui::Rect::from_center_size(
-                                star_btn_rect.center(),
-                                Vec2::splat(15.0),
-                            );
-                            let star_col = if is_pinned {
-                                p.folder_fill
-                            } else {
-                                p.text_secondary
-                            };
-                            icons::draw_star_toggle(ui.painter(), star_rect, star_col, is_pinned);
-                            if star_resp.on_hover_text(pin_tip).clicked() {
-                                self.toggle_pin(&cur);
-                            }
+                            self.render_action_bar_right_toggles(ui, p, is_ru, false);
                         }
                     });
-                });
-                let y = panel_rect.bottom() + f32::from(pad_v);
+                }
+
+                let y = ui.min_rect().bottom() + f32::from(pad_v);
                 ui.painter().hline(
                     panel_rect.left() - 8.0..=panel_rect.right() + 8.0,
                     y,
                     Stroke::new(1.0, p.border),
                 );
             });
+    }
+
+    fn render_action_bar_context_buttons(&mut self, ui: &mut egui::Ui, is_ru: bool) {
+        let search_active = !self.tabs[self.active_tab].search_query.trim().is_empty();
+        let in_archive = self.is_in_archive();
+        if !(self.active_folder_path().is_some() || search_active || in_archive) {
+            return;
+        }
+        let has_sel = !self.active_selected_paths().is_empty();
+        let has_clip = self.has_paste_available();
+
+        if !search_active
+            && let Some(cur) = self.active_folder_path()
+        {
+            if ui
+                .button(if is_ru { "+ Папка" } else { "+ Folder" })
+                .clicked()
+            {
+                self.open_modal(ModalState::NewFolder {
+                    parent: cur.clone(),
+                    name: String::from(if is_ru {
+                        "Новая папка"
+                    } else {
+                        "New Folder"
+                    }),
+                });
+            }
+            if ui
+                .button(if is_ru { "+ Файл" } else { "+ File" })
+                .clicked()
+            {
+                self.open_modal(ModalState::NewFile {
+                    parent: cur.clone(),
+                    name: String::from("new_file.txt"),
+                });
+            }
+            let scanning_sizes = self
+                .pending_folder_sizes
+                .as_ref()
+                .is_some_and(|pfs| pfs.dir == cur);
+            let sizes_lbl = if scanning_sizes {
+                if is_ru { "Размеры..." } else { "Sizing..." }
+            } else if is_ru {
+                "Размеры папок"
+            } else {
+                "Folder sizes"
+            };
+            if ui
+                .selectable_label(scanning_sizes, sizes_lbl)
+                .on_hover_text(if is_ru {
+                    "Посчитать размер всех подпапок в фоне"
+                } else {
+                    "Calculate subfolder disk sizes in background"
+                })
+                .clicked()
+            {
+                self.start_folder_size_scan();
+            }
+        } else if !search_active
+            && let Location::Archive { ref archive, .. } =
+                self.tabs[self.active_tab].active().location.clone()
+        {
+            if ui
+                .button(if is_ru {
+                    "Распаковать архив"
+                } else {
+                    "Extract archive"
+                })
+                .clicked()
+            {
+                let dest = archive::default_extract_subdir(archive);
+                self.job_mgr.spawn_extract(archive.clone(), dest);
+            }
+            if ui
+                .button(if is_ru {
+                    "Открыть системно"
+                } else {
+                    "Open with OS"
+                })
+                .clicked()
+                && let Err(e) = fs_ops::open_with_system(archive)
+            {
+                self.set_notice(e, true);
+            }
+        }
+        if has_sel && (!in_archive || search_active) {
+            if ui.button(if is_ru { "Копировать" } else { "Copy" }).clicked() {
+                self.copy_selected(ClipboardOp::Copy);
+            }
+            if ui.button(if is_ru { "Вырезать" } else { "Cut" }).clicked() {
+                self.copy_selected(ClipboardOp::Cut);
+            }
+            if ui.button(if is_ru { "В корзину" } else { "Trash" }).clicked() {
+                let paths = self.active_selected_paths();
+                self.open_modal(ModalState::ConfirmDelete {
+                    paths,
+                    permanent: false,
+                });
+            }
+        }
+        if !search_active
+            && self.active_folder_path().is_some()
+            && has_clip
+            && ui.button(if is_ru { "Вставить" } else { "Paste" }).clicked()
+        {
+            self.paste_into_active();
+        }
+    }
+
+    fn render_action_bar_right_toggles(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        is_ru: bool,
+        rtl_order: bool,
+    ) {
+        #[derive(Clone, Copy)]
+        enum RightToggle {
+            Preview,
+            Split,
+            Terminal,
+            Pin,
+        }
+        let order: &[RightToggle] = if rtl_order {
+            &[
+                RightToggle::Preview,
+                RightToggle::Split,
+                RightToggle::Terminal,
+                RightToggle::Pin,
+            ]
+        } else {
+            &[
+                RightToggle::Pin,
+                RightToggle::Terminal,
+                RightToggle::Split,
+                RightToggle::Preview,
+            ]
+        };
+        let active_dir = self.active_folder_path();
+        for &item in order {
+            match item {
+                RightToggle::Preview => {
+                    let preview_active = self.preview.open;
+                    if toolbar_chip(
+                        ui,
+                        p,
+                        preview_active,
+                        if is_ru { "Превью" } else { "Preview" },
+                        icons::draw_preview_icon,
+                    )
+                    .on_hover_text(if is_ru {
+                        "Быстрый просмотр (Пробел)"
+                    } else {
+                        "Quick Preview (Space)"
+                    })
+                    .clicked()
+                    {
+                        self.toggle_preview();
+                    }
+                }
+                RightToggle::Split => {
+                    let split_active = self.tabs[self.active_tab].right.is_some();
+                    if toolbar_chip(
+                        ui,
+                        p,
+                        split_active,
+                        if is_ru { "2 панели" } else { "Split" },
+                        icons::draw_split_icon,
+                    )
+                    .on_hover_text(if is_ru {
+                        "Двухпанельный режим (Ctrl/Cmd+\\)"
+                    } else {
+                        "Split View (Ctrl/Cmd+\\)"
+                    })
+                    .clicked()
+                    {
+                        self.toggle_split_view();
+                    }
+                }
+                RightToggle::Terminal => {
+                    if let Some(cur) = active_dir.as_ref()
+                        && ui.button(if is_ru { "Терминал" } else { "Terminal" }).clicked()
+                        && let Err(e) = fs_ops::open_in_terminal(cur)
+                    {
+                        self.set_notice(e, true);
+                    }
+                }
+                RightToggle::Pin => {
+                    if let Some(cur) = active_dir.as_ref() {
+                        let is_pinned = self.settings.pinned_folders.contains(cur);
+                        let pin_lbl = if is_pinned {
+                            if is_ru { "В избранном" } else { "Pinned" }
+                        } else if is_ru {
+                            "В избранное"
+                        } else {
+                            "Pin"
+                        };
+                        let pin_tip = if is_pinned {
+                            if is_ru {
+                                "Убрать папку из избранного"
+                            } else {
+                                "Unpin folder from Favorites"
+                            }
+                        } else if is_ru {
+                            "Закрепить папку в избранном"
+                        } else {
+                            "Pin folder to Favorites"
+                        };
+                        if toolbar_chip(ui, p, is_pinned, pin_lbl, |painter, r, col| {
+                            icons::draw_star_toggle(painter, r, col, is_pinned);
+                        })
+                        .on_hover_text(pin_tip)
+                        .clicked()
+                        {
+                            self.toggle_pin(cur);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn render_address_bar(&mut self, ui: &mut egui::Ui, p: &Palette, width: f32) {
@@ -1892,6 +2348,15 @@ impl VektorApp {
             );
             if self.focus_address_next {
                 resp.request_focus();
+                if let Some(mut state) = TextEdit::load_state(ui.ctx(), resp.id) {
+                    let len = self.address_input.chars().count();
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        egui::text::CCursor::new(len),
+                    )));
+                    state.store(ui.ctx(), resp.id);
+                }
+                ui.ctx().request_repaint();
                 self.focus_address_next = false;
             }
             let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
@@ -1936,7 +2401,8 @@ impl VektorApp {
         let mut bread_drop: Option<PathBuf> = None;
 
         let mut nav_target: Option<Location> = None;
-        let box_rect = egui::Frame::new()
+        let mut start_edit = false;
+        egui::Frame::new()
             .fill(p.window_bg)
             .corner_radius(CornerRadius::same(4))
             .stroke(Stroke::new(1.0, p.border))
@@ -1948,7 +2414,7 @@ impl VektorApp {
                 let loc = self.tabs[self.active_tab].active().location.clone();
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
-                    if let Some(target) = render_breadcrumbs_tail(
+                    if let Some(hit) = render_breadcrumbs_tail(
                         ui,
                         p,
                         is_ru,
@@ -1960,10 +2426,18 @@ impl VektorApp {
                         hover_ptr,
                         &mut bread_drop,
                     ) {
-                        nav_target = Some(target);
+                        match hit {
+                            BreadcrumbClick::Navigate(target) => nav_target = Some(target),
+                            BreadcrumbClick::Current => start_edit = true,
+                        }
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let edit_tip = if is_ru {
+                            "Нажмите, чтобы скопировать или изменить путь (Ctrl/Cmd+L)"
+                        } else {
+                            "Click to copy or edit path (Ctrl/Cmd+L)"
+                        };
                         if ui
                             .add(
                                 egui::Button::new(
@@ -1973,15 +2447,21 @@ impl VektorApp {
                                 )
                                 .frame(false),
                             )
-                            .on_hover_text(if is_ru {
-                                "Ввести путь (Ctrl/Cmd+L)"
-                            } else {
-                                "Edit path (Ctrl/Cmd+L)"
-                            })
+                            .on_hover_text(edit_tip)
+                            .on_hover_cursor(egui::CursorIcon::Text)
                             .clicked()
                         {
-                            self.editing_address = true;
-                            self.focus_address_next = true;
+                            start_edit = true;
+                        }
+                        let free_w = ui.available_width().max(0.0);
+                        if free_w > 4.0
+                            && ui
+                                .allocate_response(Vec2::new(free_w, 18.0), Sense::click())
+                                .on_hover_text(edit_tip)
+                                .on_hover_cursor(egui::CursorIcon::Text)
+                                .clicked()
+                        {
+                            start_edit = true;
                         }
                     });
                 });
@@ -1992,9 +2472,8 @@ impl VektorApp {
 
         if let Some(target) = nav_target {
             self.navigate_to(target);
-        } else if box_rect.response.interact(Sense::click()).double_clicked() {
-            self.editing_address = true;
-            self.focus_address_next = true;
+        } else if start_edit {
+            self.begin_address_edit();
         }
     }
 
@@ -2090,7 +2569,14 @@ impl VektorApp {
                                 nav_target = Some(pf.clone());
                             }
                             resp.context_menu(|ui| {
-                                if ui.button(self.t("Убрать из избранного", "Unpin")).clicked() {
+                                apply_compact_menu_style(ui, p);
+                                if menu_btn(
+                                    ui,
+                                    p,
+                                    self.t("Убрать из избранного", "Unpin"),
+                                    None,
+                                    false,
+                                ) {
                                     unpin_target = Some(pf.clone());
                                     ui.close();
                                 }
@@ -2416,7 +2902,7 @@ impl VektorApp {
                             ));
                         }
                         ui.label(
-                            RichText::new(info_parts.join("  |  "))
+                            RichText::new(info_parts.join(", "))
                                 .size(11.0)
                                 .color(p.text_secondary),
                         );
@@ -2972,6 +3458,10 @@ impl VektorApp {
                             (JobKind::Trash, false) => "Trashing",
                             (JobKind::Delete, true) => "Удаление",
                             (JobKind::Delete, false) => "Deleting",
+                            (JobKind::Compress, true) => "Архивация",
+                            (JobKind::Compress, false) => "Compressing",
+                            (JobKind::Extract, true) => "Распаковка",
+                            (JobKind::Extract, false) => "Extracting",
                         };
                         let bt = job.bytes_total.load(Ordering::Relaxed);
                         let bd = job.bytes_done.load(Ordering::Relaxed);
@@ -3129,7 +3619,7 @@ impl VektorApp {
                     ui.set_min_width((ui.available_width() - 12.0).max(80.0));
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 3.0;
-                        if let Some(target) = render_breadcrumbs_tail(
+                        if let Some(BreadcrumbClick::Navigate(target)) = render_breadcrumbs_tail(
                             ui,
                             p,
                             is_ru,
@@ -3144,7 +3634,7 @@ impl VektorApp {
                             switch_and_nav = Some(target);
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let can_up = matches!(loc, Location::Folder(_));
+                            let can_up = !matches!(loc, Location::Home);
                             if can_up
                                 && icon_button(
                                     ui,
@@ -3159,6 +3649,26 @@ impl VektorApp {
                                         Some(parent) => Location::Folder(parent.to_path_buf()),
                                         None => Location::Home,
                                     },
+                                    Location::Archive { archive, inner } => {
+                                        if let Some((parent_inner, _)) = inner.rsplit_once('/') {
+                                            Location::Archive {
+                                                archive: archive.clone(),
+                                                inner: parent_inner.to_string(),
+                                            }
+                                        } else if !inner.is_empty() {
+                                            Location::Archive {
+                                                archive: archive.clone(),
+                                                inner: String::new(),
+                                            }
+                                        } else {
+                                            match archive.parent() {
+                                                Some(parent) => {
+                                                    Location::Folder(parent.to_path_buf())
+                                                }
+                                                None => Location::Home,
+                                            }
+                                        }
+                                    }
                                     Location::Home => Location::Home,
                                 };
                                 switch_and_nav = Some(next_loc);
@@ -3211,7 +3721,10 @@ impl VektorApp {
             },
             |ui| match loc {
                 Location::Home => self.render_home_view(ui, p, side),
-                Location::Folder(path) => self.render_folder_view(ui, p, side, &path),
+                Location::Folder(path) => self.render_folder_view(ui, p, side, &path, None),
+                Location::Archive { archive, inner } => {
+                    self.render_folder_view(ui, p, side, &archive, Some(&inner))
+                }
             },
         );
     }
@@ -3237,11 +3750,12 @@ impl VektorApp {
                 for d in &drives_list {
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(288.0, 76.0), Sense::click());
                     let bg = if resp.hovered() { p.card_hover } else { p.card_bg };
+                    let border_col = if resp.hovered() { p.accent } else { p.border };
                     ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
                     ui.painter().rect_stroke(
                         rect,
                         CornerRadius::same(6),
-                        Stroke::new(1.0, p.border),
+                        Stroke::new(1.0, border_col),
                         egui::StrokeKind::Inside,
                     );
 
@@ -3259,14 +3773,14 @@ impl VektorApp {
                     ui.painter().text(
                         rect.min + Vec2::new(64.0, 22.0),
                         egui::Align2::LEFT_CENTER,
-                        truncate_text(&title, 28),
+                        truncate_text(&title, 25),
                         egui::FontId::proportional(13.0),
                         p.text_primary,
                     );
 
                     let bar_rect = egui::Rect::from_min_size(
                         rect.min + Vec2::new(64.0, 36.0),
-                        Vec2::new(208.0, 6.0),
+                        Vec2::new(186.0, 6.0),
                     );
                     ui.painter()
                         .rect_filled(bar_rect, CornerRadius::same(3), p.drive_bar_bg);
@@ -3300,19 +3814,32 @@ impl VektorApp {
                         egui::FontId::proportional(11.5),
                         p.text_secondary,
                     );
+                    let chev_rect = egui::Rect::from_center_size(
+                        egui::Pos2::new(rect.right() - 18.0, rect.center().y),
+                        Vec2::splat(13.0),
+                    );
+                    icons::draw_chevron_right(
+                        ui.painter(),
+                        chev_rect,
+                        if resp.hovered() { p.accent } else { p.text_secondary },
+                    );
 
                     if resp.clicked() {
                         open_folder = Some(d.mount_point.clone());
                     }
                     resp.context_menu(|ui| {
-                        if ui
-                            .button(if is_ru {
+                        apply_compact_menu_style(ui, p);
+                        if menu_btn(
+                            ui,
+                            p,
+                            if is_ru {
                                 "Открыть в новой вкладке"
                             } else {
                                 "Open in new tab"
-                            })
-                            .clicked()
-                        {
+                            },
+                            None,
+                            false,
+                        ) {
                             open_tab_folder = Some(d.mount_point.clone());
                             ui.close();
                         }
@@ -3352,11 +3879,12 @@ impl VektorApp {
                         let (rect, resp) =
                             ui.allocate_exact_size(Vec2::new(152.0, 80.0), Sense::click());
                         let bg = if resp.hovered() { p.card_hover } else { p.card_bg };
+                        let border_col = if resp.hovered() { p.accent } else { p.border };
                         ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
                         ui.painter().rect_stroke(
                             rect,
                             CornerRadius::same(6),
-                            Stroke::new(1.0, p.border),
+                            Stroke::new(1.0, border_col),
                             egui::StrokeKind::Inside,
                         );
                         let icon_rect = egui::Rect::from_min_size(
@@ -3367,26 +3895,45 @@ impl VektorApp {
                         ui.painter().text(
                             rect.min + Vec2::new(16.0, 60.0),
                             egui::Align2::LEFT_CENTER,
-                            truncate_text(&name, 18),
+                            truncate_text(&name, 14),
                             egui::FontId::proportional(13.0),
                             p.text_primary,
+                        );
+                        let chev_rect = egui::Rect::from_center_size(
+                            egui::Pos2::new(rect.right() - 16.0, rect.min.y + 60.0),
+                            Vec2::splat(12.0),
+                        );
+                        icons::draw_chevron_right(
+                            ui.painter(),
+                            chev_rect,
+                            if resp.hovered() { p.accent } else { p.text_secondary },
                         );
                         if resp.clicked() {
                             open_folder = Some(pf.clone());
                         }
                         resp.context_menu(|ui| {
-                            if ui
-                                .button(if is_ru {
+                            apply_compact_menu_style(ui, p);
+                            if menu_btn(
+                                ui,
+                                p,
+                                if is_ru {
                                     "Открыть в новой вкладке"
                                 } else {
                                     "Open in new tab"
-                                })
-                                .clicked()
-                            {
+                                },
+                                None,
+                                false,
+                            ) {
                                 open_tab_folder = Some(pf.clone());
                                 ui.close();
                             }
-                            if ui.button(if is_ru { "Открепить" } else { "Unpin" }).clicked() {
+                            if menu_btn(
+                                ui,
+                                p,
+                                if is_ru { "Открепить" } else { "Unpin" },
+                                None,
+                                false,
+                            ) {
                                 unpin_folder = Some(pf.clone());
                                 ui.close();
                             }
@@ -3414,7 +3961,9 @@ impl VektorApp {
         p: &Palette,
         side: ActivePane,
         dir: &Path,
+        archive_inner: Option<&str>,
     ) {
+        let in_archive = archive_inner.is_some();
         let pane = self.tabs[self.active_tab].pane(side);
         if let Some(err) = pane.last_dir_error.clone() {
             ui.label(RichText::new(err).color(p.danger).size(13.5));
@@ -3424,6 +3973,14 @@ impl VektorApp {
         let items = pane.items.clone();
         let is_loading = pane.is_loading;
         let selected_set = pane.selected.clone();
+        let pane_folder_sizes = pane.folder_sizes.clone();
+        let folder_size_max = if pane.folder_size_max > 0 {
+            pane.folder_size_max
+        } else if in_archive {
+            items.iter().map(|it| it.size).max().unwrap_or(0)
+        } else {
+            0
+        };
 
         if is_loading && items.is_empty() {
             ui.label(
@@ -3557,7 +4114,8 @@ impl VektorApp {
                             );
                             rendered_rects.push((it.path.clone(), hit_rect));
 
-                            let drop_target_ok = it.is_dir
+                            let drop_target_ok = !in_archive
+                                && it.is_dir
                                 && drag_active
                                 && !self.drag_contains_path(&it.path)
                                 && hover_ptr.is_some_and(|hp| rect.contains(hp));
@@ -3649,10 +4207,20 @@ impl VektorApp {
                                 );
                             }
 
-                            let size_str = if it.is_dir {
-                                String::from("-")
+                            let eff_size = if it.is_dir {
+                                if let Some(&computed) = pane_folder_sizes.get(&it.path) {
+                                    Some(computed)
+                                } else if in_archive && it.size > 0 {
+                                    Some(it.size)
+                                } else {
+                                    None
+                                }
                             } else {
-                                format_bytes_localized(it.size, is_ru)
+                                Some(it.size)
+                            };
+                            let size_str = match eff_size {
+                                Some(sz) => format_bytes_localized(sz, is_ru),
+                                None => String::from("-"),
                             };
                             let size_clip = egui::Rect::from_min_max(
                                 egui::Pos2::new(rect.min.x + name_w, rect.min.y),
@@ -3662,6 +4230,24 @@ impl VektorApp {
                                 ),
                             );
                             if size_clip.width() > 6.0 {
+                                if folder_size_max > 0
+                                    && let Some(sz) = eff_size
+                                    && sz > 0
+                                {
+                                    let frac = (sz as f64 / folder_size_max as f64).clamp(0.03, 1.0) as f32;
+                                    let bar_w = (size_clip.width() - 6.0).max(2.0) * frac;
+                                    let bar_rect = egui::Rect::from_min_size(
+                                        egui::Pos2::new(size_clip.left() + 2.0, size_clip.top() + 3.0),
+                                        Vec2::new(bar_w, (row_h - 6.0).max(4.0)),
+                                    );
+                                    let bar_col = Color32::from_rgba_unmultiplied(
+                                        p.accent.r(),
+                                        p.accent.g(),
+                                        p.accent.b(),
+                                        if it.is_dir { 52 } else { 32 },
+                                    );
+                                    ui.painter().rect_filled(bar_rect, CornerRadius::same(2), bar_col);
+                                }
                                 ui.painter().with_clip_rect(size_clip).text(
                                     Pos2_add(rect.min, Vec2::new(name_w + 4.0, row_h * 0.5)),
                                     egui::Align2::LEFT_CENTER,
@@ -3743,6 +4329,7 @@ impl VektorApp {
                                 }
                             }
                             if resp.drag_started_by(egui::PointerButton::Primary)
+                                && !in_archive
                                 && in_hit
                                 && !mod_shift
                                 && self.marquee.is_none()
@@ -3772,7 +4359,7 @@ impl VektorApp {
                                 if !selected_set.contains(&it.path) {
                                     right_select = Some(it.path.clone());
                                 }
-                                if !it.is_dir {
+                                if !in_archive && !it.is_dir {
                                     let _ = self.cached_open_with_apps(&it.path);
                                 }
                             }
@@ -3781,9 +4368,10 @@ impl VektorApp {
                             } else {
                                 1
                             };
-                            let is_pinned = it.is_dir
+                            let is_pinned = !in_archive
+                                && it.is_dir
                                 && self.settings.pinned_folders.iter().any(|pf| pf == &it.path);
-                            let cached_apps = if !it.is_dir {
+                            let cached_apps = if !in_archive && !it.is_dir {
                                 self.open_with_cache
                                     .as_ref()
                                     .filter(|(cp, _)| cp == &it.path)
@@ -3804,6 +4392,7 @@ impl VektorApp {
                                     false,
                                     is_pinned,
                                     &cached_apps,
+                                    if in_archive { Some(dir) } else { None },
                                 ) {
                                     context_action = Some(act);
                                 }
@@ -3825,7 +4414,8 @@ impl VektorApp {
                                 );
                                 rendered_rects.push((it.path.clone(), rect));
 
-                                let drop_target_ok = it.is_dir
+                                let drop_target_ok = !in_archive
+                                    && it.is_dir
                                     && drag_active
                                     && !self.drag_contains_path(&it.path)
                                     && hover_ptr.is_some_and(|hp| rect.contains(hp));
@@ -3919,6 +4509,7 @@ impl VektorApp {
                                     }
                                 }
                                 if resp.drag_started_by(egui::PointerButton::Primary)
+                                    && !in_archive
                                     && !mod_shift
                                     && self.marquee.is_none()
                                     && self.marquee_candidate.is_none()
@@ -3947,7 +4538,7 @@ impl VektorApp {
                                     if !selected_set.contains(&it.path) {
                                         right_select = Some(it.path.clone());
                                     }
-                                    if !it.is_dir {
+                                    if !in_archive && !it.is_dir {
                                         let _ = self.cached_open_with_apps(&it.path);
                                     }
                                 }
@@ -3956,9 +4547,10 @@ impl VektorApp {
                                 } else {
                                     1
                                 };
-                                let is_pinned = it.is_dir
+                                let is_pinned = !in_archive
+                                    && it.is_dir
                                     && self.settings.pinned_folders.iter().any(|pf| pf == &it.path);
-                                let cached_apps = if !it.is_dir {
+                                let cached_apps = if !in_archive && !it.is_dir {
                                     self.open_with_cache
                                         .as_ref()
                                         .filter(|(cp, _)| cp == &it.path)
@@ -3979,6 +4571,7 @@ impl VektorApp {
                                         false,
                                         is_pinned,
                                         &cached_apps,
+                                        if in_archive { Some(dir) } else { None },
                                     ) {
                                         context_action = Some(act);
                                     }
@@ -4027,58 +4620,102 @@ impl VektorApp {
                 self.tabs[self.active_tab].pane_mut(side).selection_anchor = None;
                 self.sync_address_from_active();
             }
-            let has_clip = self.clipboard.is_some();
-            let mut paste_req = false;
-            let mut refresh_req = false;
-            empty_resp.context_menu(|ui| {
-                self.tabs[self.active_tab].active_pane = side;
-                if ui
-                    .button(if is_ru { "Новая папка" } else { "New folder" })
-                    .clicked()
-                {
-                    modal_req = Some(ModalState::NewFolder {
-                        parent: dir.to_path_buf(),
-                        name: String::from(if is_ru { "Новая папка" } else { "New Folder" }),
-                    });
-                    ui.close();
+            if !in_archive {
+                if empty_resp.secondary_clicked() {
+                    self.refresh_os_clipboard_flag();
                 }
-                if ui
-                    .button(if is_ru { "Новый файл" } else { "New file" })
-                    .clicked()
-                {
-                    modal_req = Some(ModalState::NewFile {
-                        parent: dir.to_path_buf(),
-                        name: String::from("new_file.txt"),
-                    });
-                    ui.close();
-                }
-                if has_clip && ui.button(if is_ru { "Вставить" } else { "Paste" }).clicked() {
-                    paste_req = true;
-                    ui.close();
-                }
-                ui.separator();
-                if ui
-                    .button(if is_ru {
-                        "Открыть в терминале"
+                let has_clip = self.has_paste_available();
+                let mut paste_req = false;
+                let mut refresh_req = false;
+                empty_resp.context_menu(|ui| {
+                    apply_compact_menu_style(ui, p);
+                    self.tabs[self.active_tab].active_pane = side;
+                    let mod_new = if cfg!(target_os = "macos") {
+                        "Cmd+Shift+N"
                     } else {
-                        "Open in terminal"
-                    })
-                    .clicked()
-                {
-                    term_req = Some(dir.to_path_buf());
-                    ui.close();
+                        "Ctrl+Shift+N"
+                    };
+                    let mod_paste = if cfg!(target_os = "macos") {
+                        "Cmd+V"
+                    } else {
+                        "Ctrl+V"
+                    };
+                    let mod_refresh = if cfg!(target_os = "macos") {
+                        "Cmd+R"
+                    } else {
+                        "Ctrl+R"
+                    };
+                    if menu_btn(
+                        ui,
+                        p,
+                        if is_ru { "Новая папка" } else { "New folder" },
+                        Some(mod_new),
+                        false,
+                    ) {
+                        modal_req = Some(ModalState::NewFolder {
+                            parent: dir.to_path_buf(),
+                            name: String::from(if is_ru { "Новая папка" } else { "New Folder" }),
+                        });
+                        ui.close();
+                    }
+                    if menu_btn(
+                        ui,
+                        p,
+                        if is_ru { "Новый файл" } else { "New file" },
+                        None,
+                        false,
+                    ) {
+                        modal_req = Some(ModalState::NewFile {
+                            parent: dir.to_path_buf(),
+                            name: String::from("new_file.txt"),
+                        });
+                        ui.close();
+                    }
+                    if has_clip
+                        && menu_btn(
+                            ui,
+                            p,
+                            if is_ru { "Вставить" } else { "Paste" },
+                            Some(mod_paste),
+                            false,
+                        )
+                    {
+                        paste_req = true;
+                        ui.close();
+                    }
+                    menu_sep(ui, p);
+                    if menu_btn(
+                        ui,
+                        p,
+                        if is_ru {
+                            "Открыть в терминале"
+                        } else {
+                            "Open in terminal"
+                        },
+                        None,
+                        false,
+                    ) {
+                        term_req = Some(dir.to_path_buf());
+                        ui.close();
+                    }
+                    if menu_btn(
+                        ui,
+                        p,
+                        if is_ru { "Обновить" } else { "Refresh" },
+                        Some(mod_refresh),
+                        false,
+                    ) {
+                        refresh_req = true;
+                        ui.close();
+                    }
+                });
+                if paste_req {
+                    self.tabs[self.active_tab].active_pane = side;
+                    self.paste_into_active();
                 }
-                if ui.button(if is_ru { "Обновить" } else { "Refresh" }).clicked() {
-                    refresh_req = true;
-                    ui.close();
+                if refresh_req {
+                    self.refresh_active_tab();
                 }
-            });
-            if paste_req {
-                self.tabs[self.active_tab].active_pane = side;
-                self.paste_into_active();
-            }
-            if refresh_req {
-                self.refresh_active_tab();
             }
         }
 
@@ -4128,19 +4765,44 @@ impl VektorApp {
                 multi_cmd,
                 shift,
             );
+            let is_dir_clicked = pane
+                .items
+                .iter()
+                .any(|it| it.path == path && it.is_dir);
             self.sync_address_from_active();
             if self.preview.open {
-                self.preview.request_for(path);
+                if in_archive {
+                    if !is_dir_clicked {
+                        self.preview_archive_entry(dir, &path.to_string_lossy());
+                    }
+                } else {
+                    self.preview.request_for(path);
+                }
             }
         }
         if let Some(d) = open_dir {
             self.tabs[self.active_tab].active_pane = side;
-            self.navigate_to(Location::Folder(d));
+            if in_archive {
+                self.navigate_to(Location::Archive {
+                    archive: dir.to_path_buf(),
+                    inner: d.to_string_lossy().to_string(),
+                });
+            } else {
+                self.navigate_to(Location::Folder(d));
+            }
         }
-        if let Some(f) = open_file
-            && let Err(e) = fs_ops::open_with_system(&f)
-        {
-            self.set_notice(e, true);
+        if let Some(f) = open_file {
+            if in_archive {
+                self.open_archive_entry(dir, &f.to_string_lossy());
+            } else if archive::is_browsable_archive(&f) {
+                self.tabs[self.active_tab].active_pane = side;
+                self.navigate_to(Location::Archive {
+                    archive: f,
+                    inner: String::new(),
+                });
+            } else if let Err(e) = fs_ops::open_with_system(&f) {
+                self.set_notice(e, true);
+            }
         }
         if let Some(act) = context_action {
             let ctx = ui.ctx().clone();
@@ -4374,12 +5036,17 @@ impl VektorApp {
                     egui::Pos2::new(rect.min.x + name_w, rect.min.y),
                     egui::Pos2::new((rect.min.x + name_w + path_w - 6.0).min(rect.max.x), rect.max.y),
                 );
+                let loc_or_snippet = if let Some(ref snip) = hit.snippet {
+                    format!("{snip}  [{}]", hit.parent_path)
+                } else {
+                    hit.parent_path.clone()
+                };
                 ui.painter().with_clip_rect(path_clip).text(
                     Pos2_add(rect.min, Vec2::new(name_w + 4.0, row_h * 0.5)),
                     egui::Align2::LEFT_CENTER,
-                    &hit.parent_path,
+                    &loc_or_snippet,
                     egui::FontId::proportional(12.0),
-                    p.text_secondary,
+                    if hit.snippet.is_some() { p.accent } else { p.text_secondary },
                 );
 
                 let size_str = if hit.is_dir {
@@ -4500,6 +5167,7 @@ impl VektorApp {
                         true,
                         is_pinned,
                         &cached_apps,
+                        None,
                     ) {
                         context_action = Some(act);
                     }
@@ -4572,10 +5240,15 @@ impl VektorApp {
         if let Some(d) = open_dir {
             self.navigate_to(Location::Folder(d));
         }
-        if let Some(f) = open_file
-            && let Err(e) = fs_ops::open_with_system(&f)
-        {
-            self.set_notice(e, true);
+        if let Some(f) = open_file {
+            if archive::is_browsable_archive(&f) {
+                self.navigate_to(Location::Archive {
+                    archive: f,
+                    inner: String::new(),
+                });
+            } else if let Err(e) = fs_ops::open_with_system(&f) {
+                self.set_notice(e, true);
+            }
         }
         if let Some(act) = context_action {
             let ctx = ui.ctx().clone();
@@ -4686,7 +5359,7 @@ impl VektorApp {
                                                 self.rename_undo_stack.remove(0);
                                             }
                                             self.rename_undo_stack
-                                                .push((renamed.clone(), target.clone()));
+                                                .push(vec![(renamed.clone(), target.clone())]);
                                         }
                                         self.refresh_all_folder_tabs();
                                         let tab = &mut self.tabs[self.active_tab];
@@ -4722,6 +5395,163 @@ impl VektorApp {
                             }
                         });
                     });
+            }
+            ModalState::BatchRename { targets, mut opts } => {
+                egui::Window::new(if is_ru {
+                    "Пакетное переименование"
+                } else {
+                    "Batch Rename"
+                })
+                .collapsible(false)
+                .default_width(560.0)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(if is_ru { "Найти:" } else { "Find:" });
+                        let r = ui.text_edit_singleline(&mut opts.find);
+                        if self.focus_modal_next {
+                            r.request_focus();
+                            self.focus_modal_next = false;
+                        }
+                        ui.label(if is_ru { "Заменить:" } else { "Replace:" });
+                        ui.text_edit_singleline(&mut opts.replace);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.checkbox(
+                            &mut opts.case_sensitive,
+                            if is_ru { "Регистр" } else { "Match case" },
+                        );
+                        ui.checkbox(
+                            &mut opts.include_ext,
+                            if is_ru {
+                                "Включать расширение"
+                            } else {
+                                "Include extension"
+                            },
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(if is_ru { "Шаблон:" } else { "Template:" });
+                        ui.add(
+                            TextEdit::singleline(&mut opts.template)
+                                .desired_width(180.0)
+                                .hint_text("{name}_{n}"),
+                        );
+                        ui.label(if is_ru { "Старт:" } else { "Start:" });
+                        ui.add(egui::DragValue::new(&mut opts.start_num).range(0..=999_999));
+                        ui.label(if is_ru { "Цифр:" } else { "Digits:" });
+                        ui.add(egui::DragValue::new(&mut opts.pad_digits).range(1..=8));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(if is_ru { "Регистр:" } else { "Case:" });
+                        for (mode, ru_l, en_l) in [
+                            (BatchCaseMode::Unchanged, "Как есть", "Keep"),
+                            (BatchCaseMode::Lowercase, "нижний", "lower"),
+                            (BatchCaseMode::Uppercase, "ВЕРХНИЙ", "UPPER"),
+                            (BatchCaseMode::TitleCase, "Заглавные", "Title"),
+                        ] {
+                            ui.selectable_value(
+                                &mut opts.case_mode,
+                                mode,
+                                if is_ru { ru_l } else { en_l },
+                            );
+                        }
+                    });
+
+                    ui.separator();
+                    let plan = fs_ops::compute_batch_rename_plan(&targets, &opts);
+                    let has_conflict = plan.iter().any(|r| r.changed && r.conflict.is_some());
+                    let changed_count = plan.iter().filter(|r| r.changed).count();
+
+                    ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
+                        egui::Grid::new("batch_rename_grid")
+                            .num_columns(3)
+                            .spacing(Vec2::new(10.0, 4.0))
+                            .show(ui, |ui| {
+                                for row in &plan {
+                                    ui.label(
+                                        RichText::new(truncate_text(&row.old_name, 28))
+                                            .size(11.5)
+                                            .color(p.text_secondary),
+                                    );
+                                    ui.label(RichText::new("->").size(11.5).color(p.text_secondary));
+                                    let right_col = if row.conflict.is_some() {
+                                        p.danger
+                                    } else if row.changed {
+                                        p.accent
+                                    } else {
+                                        p.text_secondary
+                                    };
+                                    let right_txt = if let Some(ref err) = row.conflict {
+                                        format!("{} ({err})", truncate_text(&row.new_name, 26))
+                                    } else {
+                                        truncate_text(&row.new_name, 32)
+                                    };
+                                    ui.label(RichText::new(right_txt).size(11.5).color(right_col));
+                                    ui.end_row();
+                                }
+                            });
+                    });
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let can_apply = !has_conflict && changed_count > 0;
+                        let apply_lbl = if is_ru {
+                            format!("Переименовать ({changed_count})")
+                        } else {
+                            format!("Rename ({changed_count})")
+                        };
+                        if ui
+                            .add_enabled(can_apply, egui::Button::new(apply_lbl))
+                            .clicked()
+                        {
+                            match fs_ops::execute_batch_rename(&plan) {
+                                Ok(done_pairs) => {
+                                    if !done_pairs.is_empty() {
+                                        const MAX_RENAME_UNDO: usize = 128;
+                                        if self.rename_undo_stack.len() >= MAX_RENAME_UNDO {
+                                            self.rename_undo_stack.remove(0);
+                                        }
+                                        self.rename_undo_stack.push(done_pairs.clone());
+                                        self.refresh_all_folder_tabs();
+                                        let tab = &mut self.tabs[self.active_tab];
+                                        for (new_p, old_p) in &done_pairs {
+                                            if tab.search_multi.remove(old_p) {
+                                                tab.search_multi.insert(new_p.clone());
+                                            }
+                                            if tab.search_selected.as_ref() == Some(old_p) {
+                                                tab.search_selected = Some(new_p.clone());
+                                            }
+                                        }
+                                        if !tab.search_query.trim().is_empty() {
+                                            tab.last_search_key.clear();
+                                            tab.cached_candidates_filter_key.clear();
+                                            tab.cached_candidates = Arc::new(Vec::new());
+                                        }
+                                        let pane = tab.active_mut();
+                                        pane.selected =
+                                            done_pairs.iter().map(|(n, _)| n.clone()).collect();
+                                        pane.selection_anchor =
+                                            done_pairs.first().map(|(n, _)| n.clone());
+                                    }
+                                    let n = done_pairs.len();
+                                    let msg = if is_ru {
+                                        format!("Переименовано объектов: {n}")
+                                    } else {
+                                        format!("Renamed {n} item(s)")
+                                    };
+                                    self.set_notice(msg, false);
+                                }
+                                Err(e) => self.set_notice(e, true),
+                            }
+                            next_modal = Some(ModalState::None);
+                        } else if ui.button(if is_ru { "Отмена" } else { "Cancel" }).clicked() {
+                            next_modal = Some(ModalState::None);
+                        } else {
+                            next_modal = Some(ModalState::BatchRename { targets, opts });
+                        }
+                    });
+                });
             }
             ModalState::OpenWith { target, mut cmd } => {
                 egui::Window::new(if is_ru { "Открыть с помощью" } else { "Open With" })
@@ -4916,6 +5746,45 @@ impl VektorApp {
                                 )
                                 .changed()
                             {
+                                changed = true;
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(if is_ru { "Акцент:" } else { "Accent:" });
+                            for (preset, ru_l, en_l) in [
+                                (AccentPreset::Blue, "Синий", "Blue"),
+                                (AccentPreset::Lime, "Лайм", "Lime"),
+                                (AccentPreset::Violet, "Фиолет", "Violet"),
+                                (AccentPreset::Amber, "Янтарь", "Amber"),
+                            ] {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.settings.accent,
+                                        preset,
+                                        if is_ru { ru_l } else { en_l },
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                            let is_custom = matches!(self.settings.accent, AccentPreset::Custom(_));
+                            let mut custom_rgb = match self.settings.accent {
+                                AccentPreset::Custom(rgb) => rgb,
+                                other => {
+                                    let c = resolve_accent_color(self.settings.theme, other);
+                                    [c.r(), c.g(), c.b()]
+                                }
+                            };
+                            if ui
+                                .selectable_label(is_custom, if is_ru { "Свой" } else { "Custom" })
+                                .clicked()
+                            {
+                                self.settings.accent = AccentPreset::Custom(custom_rgb);
+                                changed = true;
+                            }
+                            if ui.color_edit_button_srgb(&mut custom_rgb).changed() {
+                                self.settings.accent = AccentPreset::Custom(custom_rgb);
                                 changed = true;
                             }
                         });
@@ -5271,6 +6140,39 @@ impl VektorApp {
 }
 
 impl VektorApp {
+    fn stage_archive_entry(&self, arc: &Path, inner: &str) -> Result<PathBuf, String> {
+        let clean = archive::sanitize_rel_path(inner)
+            .ok_or_else(|| String::from("Invalid archive entry path"))?;
+        let _ = crate::settings::ensure_private_dir(&self.archive_temp_dir);
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in clean.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        let fname = clean.rsplit('/').next().unwrap_or("entry");
+        let staged = self.archive_temp_dir.join(format!("{h:016x}_{fname}"));
+        archive::extract_single_to_path(arc, &clean, &staged)?;
+        Ok(staged)
+    }
+
+    fn open_archive_entry(&mut self, arc: &Path, inner: &str) {
+        match self.stage_archive_entry(arc, inner) {
+            Ok(staged) => {
+                if let Err(e) = fs_ops::open_with_system(&staged) {
+                    self.set_notice(e, true);
+                }
+            }
+            Err(e) => self.set_notice(e, true),
+        }
+    }
+
+    fn preview_archive_entry(&mut self, arc: &Path, inner: &str) {
+        match self.stage_archive_entry(arc, inner) {
+            Ok(staged) => self.preview.request_for(staged),
+            Err(e) => self.set_notice(e, true),
+        }
+    }
+
     fn is_dragging_files(&self, ctx: &Context) -> bool {
         self.internal_drag.as_ref().is_some_and(|d| d.active)
             || ctx.input(|i| !i.raw.hovered_files.is_empty())
@@ -5322,9 +6224,35 @@ impl VektorApp {
                 if let Some(s) = side {
                     self.tabs[self.active_tab].active_pane = s;
                 }
-                if is_dir {
+                let in_arc_archive = side.and_then(|s| {
+                    match &self.tabs[self.active_tab].pane(s).location {
+                        Location::Archive { archive, .. } => Some(archive.clone()),
+                        _ => None,
+                    }
+                });
+                if let Some(arc) = in_arc_archive {
+                    let inner = path.to_string_lossy().to_string();
+                    if is_dir {
+                        self.navigate_to(Location::Archive {
+                            archive: arc,
+                            inner,
+                        });
+                    } else {
+                        self.open_archive_entry(&arc, &inner);
+                    }
+                } else if is_dir {
                     self.navigate_to(Location::Folder(path));
+                } else if archive::is_browsable_archive(&path) {
+                    self.navigate_to(Location::Archive {
+                        archive: path,
+                        inner: String::new(),
+                    });
                 } else if let Err(e) = fs_ops::open_with_system(&path) {
+                    self.set_notice(e, true);
+                }
+            }
+            ItemContextAction::OpenSystem(path) => {
+                if let Err(e) = fs_ops::open_with_system(&path) {
                     self.set_notice(e, true);
                 }
             }
@@ -5348,6 +6276,12 @@ impl VektorApp {
             ItemContextAction::CopyOrCut { op, path } => {
                 let paths = self.selected_paths_for_target(side, &path);
                 let count = paths.len();
+                if dnd::set_clipboard_files(&paths) {
+                    self.clipboard_os_snapshot = paths.clone();
+                    self.os_clipboard_has_files = true;
+                } else {
+                    self.clipboard_os_snapshot.clear();
+                }
                 self.clipboard = Some(FileClipboard { op, paths });
                 let msg = match (op, self.is_ru()) {
                     (ClipboardOp::Copy, true) => format!("Скопировано объектов: {count}"),
@@ -5356,6 +6290,59 @@ impl VektorApp {
                     (ClipboardOp::Cut, false) => format!("Cut {count} item(s)"),
                 };
                 self.set_notice(msg, false);
+            }
+            ItemContextAction::CompressZip(path) => {
+                let paths = self.selected_paths_for_target(side, &path);
+                if let Some(dest_zip) = archive::default_zip_target(&paths) {
+                    self.job_mgr.spawn_compress(paths, dest_zip);
+                }
+            }
+            ItemContextAction::ExtractArchive { archive, to_subdir } => {
+                let dest_dir = if to_subdir {
+                    archive::default_extract_subdir(&archive)
+                } else {
+                    archive
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| archive::default_extract_subdir(&archive))
+                };
+                self.job_mgr.spawn_extract(archive, dest_dir);
+            }
+            ItemContextAction::ExtractArchiveEntry { archive, inner } => {
+                let dest_dir = archive
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| self.archive_temp_dir.clone());
+                let file_name = inner
+                    .rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("extracted");
+                let mut target = dest_dir.join(file_name);
+                if std::fs::symlink_metadata(&target).is_ok() {
+                    target = fs_ops::unique_target_path(&dest_dir, file_name);
+                }
+                match archive::extract_single_to_path(&archive, &inner, &target) {
+                    Ok(()) => {
+                        self.refresh_all_folder_tabs();
+                        let msg = if self.is_ru() {
+                            format!("Извлечено: {}", target.file_name().unwrap_or_default().to_string_lossy())
+                        } else {
+                            format!("Extracted: {}", target.file_name().unwrap_or_default().to_string_lossy())
+                        };
+                        self.set_notice(msg, false);
+                    }
+                    Err(e) => self.set_notice(e, true),
+                }
+            }
+            ItemContextAction::BatchRename(path) => {
+                let paths = self.selected_paths_for_target(side, &path);
+                if paths.len() > 1 {
+                    self.open_modal(ModalState::BatchRename {
+                        targets: paths,
+                        opts: BatchRenameOptions::default(),
+                    });
+                }
             }
             ItemContextAction::Duplicate(path) => {
                 let paths = self.selected_paths_for_target(side, &path);
@@ -5853,7 +6840,11 @@ fn poll_pane_read(pane: &mut PaneState) -> bool {
     if !pr.done.load(Ordering::Acquire) {
         return true;
     }
-    let still_same_dir = matches!(&pane.location, Location::Folder(cur) if *cur == pr.path);
+    let still_same_dir = match &pane.location {
+        Location::Folder(cur) => *cur == pr.path,
+        Location::Archive { archive, inner } => archive_virtual_key(archive, inner) == pr.path,
+        Location::Home => false,
+    };
     if still_same_dir
         && let Ok(mut guard) = pr.result.lock()
         && let Some(res) = guard.take()
@@ -5910,6 +6901,55 @@ fn reload_pane_dir(pane: &mut PaneState, settings: &AppSettings) {
                 settings.sort_asc,
                 settings.folders_first,
             ));
+        }
+        Location::Archive { archive, inner } => {
+            let vkey = archive_virtual_key(archive, inner);
+            if pane
+                .pending_read
+                .as_ref()
+                .is_some_and(|p| p.path != vkey)
+            {
+                pane.items.clear();
+            }
+            pane.last_dir_error = None;
+            pane.is_loading = true;
+
+            let done = Arc::new(AtomicBool::new(false));
+            let result = Arc::new(Mutex::new(None));
+            let arc_c = archive.clone();
+            let inner_c = inner.clone();
+            let sort_by = settings.sort_by;
+            let sort_asc = settings.sort_asc;
+            let folders_first = settings.folders_first;
+            let done_c = Arc::clone(&done);
+            let res_c = Arc::clone(&result);
+            std::thread::spawn(move || {
+                let mapped = archive::list_archive_dir(&arc_c, &inner_c, sort_by, sort_asc, folders_first)
+                    .map(|list| {
+                        list.into_iter()
+                            .map(|it| FileItem {
+                                name: it.name,
+                                path: PathBuf::from(&it.inner_path),
+                                is_dir: it.is_dir,
+                                is_hidden: false,
+                                is_symlink: false,
+                                size: it.size,
+                                modified_secs: it.modified_secs,
+                                kind_label: it.kind_label,
+                                extension: it.extension,
+                            })
+                            .collect()
+                    });
+                if let Ok(mut g) = res_c.lock() {
+                    *g = Some(mapped);
+                }
+                done_c.store(true, Ordering::Release);
+            });
+            pane.pending_read = Some(PendingDirRead {
+                path: vkey,
+                done,
+                result,
+            });
         }
     }
 }
@@ -6001,7 +7041,7 @@ fn expand_tilde(raw: &str) -> PathBuf {
     {
         return home;
     }
-    if let Some(rest) = raw.strip_prefix("~/")
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix(r"~\"))
         && let Some(home) = dirs::home_dir()
     {
         return home.join(rest);
@@ -6088,6 +7128,11 @@ fn list_scroll_area(
     sa
 }
 
+enum BreadcrumbClick {
+    Navigate(Location),
+    Current,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_breadcrumbs_tail(
     ui: &mut egui::Ui,
@@ -6100,8 +7145,8 @@ fn render_breadcrumbs_tail(
     drag_paths: Option<&[PathBuf]>,
     hover_ptr: Option<egui::Pos2>,
     drop_hover_dir: &mut Option<PathBuf>,
-) -> Option<Location> {
-    let mut clicked_loc: Option<Location> = None;
+) -> Option<BreadcrumbClick> {
+    let mut clicked: Option<BreadcrumbClick> = None;
     let text_col = if is_active {
         p.text_primary
     } else {
@@ -6120,7 +7165,7 @@ fn render_breadcrumbs_tail(
                 )
                 .clicked()
             {
-                clicked_loc = Some(Location::Home);
+                clicked = Some(BreadcrumbClick::Current);
             }
         }
         Location::Folder(path) => {
@@ -6157,7 +7202,7 @@ fn render_breadcrumbs_tail(
                     .clicked()
                     && let Some((_, target)) = crumbs.get(start_idx - 1)
                 {
-                    clicked_loc = Some(Location::Folder(target.clone()));
+                    clicked = Some(BreadcrumbClick::Navigate(Location::Folder(target.clone())));
                 }
                 ui.label(RichText::new(">").size(10.5).color(p.text_secondary));
             }
@@ -6188,12 +7233,86 @@ fn render_breadcrumbs_tail(
                     *drop_hover_dir = Some(target.clone());
                 }
                 if btn.clicked() {
-                    clicked_loc = Some(Location::Folder(target.clone()));
+                    clicked = Some(if is_last {
+                        BreadcrumbClick::Current
+                    } else {
+                        BreadcrumbClick::Navigate(Location::Folder(target.clone()))
+                    });
+                }
+            }
+        }
+        Location::Archive { archive, inner } => {
+            if let Some(parent) = archive.parent() {
+                let parent_lbl = localized_folder_name(parent, is_ru);
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(truncate_text(&parent_lbl, max_label_chars))
+                                .size(12.0)
+                                .color(p.text_secondary),
+                        )
+                        .frame(false),
+                    )
+                    .clicked()
+                {
+                    clicked = Some(BreadcrumbClick::Navigate(Location::Folder(
+                        parent.to_path_buf(),
+                    )));
+                }
+                ui.label(RichText::new(">").size(10.5).color(p.text_secondary));
+            }
+            let arc_name = archive
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| archive.to_string_lossy().to_string());
+            let mut arc_rt = RichText::new(truncate_text(&arc_name, max_label_chars))
+                .size(12.0)
+                .color(if inner.is_empty() { text_col } else { p.text_secondary });
+            if inner.is_empty() && is_active {
+                arc_rt = arc_rt.strong();
+            }
+            if ui.add(egui::Button::new(arc_rt).frame(false)).clicked() {
+                clicked = Some(if inner.is_empty() {
+                    BreadcrumbClick::Current
+                } else {
+                    BreadcrumbClick::Navigate(Location::Archive {
+                        archive: archive.clone(),
+                        inner: String::new(),
+                    })
+                });
+            }
+            if !inner.is_empty() {
+                let mut accum = String::new();
+                let segs: Vec<&str> = inner.split('/').filter(|s| !s.is_empty()).collect();
+                for (i, seg) in segs.iter().enumerate() {
+                    ui.label(RichText::new(">").size(10.5).color(p.text_secondary));
+                    if !accum.is_empty() {
+                        accum.push('/');
+                    }
+                    accum.push_str(seg);
+                    let is_last = i + 1 == segs.len();
+                    let mut seg_rt = RichText::new(truncate_text(seg, max_label_chars))
+                        .size(12.0)
+                        .color(if is_last { text_col } else { p.text_secondary });
+                    if is_last && is_active {
+                        seg_rt = seg_rt.strong();
+                    }
+                    let target_inner = accum.clone();
+                    if ui.add(egui::Button::new(seg_rt).frame(false)).clicked() {
+                        clicked = Some(if is_last {
+                            BreadcrumbClick::Current
+                        } else {
+                            BreadcrumbClick::Navigate(Location::Archive {
+                                archive: archive.clone(),
+                                inner: target_inner,
+                            })
+                        });
+                    }
                 }
             }
         }
     }
-    clicked_loc
+    clicked
 }
 
 fn render_preview_meta_card(
@@ -6615,7 +7734,7 @@ fn render_pdf_book_preview(
         ));
     }
     ui.label(
-        RichText::new(info_parts.join("  |  "))
+        RichText::new(info_parts.join(", "))
             .size(11.0)
             .color(p.text_secondary),
     );
@@ -6630,9 +7749,9 @@ fn render_pdf_book_preview(
     if book.encrypted_locked {
         ui.label(
             RichText::new(if is_ru {
-                "Документ защищен паролем — рендер страниц недоступен."
+                "Документ защищен паролем. Рендер страниц недоступен."
             } else {
-                "Password-protected PDF — page rendering unavailable."
+                "Password-protected PDF. Page rendering unavailable."
             })
             .size(11.0)
             .color(p.text_secondary),
@@ -7152,6 +8271,45 @@ fn apply_click_selection(
     }
 }
 
+fn apply_compact_menu_style(ui: &mut egui::Ui, p: &Palette) {
+    ui.style_mut()
+        .text_styles
+        .insert(egui::TextStyle::Button, egui::FontId::proportional(12.2));
+    ui.spacing_mut().item_spacing = Vec2::new(4.0, 1.0);
+    ui.spacing_mut().button_padding = Vec2::new(8.0, 2.0);
+    ui.spacing_mut().menu_margin = egui::Margin::same(4);
+    ui.spacing_mut().interact_size.y = 18.0;
+    ui.visuals_mut().widgets.hovered.weak_bg_fill = p.selected_bg;
+    ui.visuals_mut().widgets.hovered.bg_stroke = Stroke::NONE;
+    ui.visuals_mut().widgets.active.weak_bg_fill = p.selected_bg;
+    ui.visuals_mut().widgets.active.bg_stroke = Stroke::NONE;
+    ui.visuals_mut().widgets.open.weak_bg_fill = p.selected_bg;
+    ui.visuals_mut().widgets.open.bg_stroke = Stroke::NONE;
+    ui.set_min_width(172.0);
+    ui.set_max_width(250.0);
+}
+
+fn menu_btn(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    label: impl Into<String>,
+    shortcut: Option<&str>,
+    danger: bool,
+) -> bool {
+    let col = if danger { p.danger } else { p.text_primary };
+    let mut btn = egui::Button::new(RichText::new(label.into()).size(12.2).color(col))
+        .corner_radius(CornerRadius::same(4))
+        .min_size(Vec2::new(0.0, 19.0));
+    if let Some(sc) = shortcut {
+        btn = btn.shortcut_text(RichText::new(sc).size(10.5).color(p.text_secondary));
+    }
+    ui.add(btn).clicked()
+}
+
+fn menu_sep(ui: &mut egui::Ui, _p: &Palette) {
+    ui.add(egui::Separator::default().spacing(4.0));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_item_context_menu(
     ui: &mut egui::Ui,
@@ -7164,15 +8322,144 @@ fn render_item_context_menu(
     is_search_view: bool,
     is_pinned: bool,
     open_with_apps: &[AppChoice],
+    archive_root: Option<&Path>,
 ) -> Option<ItemContextAction> {
+    apply_compact_menu_style(ui, p);
     let mut action: Option<ItemContextAction> = None;
+    let mod_copy = if cfg!(target_os = "macos") { "Cmd+C" } else { "Ctrl+C" };
+    let mod_cut = if cfg!(target_os = "macos") { "Cmd+X" } else { "Ctrl+X" };
 
-    if ui.button(if is_ru { "Открыть" } else { "Open" }).clicked() {
+    if let Some(arc) = archive_root {
+        if menu_btn(ui, p, if is_ru { "Открыть" } else { "Open" }, None, false) {
+            action = Some(ItemContextAction::Open {
+                path: path.to_path_buf(),
+                is_dir,
+            });
+            ui.close();
+        }
+        if !is_dir
+            && menu_btn(
+                ui,
+                p,
+                if is_ru {
+                    "Извлечь файл рядом с архивом"
+                } else {
+                    "Extract file next to archive"
+                },
+                None,
+                false,
+            )
+        {
+            action = Some(ItemContextAction::ExtractArchiveEntry {
+                archive: arc.to_path_buf(),
+                inner: path.to_string_lossy().to_string(),
+            });
+            ui.close();
+        }
+        if menu_btn(
+            ui,
+            p,
+            if is_ru {
+                "Распаковать весь архив"
+            } else {
+                "Extract entire archive"
+            },
+            None,
+            false,
+        ) {
+            action = Some(ItemContextAction::ExtractArchive {
+                archive: arc.to_path_buf(),
+                to_subdir: true,
+            });
+            ui.close();
+        }
+        menu_sep(ui, p);
+        if menu_btn(
+            ui,
+            p,
+            if is_ru {
+                "Копировать путь в архиве"
+            } else {
+                "Copy inner path"
+            },
+            None,
+            false,
+        ) {
+            action = Some(ItemContextAction::CopyPaths(path.to_path_buf()));
+            ui.close();
+        }
+        return action;
+    }
+
+    let is_archive_file = !is_dir && archive::is_browsable_archive(path);
+    let open_lbl = if is_archive_file {
+        if is_ru {
+            "Открыть как папку"
+        } else {
+            "Browse archive"
+        }
+    } else if is_ru {
+        "Открыть"
+    } else {
+        "Open"
+    };
+    if menu_btn(ui, p, open_lbl, None, false) {
         action = Some(ItemContextAction::Open {
             path: path.to_path_buf(),
             is_dir,
         });
         ui.close();
+    }
+
+    if is_archive_file {
+        if menu_btn(
+            ui,
+            p,
+            if is_ru {
+                "Открыть системно"
+            } else {
+                "Open with OS"
+            },
+            None,
+            false,
+        ) {
+            action = Some(ItemContextAction::OpenSystem(path.to_path_buf()));
+            ui.close();
+        }
+        if menu_btn(
+            ui,
+            p,
+            if is_ru {
+                "Распаковать сюда"
+            } else {
+                "Extract here"
+            },
+            None,
+            false,
+        ) {
+            action = Some(ItemContextAction::ExtractArchive {
+                archive: path.to_path_buf(),
+                to_subdir: false,
+            });
+            ui.close();
+        }
+        if menu_btn(
+            ui,
+            p,
+            if is_ru {
+                "Распаковать в папку"
+            } else {
+                "Extract to folder"
+            },
+            None,
+            false,
+        ) {
+            action = Some(ItemContextAction::ExtractArchive {
+                archive: path.to_path_buf(),
+                to_subdir: true,
+            });
+            ui.close();
+        }
     }
 
     if !is_dir {
@@ -7183,6 +8470,7 @@ fn render_item_context_menu(
                 "Open with"
             },
             |ui| {
+                apply_compact_menu_style(ui, p);
                 if open_with_apps.is_empty() {
                     ui.label(
                         RichText::new(if is_ru {
@@ -7195,7 +8483,7 @@ fn render_item_context_menu(
                     );
                 } else {
                     for app in open_with_apps {
-                        if ui.button(&app.name).clicked() {
+                        if menu_btn(ui, p, &app.name, None, false) {
                             action = Some(ItemContextAction::OpenWithApp {
                                 path: path.to_path_buf(),
                                 target: app.target.clone(),
@@ -7204,15 +8492,18 @@ fn render_item_context_menu(
                         }
                     }
                 }
-                ui.separator();
-                if ui
-                    .button(if is_ru {
+                menu_sep(ui, p);
+                if menu_btn(
+                    ui,
+                    p,
+                    if is_ru {
                         "Выбрать программу..."
                     } else {
                         "Choose application..."
-                    })
-                    .clicked()
-                {
+                    },
+                    None,
+                    false,
+                ) {
                     action = Some(ItemContextAction::OpenWithPicker(path.to_path_buf()));
                     ui.close();
                 }
@@ -7221,13 +8512,17 @@ fn render_item_context_menu(
     }
 
     if is_search_view
-        && ui
-            .button(if is_ru {
+        && menu_btn(
+            ui,
+            p,
+            if is_ru {
                 "Показать в папке"
             } else {
                 "Reveal in folder"
-            })
-            .clicked()
+            },
+            None,
+            false,
+        )
     {
         if let Some(parent) = path.parent() {
             action = Some(ItemContextAction::RevealInFolder {
@@ -7239,21 +8534,27 @@ fn render_item_context_menu(
     }
 
     if is_dir
-        && ui
-            .button(if is_ru {
+        && menu_btn(
+            ui,
+            p,
+            if is_ru {
                 "Открыть в новой вкладке"
             } else {
                 "Open in new tab"
-            })
-            .clicked()
+            },
+            None,
+            false,
+        )
     {
         action = Some(ItemContextAction::OpenNewTab(path.to_path_buf()));
         ui.close();
     }
 
     if is_dir
-        && ui
-            .button(if is_pinned {
+        && menu_btn(
+            ui,
+            p,
+            if is_pinned {
                 if is_ru {
                     "Убрать из избранного"
                 } else {
@@ -7263,14 +8564,16 @@ fn render_item_context_menu(
                 "В избранное"
             } else {
                 "Pin to Favorites"
-            })
-            .clicked()
+            },
+            None,
+            false,
+        )
     {
         action = Some(ItemContextAction::TogglePin(path.to_path_buf()));
         ui.close();
     }
 
-    ui.separator();
+    menu_sep(ui, p);
 
     let copy_lbl = if selected_count > 1 {
         if is_ru {
@@ -7283,7 +8586,7 @@ fn render_item_context_menu(
     } else {
         String::from("Copy")
     };
-    if ui.button(copy_lbl).clicked() {
+    if menu_btn(ui, p, copy_lbl, Some(mod_copy), false) {
         action = Some(ItemContextAction::CopyOrCut {
             op: ClipboardOp::Copy,
             path: path.to_path_buf(),
@@ -7302,7 +8605,7 @@ fn render_item_context_menu(
     } else {
         String::from("Cut")
     };
-    if ui.button(cut_lbl).clicked() {
+    if menu_btn(ui, p, cut_lbl, Some(mod_cut), false) {
         action = Some(ItemContextAction::CopyOrCut {
             op: ClipboardOp::Cut,
             path: path.to_path_buf(),
@@ -7310,11 +8613,54 @@ fn render_item_context_menu(
         ui.close();
     }
 
-    if ui
-        .button(if is_ru { "Дублировать" } else { "Duplicate" })
-        .clicked()
-    {
+    if menu_btn(
+        ui,
+        p,
+        if is_ru { "Дублировать" } else { "Duplicate" },
+        None,
+        false,
+    ) {
         action = Some(ItemContextAction::Duplicate(path.to_path_buf()));
+        ui.close();
+    }
+
+    if selected_count > 1 {
+        let batch_lbl = if is_ru {
+            format!("Пакетное переименование ({selected_count})")
+        } else {
+            format!("Batch rename ({selected_count})")
+        };
+        if menu_btn(ui, p, batch_lbl, Some("F2"), false) {
+            action = Some(ItemContextAction::BatchRename(path.to_path_buf()));
+            ui.close();
+        }
+    } else if menu_btn(
+        ui,
+        p,
+        if is_ru { "Переименовать" } else { "Rename" },
+        Some("F2"),
+        false,
+    ) {
+        action = Some(ItemContextAction::Rename {
+            target: path.to_path_buf(),
+            name: name.to_string(),
+        });
+        ui.close();
+    }
+
+    let zip_lbl = if selected_count > 1 {
+        if is_ru {
+            format!("Сжать в ZIP ({selected_count})")
+        } else {
+            format!("Compress to ZIP ({selected_count})")
+        }
+    } else if is_ru {
+        String::from("Сжать в ZIP")
+    } else {
+        String::from("Compress to ZIP")
+    };
+    if menu_btn(ui, p, zip_lbl, None, false) {
+        action = Some(ItemContextAction::CompressZip(path.to_path_buf()));
         ui.close();
     }
 
@@ -7329,41 +8675,35 @@ fn render_item_context_menu(
     } else {
         String::from("Copy path")
     };
-    if ui.button(copy_path_lbl).clicked() {
+    if menu_btn(ui, p, copy_path_lbl, None, false) {
         action = Some(ItemContextAction::CopyPaths(path.to_path_buf()));
         ui.close();
     }
 
-    if selected_count <= 1
-        && ui
-            .button(if is_ru { "Переименовать" } else { "Rename" })
-            .clicked()
-    {
-        action = Some(ItemContextAction::Rename {
-            target: path.to_path_buf(),
-            name: name.to_string(),
-        });
-        ui.close();
-    }
-
-    if ui
-        .button(if is_ru {
+    if menu_btn(
+        ui,
+        p,
+        if is_ru {
             "Открыть в терминале"
         } else {
             "Open in terminal"
-        })
-        .clicked()
-    {
+        },
+        None,
+        false,
+    ) {
         action = Some(ItemContextAction::OpenTerminal(path.to_path_buf()));
         ui.close();
     }
 
-    ui.separator();
+    menu_sep(ui, p);
 
-    if ui
-        .button(if is_ru { "В корзину" } else { "Move to trash" })
-        .clicked()
-    {
+    if menu_btn(
+        ui,
+        p,
+        if is_ru { "В корзину" } else { "Move to trash" },
+        Some("Del"),
+        false,
+    ) {
         action = Some(ItemContextAction::Delete {
             path: path.to_path_buf(),
             permanent: false,
@@ -7371,17 +8711,17 @@ fn render_item_context_menu(
         ui.close();
     }
 
-    if ui
-        .button(
-            RichText::new(if is_ru {
-                "Удалить навсегда"
-            } else {
-                "Delete permanently"
-            })
-            .color(p.danger),
-        )
-        .clicked()
-    {
+    if menu_btn(
+        ui,
+        p,
+        if is_ru {
+            "Удалить навсегда"
+        } else {
+            "Delete permanently"
+        },
+        Some("Shift+Del"),
+        true,
+    ) {
         action = Some(ItemContextAction::Delete {
             path: path.to_path_buf(),
             permanent: true,
@@ -7390,14 +8730,85 @@ fn render_item_context_menu(
     }
 
     if selected_count <= 1 {
-        ui.separator();
-        if ui.button(if is_ru { "Свойства" } else { "Properties" }).clicked() {
+        menu_sep(ui, p);
+        if menu_btn(
+            ui,
+            p,
+            if is_ru { "Свойства" } else { "Properties" },
+            None,
+            false,
+        ) {
             action = Some(ItemContextAction::Properties(path.to_path_buf()));
             ui.close();
         }
     }
 
     action
+}
+
+fn toolbar_chip(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    active: bool,
+    label: &str,
+    draw_icon: impl FnOnce(&egui::Painter, egui::Rect, Color32),
+) -> egui::Response {
+    let font = egui::FontId::proportional(12.5);
+    let text_col = p.text_primary;
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, text_col);
+    let icon_sz = 13.0;
+    let pad_x = 7.0;
+    let gap = 5.0;
+    let h = ui.spacing().interact_size.y.max(22.0);
+    let w = pad_x + icon_sz + gap + galley.size().x + pad_x;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let bg = if active {
+            p.selected_bg
+        } else if hovered {
+            p.card_hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        let stroke = if active {
+            Stroke::new(1.0, p.accent)
+        } else if hovered {
+            Stroke::new(1.0, p.border)
+        } else {
+            Stroke::NONE
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
+        if stroke != Stroke::NONE {
+            ui.painter()
+                .rect_stroke(rect, CornerRadius::same(4), stroke, egui::StrokeKind::Inside);
+        }
+        let icon_rect = egui::Rect::from_center_size(
+            egui::Pos2::new(rect.left() + pad_x + icon_sz * 0.5, rect.center().y),
+            Vec2::splat(icon_sz),
+        );
+        let icon_col = if active {
+            p.accent
+        } else if hovered {
+            p.text_primary
+        } else {
+            p.text_secondary
+        };
+        draw_icon(ui.painter(), icon_rect, icon_col);
+        ui.painter().galley(
+            egui::Pos2::new(
+                icon_rect.right() + gap,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            text_col,
+        );
+    }
+
+    resp
 }
 
 #[cfg(test)]

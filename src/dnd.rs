@@ -36,6 +36,81 @@ pub fn supports_external_drag_out() -> bool {
     cfg!(any(target_os = "macos", target_os = "windows"))
 }
 
+/// Copies a list of filesystem paths to the OS clipboard (Finder/Explorer/Telegram compatible).
+pub fn set_clipboard_files(paths: &[PathBuf]) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    platform::set_clipboard_files(paths)
+}
+
+/// Reads copied filesystem paths from the OS clipboard when present.
+pub fn get_clipboard_files() -> Vec<PathBuf> {
+    platform::get_clipboard_files()
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn path_to_file_uri(path: &Path) -> String {
+    let abs = ensure_absolute_for_exec(path);
+    let raw = abs.to_string_lossy();
+    let mut out = String::from("file://");
+    for &b in raw.as_bytes() {
+        let keep = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~');
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_file_uri_list(raw: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        // Only accept strictly local file:// URIs ("file:///" or "file://localhost/...").
+        let rest = if let Some(r) = trimmed.strip_prefix("file://localhost/") {
+            r
+        } else if let Some(r) = trimmed.strip_prefix("file:///") {
+            r
+        } else {
+            continue;
+        };
+        let bytes = rest.as_bytes();
+        let mut decoded = Vec::with_capacity(bytes.len() + 1);
+        #[cfg(not(windows))]
+        decoded.push(b'/');
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                && let Ok(val) = u8::from_str_radix(hex, 16)
+            {
+                decoded.push(val);
+                i += 3;
+                continue;
+            }
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+        if decoded.contains(&0) {
+            continue;
+        }
+        if let Ok(path_str) = String::from_utf8(decoded)
+            && !path_str.is_empty()
+        {
+            out.push(PathBuf::from(path_str));
+        }
+    }
+    out
+}
+
 /// Splits a command string into program + arguments respecting single/double quotes and `\` escapes.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 fn split_command_tokens(raw: &str) -> Vec<String> {
@@ -246,6 +321,7 @@ mod platform {
         Command::new("open")
             .arg("-a")
             .arg(app_target)
+            .arg("--")
             .arg(&abs)
             .spawn()
             .map_err(|e| format!("Failed to launch {app_target}: {e}"))?;
@@ -491,6 +567,111 @@ mod platform {
             !session.is_null()
         })
     }
+
+    pub fn set_clipboard_files(paths: &[PathBuf]) -> bool {
+        autoreleasepool(|_| unsafe {
+            let Some(pb_cls) = cls(c"NSPasteboard") else {
+                return false;
+            };
+            let Some(ns_str_cls) = cls(c"NSString") else {
+                return false;
+            };
+            let Some(ns_url_cls) = cls(c"NSURL") else {
+                return false;
+            };
+            let Some(arr_cls) = cls(c"NSMutableArray") else {
+                return false;
+            };
+
+            let pb: Option<Retained<AnyObject>> = msg_send![pb_cls, generalPasteboard];
+            let Some(pb) = pb else {
+                return false;
+            };
+            let urls: Option<Retained<AnyObject>> = msg_send![arr_cls, array];
+            let Some(urls) = urls else {
+                return false;
+            };
+
+            for p in paths {
+                let abs = ensure_absolute_for_exec(p);
+                let Some(s) = abs.to_str() else {
+                    continue;
+                };
+                let Ok(c_s) = CString::new(s) else {
+                    continue;
+                };
+                let Some(ns_p): Option<Retained<AnyObject>> =
+                    msg_send![ns_str_cls, stringWithUTF8String: c_s.as_ptr()]
+                else {
+                    continue;
+                };
+                let Some(url): Option<Retained<AnyObject>> =
+                    msg_send![ns_url_cls, fileURLWithPath: &*ns_p]
+                else {
+                    continue;
+                };
+                let _: () = msg_send![&*urls, addObject: &*url];
+            }
+
+            let count: usize = msg_send![&*urls, count];
+            if count == 0 {
+                return false;
+            }
+            let _: isize = msg_send![&*pb, clearContents];
+            let ok: Bool = msg_send![&*pb, writeObjects: &*urls];
+            ok.as_bool()
+        })
+    }
+
+    pub fn get_clipboard_files() -> Vec<PathBuf> {
+        autoreleasepool(|_| unsafe {
+            let Some(pb_cls) = cls(c"NSPasteboard") else {
+                return Vec::new();
+            };
+            let Some(ns_url_cls) = cls(c"NSURL") else {
+                return Vec::new();
+            };
+            let Some(arr_cls) = cls(c"NSArray") else {
+                return Vec::new();
+            };
+
+            let pb: Option<Retained<AnyObject>> = msg_send![pb_cls, generalPasteboard];
+            let Some(pb) = pb else {
+                return Vec::new();
+            };
+            let classes: Option<Retained<AnyObject>> =
+                msg_send![arr_cls, arrayWithObject: ns_url_cls];
+            let Some(classes) = classes else {
+                return Vec::new();
+            };
+            let nil_opts: *const AnyObject = std::ptr::null();
+            let objs: Option<Retained<AnyObject>> =
+                msg_send![&*pb, readObjectsForClasses: &*classes, options: nil_opts];
+            let Some(objs) = objs else {
+                return Vec::new();
+            };
+            let count: usize = msg_send![&*objs, count];
+            let mut out = Vec::with_capacity(count);
+            for idx in 0..count {
+                let url: *mut AnyObject = msg_send![&*objs, objectAtIndex: idx];
+                if url.is_null() {
+                    continue;
+                }
+                let is_file: Bool = msg_send![url, isFileURL];
+                if !is_file.as_bool() {
+                    continue;
+                }
+                let p_ns: Option<Retained<AnyObject>> = msg_send![url, path];
+                if let Some(p_ns) = p_ns
+                    && let Some(rust_p) = ns_string_to_rust(&p_ns)
+                    && !rust_p.is_empty()
+                {
+                    out.push(PathBuf::from(rust_p));
+                }
+            }
+            out
+        })
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -523,8 +704,8 @@ mod platform {
     pub fn open_with_app(path: &Path, app_target: &str) -> Result<(), String> {
         let abs = ensure_absolute_for_exec(path);
         let trimmed = app_target.trim();
-        if trimmed.is_empty() {
-            return Err(String::from("Empty application command"));
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err(String::from("Invalid application command"));
         }
         if Path::new(trimmed).exists() {
             Command::new(trimmed)
@@ -1182,6 +1363,104 @@ mod platform {
         }
         hr == DRAGDROP_S_DROP || hr == DRAGDROP_S_CANCEL
     }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenClipboard(hwnd_new_owner: *mut c_void) -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(u_format: u32, h_mem: *mut c_void) -> *mut c_void;
+        fn GetClipboardData(u_format: u32) -> *mut c_void;
+        fn CloseClipboard() -> i32;
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn DragQueryFileW(h_drop: *mut c_void, i_file: u32, lpsz_file: *mut u16, cch: u32) -> u32;
+    }
+
+    pub fn set_clipboard_files(paths: &[PathBuf]) -> bool {
+        let mut wide_blob: Vec<u16> = Vec::new();
+        for p in paths {
+            let abs = ensure_absolute_for_exec(p);
+            let clean = strip_verbatim_prefix(&abs);
+            wide_blob.extend(clean.encode_utf16());
+            wide_blob.push(0);
+        }
+        if wide_blob.is_empty() {
+            return false;
+        }
+        wide_blob.push(0);
+
+        let hdr_size = std::mem::size_of::<DropFiles>();
+        let str_bytes = wide_blob.len() * std::mem::size_of::<u16>();
+        let total = hdr_size + str_bytes;
+
+        let hmem = unsafe { GlobalAlloc(GHND, total) };
+        if hmem.is_null() {
+            return false;
+        }
+        let ptr = unsafe { GlobalLock(hmem) } as *mut u8;
+        if ptr.is_null() {
+            unsafe { GlobalFree(hmem) };
+            return false;
+        }
+        unsafe {
+            let hdr = DropFiles {
+                p_files: hdr_size as u32,
+                pt_x: 0,
+                pt_y: 0,
+                f_nc: 0,
+                f_wide: 1,
+            };
+            std::ptr::copy_nonoverlapping((&raw const hdr).cast::<u8>(), ptr, hdr_size);
+            std::ptr::copy_nonoverlapping(
+                wide_blob.as_ptr().cast::<u8>(),
+                ptr.add(hdr_size),
+                str_bytes,
+            );
+            GlobalUnlock(hmem);
+        }
+
+        if unsafe { OpenClipboard(null_mut()) } == 0 {
+            unsafe { GlobalFree(hmem) };
+            return false;
+        }
+        unsafe { EmptyClipboard() };
+        let res = unsafe { SetClipboardData(u32::from(CF_HDROP), hmem) };
+        unsafe { CloseClipboard() };
+        if res.is_null() {
+            unsafe { GlobalFree(hmem) };
+            return false;
+        }
+        true
+    }
+
+    pub fn get_clipboard_files() -> Vec<PathBuf> {
+        if unsafe { OpenClipboard(null_mut()) } == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let hdrop = unsafe { GetClipboardData(u32::from(CF_HDROP)) };
+        if !hdrop.is_null() {
+            let count = unsafe { DragQueryFileW(hdrop, u32::MAX, null_mut(), 0) };
+            for idx in 0..count {
+                let len = unsafe { DragQueryFileW(hdrop, idx, null_mut(), 0) };
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u16; len as usize + 1];
+                let copied = unsafe { DragQueryFileW(hdrop, idx, buf.as_mut_ptr(), len + 1) };
+                if copied > 0 {
+                    let s = String::from_utf16_lossy(&buf[..copied as usize]);
+                    if !s.is_empty() {
+                        out.push(PathBuf::from(s));
+                    }
+                }
+            }
+        }
+        unsafe { CloseClipboard() };
+        out
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1270,8 +1549,8 @@ mod platform {
     pub fn open_with_app(path: &Path, app_target: &str) -> Result<(), String> {
         let abs = ensure_absolute_for_exec(path);
         let trimmed = app_target.trim();
-        if trimmed.is_empty() {
-            return Err(String::from("Empty application command"));
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err(String::from("Invalid application command"));
         }
         if Path::new(trimmed).exists() {
             Command::new(trimmed)
@@ -1308,6 +1587,58 @@ mod platform {
     pub fn start_external_file_drag(_frame: Option<&eframe::Frame>, _paths: &[PathBuf]) -> bool {
         false
     }
+
+    pub fn set_clipboard_files(paths: &[PathBuf]) -> bool {
+        use std::io::Write;
+        let payload: String = paths
+            .iter()
+            .map(|p| super::path_to_file_uri(p))
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        if payload.is_empty() {
+            return false;
+        }
+        for (bin, args) in [
+            ("wl-copy", vec!["--type", "text/uri-list"]),
+            ("xclip", vec!["-selection", "clipboard", "-t", "text/uri-list"]),
+        ] {
+            if let Ok(mut child) = Command::new(bin)
+                .args(&args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                && let Some(mut stdin) = child.stdin.take()
+            {
+                let _ = stdin.write_all(payload.as_bytes());
+                drop(stdin);
+                if child.wait().is_ok_and(|st| st.success()) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn get_clipboard_files() -> Vec<PathBuf> {
+        for (bin, args) in [
+            ("wl-paste", vec!["--no-newline", "--type", "text/uri-list"]),
+            (
+                "xclip",
+                vec!["-selection", "clipboard", "-o", "-t", "text/uri-list"],
+            ),
+        ] {
+            if let Ok(out) = Command::new(bin).args(&args).output()
+                && out.status.success()
+            {
+                let parsed = super::parse_file_uri_list(&String::from_utf8_lossy(&out.stdout));
+                if !parsed.is_empty() {
+                    return parsed;
+                }
+            }
+        }
+        Vec::new()
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -1333,12 +1664,23 @@ mod platform {
     pub fn start_external_file_drag(_frame: Option<&eframe::Frame>, _paths: &[PathBuf]) -> bool {
         false
     }
+
+    pub fn set_clipboard_files(_paths: &[PathBuf]) -> bool {
+        false
+    }
+
+    pub fn get_clipboard_files() -> Vec<PathBuf> {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_desktop_exec_bin, split_command_tokens, strip_verbatim_prefix};
-    use std::path::Path;
+    use super::{
+        parse_desktop_exec_bin, parse_file_uri_list, path_to_file_uri, split_command_tokens,
+        strip_verbatim_prefix,
+    };
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn command_and_desktop_exec_parsing_handles_quotes() {
@@ -1357,6 +1699,14 @@ mod tests {
         assert_eq!(
             strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\a.txt")),
             r"\\server\share\a.txt"
+        );
+        let uri = path_to_file_uri(Path::new("/tmp/hello world/test file.txt"));
+        assert_eq!(uri, "file:///tmp/hello%20world/test%20file.txt");
+        assert_eq!(
+            parse_file_uri_list(&format!(
+                "#comment\n{uri}\r\nfile://evil-host/share/pwn.txt\nfile:///tmp/nul%00bad\n"
+            )),
+            vec![PathBuf::from("/tmp/hello world/test file.txt")]
         );
     }
 }

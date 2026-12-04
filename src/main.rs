@@ -35,6 +35,7 @@ fn run_bench() {
             type_filter: SearchTypeFilter::All,
             scope_dir: None,
             max_results: 50,
+            content_mode: false,
         },
     );
     println!(

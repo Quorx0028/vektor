@@ -425,10 +425,11 @@ pub fn validate_target(target: &UpdateTarget) -> Result<(), String> {
     let lower = target.url.to_ascii_lowercase();
     if !target.url.starts_with(ALLOWED_URL_PREFIX)
         || target.url.chars().any(|c| c.is_control() || c.is_whitespace())
-        || target.url.contains(['?', '#'])
+        || target.url.contains(['?', '#', '\\'])
         || target.url.contains("..")
         || lower.contains("%2e")
         || lower.contains("%2f")
+        || lower.contains("%5c")
     {
         return Err(String::from("Untrusted update download URL"));
     }
@@ -456,7 +457,14 @@ fn load_valid_staged(updates_dir: &Path) -> Option<StagedUpdate> {
     let meta_path = staged_meta_path(updates_dir);
     let raw = fs::read_to_string(&meta_path).ok()?;
     let staged: StagedUpdate = serde_json::from_str(&raw).ok()?;
-    if !is_newer_version(CURRENT_VERSION, &staged.version) || !staged.payload_path.exists() {
+    let staged_root = fs::canonicalize(updates_dir.join("staged")).ok()?;
+    let payload_canon = fs::canonicalize(&staged.payload_path).ok()?;
+    let payload_meta = fs::symlink_metadata(&staged.payload_path).ok()?;
+    if payload_meta.file_type().is_symlink()
+        || !payload_canon.starts_with(&staged_root)
+        || !is_newer_version(CURRENT_VERSION, &staged.version)
+        || !staged.payload_path.exists()
+    {
         let _ = clear_staged(updates_dir);
         return None;
     }
@@ -800,6 +808,61 @@ fn cleanup_old_binary() {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn wget_bounded_into<W: std::io::Write>(
+    url: &str,
+    ua: &str,
+    max_bytes: usize,
+    sink: &mut W,
+) -> Result<(), String> {
+    let mut child = Command::new("wget")
+        .args([
+            "--https-only",
+            "--max-redirect=5",
+            "--timeout=15",
+            "--quiet",
+            "--user-agent",
+            ua,
+            "-O",
+            "-",
+        ])
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|we| format!("Neither curl nor wget available: {we}"))?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(String::from("wget stdout unavailable"));
+    };
+    let mut buf = [0u8; 32 * 1024];
+    let mut total = 0usize;
+    let mut reader = stdout.take((max_bytes as u64).saturating_add(1));
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("wget read error: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n);
+        if total > max_bytes {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(String::from("Downloaded payload exceeds size limit"));
+        }
+        sink.write_all(&buf[..n])
+            .map_err(|e| format!("Write error: {e}"))?;
+    }
+    let st = child.wait().map_err(|e| format!("wget wait error: {e}"))?;
+    if !st.success() {
+        return Err(format!("wget failed with {st}"));
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn http_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     let curl_bin = if cfg!(target_os = "macos") {
         "/usr/bin/curl"
@@ -832,20 +895,9 @@ fn http_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     {
         Ok(o) => o,
         Err(e) if cfg!(target_os = "linux") && e.kind() == std::io::ErrorKind::NotFound => {
-            Command::new("wget")
-                .args([
-                    "--https-only",
-                    "--max-redirect=5",
-                    "--timeout=15",
-                    "--quiet",
-                    "--user-agent",
-                    &ua,
-                    "-O",
-                    "-",
-                ])
-                .arg(url)
-                .output()
-                .map_err(|we| format!("Neither curl nor wget available: {we}"))?
+            let mut bytes = Vec::new();
+            wget_bounded_into(url, &ua, max_bytes, &mut bytes)?;
+            return Ok(bytes);
         }
         Err(e) => return Err(format!("Failed to execute curl: {e}")),
     };
@@ -865,6 +917,8 @@ fn http_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn http_download_file(url: &str, dest: &Path, max_bytes: usize) -> Result<(), String> {
+    use std::io::{BufWriter, Write};
+
     let curl_bin = if cfg!(target_os = "macos") {
         "/usr/bin/curl"
     } else {
@@ -915,30 +969,14 @@ fn http_download_file(url: &str, dest: &Path, max_bytes: usize) -> Result<(), St
             })
         }
         Err(e) if cfg!(target_os = "linux") && e.kind() == std::io::ErrorKind::NotFound => {
-            let out = Command::new("wget")
-                .args([
-                    "--https-only",
-                    "--max-redirect=5",
-                    "--timeout=15",
-                    "--quiet",
-                    "--user-agent",
-                    &ua,
-                    "-O",
-                ])
-                .arg(dest)
-                .arg(url)
-                .output()
-                .map_err(|we| format!("Neither curl nor wget available: {we}"))?;
-            if !out.status.success() {
+            let file = File::create(dest).map_err(|fe| format!("Create error: {fe}"))?;
+            let mut writer = BufWriter::new(file);
+            let res = wget_bounded_into(url, &ua, max_bytes, &mut writer)
+                .and_then(|()| writer.flush().map_err(|fe| format!("Flush error: {fe}")));
+            if res.is_err() {
                 let _ = fs::remove_file(dest);
-                return Err(format!("wget failed with {}", out.status));
             }
-            let len = fs::metadata(dest).map(|m| m.len()).unwrap_or(u64::MAX);
-            if len > max_bytes as u64 {
-                let _ = fs::remove_file(dest);
-                return Err(String::from("Downloaded payload exceeds size limit"));
-            }
-            Ok(())
+            res
         }
         Err(e) => Err(format!("Failed to execute curl: {e}")),
     }
@@ -1872,6 +1910,15 @@ mod tests {
         buf.extend_from_slice(&cd_size.to_le_bytes());
         buf.extend_from_slice(&cd_offset.to_le_bytes());
         buf.extend_from_slice(&0u16.to_le_bytes());
+
+        let bs_bypass = UpdateTarget {
+            url: String::from(
+                "https://github.com/Quorx0028/vektor/releases/download/v0.2.4/v%5c..%5cevil.zip",
+            ),
+            sha256: "a".repeat(64),
+            size: 100,
+        };
+        assert!(validate_target(&bs_bypass).is_err());
 
         fs::write(&zip_path, &buf).unwrap();
         extract_zip_entry(&zip_path, "vektor.exe", &out_path, 1024 * 1024).unwrap();

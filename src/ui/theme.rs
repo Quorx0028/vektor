@@ -1,4 +1,4 @@
-use crate::settings::ThemeMode;
+use crate::settings::{AccentPreset, ThemeMode};
 use egui::{Color32, CornerRadius, Stroke, Visuals};
 
 #[derive(Debug, Clone, Copy)]
@@ -25,12 +25,54 @@ pub struct Palette {
     pub danger: Color32,
 }
 
+fn blend_color(base: Color32, over: Color32, alpha: f32) -> Color32 {
+    let inv = 1.0 - alpha;
+    Color32::from_rgb(
+        (f32::from(base.r()) * inv + f32::from(over.r()) * alpha).round() as u8,
+        (f32::from(base.g()) * inv + f32::from(over.g()) * alpha).round() as u8,
+        (f32::from(base.b()) * inv + f32::from(over.b()) * alpha).round() as u8,
+    )
+}
+
+fn contrast_text(bg: Color32) -> Color32 {
+    let lum = 0.2126 * f32::from(bg.r()) + 0.7152 * f32::from(bg.g()) + 0.0722 * f32::from(bg.b());
+    if lum > 155.0 {
+        Color32::from_rgb(18, 22, 28)
+    } else {
+        Color32::WHITE
+    }
+}
+
+pub fn resolve_accent_color(mode: ThemeMode, preset: AccentPreset) -> Color32 {
+    match (mode, preset) {
+        (ThemeMode::Light, AccentPreset::Blue) => Color32::from_rgb(20, 108, 214),
+        (ThemeMode::Dark, AccentPreset::Blue) => Color32::from_rgb(76, 154, 255),
+        (ThemeMode::Light, AccentPreset::Lime) => Color32::from_rgb(76, 138, 16),
+        (ThemeMode::Dark, AccentPreset::Lime) => Color32::from_rgb(154, 216, 48),
+        (ThemeMode::Light, AccentPreset::Violet) => Color32::from_rgb(106, 72, 214),
+        (ThemeMode::Dark, AccentPreset::Violet) => Color32::from_rgb(158, 128, 255),
+        (ThemeMode::Light, AccentPreset::Amber) => Color32::from_rgb(184, 114, 14),
+        (ThemeMode::Dark, AccentPreset::Amber) => Color32::from_rgb(232, 174, 56),
+        (_, AccentPreset::Custom([r, g, b])) => Color32::from_rgb(r, g, b),
+    }
+}
+
 impl Palette {
-    pub fn from_mode(mode: ThemeMode) -> Self {
-        match mode {
+    pub fn from_mode(mode: ThemeMode, preset: AccentPreset) -> Self {
+        let mut pal = match mode {
             ThemeMode::Light => Self::light(),
             ThemeMode::Dark => Self::dark(),
-        }
+        };
+        let accent = resolve_accent_color(mode, preset);
+        let sel_alpha = match mode {
+            ThemeMode::Light => 0.16,
+            ThemeMode::Dark => 0.22,
+        };
+        pal.accent = accent;
+        pal.drive_bar_fill = accent;
+        pal.accent_text = contrast_text(accent);
+        pal.selected_bg = blend_color(pal.window_bg, accent, sel_alpha);
+        pal
     }
 
     pub fn light() -> Self {
@@ -84,12 +126,12 @@ impl Palette {
     }
 }
 
-pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) -> Palette {
+pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode, preset: AccentPreset) -> Palette {
     ctx.set_theme(match mode {
         ThemeMode::Light => egui::ThemePreference::Light,
         ThemeMode::Dark => egui::ThemePreference::Dark,
     });
-    let p = Palette::from_mode(mode);
+    let p = Palette::from_mode(mode, preset);
     let mut visuals = match mode {
         ThemeMode::Light => Visuals::light(),
         ThemeMode::Dark => Visuals::dark(),
@@ -132,4 +174,25 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) -> Palette {
 
     ctx.set_visuals(visuals);
     p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accent_presets_adjust_contrast_and_selection() {
+        let dark_lime = Palette::from_mode(ThemeMode::Dark, AccentPreset::Lime);
+        assert_eq!(dark_lime.accent, Color32::from_rgb(154, 216, 48));
+        assert_eq!(dark_lime.accent_text, Color32::from_rgb(18, 22, 28));
+        assert_eq!(dark_lime.drive_bar_fill, dark_lime.accent);
+
+        let light_lime = Palette::from_mode(ThemeMode::Light, AccentPreset::Lime);
+        assert_eq!(light_lime.accent, Color32::from_rgb(76, 138, 16));
+        assert_eq!(light_lime.accent_text, Color32::WHITE);
+
+        let custom = Palette::from_mode(ThemeMode::Dark, AccentPreset::Custom([200, 90, 120]));
+        assert_eq!(custom.accent, Color32::from_rgb(200, 90, 120));
+        assert_ne!(custom.selected_bg, custom.window_bg);
+    }
 }

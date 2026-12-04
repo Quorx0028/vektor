@@ -439,6 +439,29 @@ pub fn create_empty_file(parent: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(target)
 }
 
+fn is_same_case_only_target(src: &Path, dst: &Path) -> bool {
+    if src == dst {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(sm), Ok(dm)) = (fs::symlink_metadata(src), fs::symlink_metadata(dst)) {
+            return sm.dev() == dm.dev() && sm.ino() == dm.ino();
+        }
+        false
+    }
+    #[cfg(windows)]
+    {
+        src.to_string_lossy()
+            .eq_ignore_ascii_case(&dst.to_string_lossy())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
 pub fn rename_item(src: &Path, new_name: &str) -> Result<PathBuf, String> {
     if is_protected_system_path(src) {
         return Err(format!("Protected system path cannot be renamed: {}", src.display()));
@@ -451,11 +474,302 @@ pub fn rename_item(src: &Path, new_name: &str) -> Result<PathBuf, String> {
     if dst == src {
         return Ok(dst);
     }
-    if fs::symlink_metadata(&dst).is_ok() {
+    if fs::symlink_metadata(&dst).is_ok() && !is_same_case_only_target(src, &dst) {
         return Err(format!("Target already exists: {}", dst.display()));
     }
     fs::rename(src, &dst).map_err(|e| format!("Failed to rename: {e}"))?;
     Ok(dst)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchCaseMode {
+    Unchanged,
+    Lowercase,
+    Uppercase,
+    TitleCase,
+}
+
+#[derive(Debug, Clone)]
+pub struct BatchRenameOptions {
+    pub find: String,
+    pub replace: String,
+    pub case_sensitive: bool,
+    pub template: String,
+    pub start_num: usize,
+    pub pad_digits: usize,
+    pub case_mode: BatchCaseMode,
+    pub include_ext: bool,
+}
+
+impl Default for BatchRenameOptions {
+    fn default() -> Self {
+        Self {
+            find: String::new(),
+            replace: String::new(),
+            case_sensitive: false,
+            template: String::new(),
+            start_num: 1,
+            pad_digits: 3,
+            case_mode: BatchCaseMode::Unchanged,
+            include_ext: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BatchRenameRow {
+    pub src: PathBuf,
+    pub old_name: String,
+    pub new_name: String,
+    pub conflict: Option<String>,
+    pub changed: bool,
+}
+
+fn replace_case_insensitive(haystack: &str, needle: &str, repl: &str) -> String {
+    if needle.is_empty() {
+        return haystack.to_string();
+    }
+    let h_lower = haystack.to_lowercase();
+    let n_lower = needle.to_lowercase();
+    if h_lower.len() != haystack.len() {
+        // Fallback char-by-char matching when Unicode lowercasing shifts byte length.
+        let h_chars: Vec<char> = haystack.chars().collect();
+        let n_chars: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+        if n_chars.is_empty() {
+            return haystack.to_string();
+        }
+        let mut out = String::with_capacity(haystack.len());
+        let mut i = 0;
+        while i < h_chars.len() {
+            let mut matched = true;
+            if i + n_chars.len() <= h_chars.len() {
+                for (j, &nc) in n_chars.iter().enumerate() {
+                    let hc_low: Vec<char> = h_chars[i + j].to_lowercase().collect();
+                    if hc_low.len() != 1 || hc_low[0] != nc {
+                        matched = false;
+                        break;
+                    }
+                }
+            } else {
+                matched = false;
+            }
+            if matched {
+                out.push_str(repl);
+                i += n_chars.len();
+            } else {
+                out.push(h_chars[i]);
+                i += 1;
+            }
+        }
+        return out;
+    }
+
+    let mut out = String::with_capacity(haystack.len());
+    let mut last = 0;
+    for (idx, _) in h_lower.match_indices(&n_lower) {
+        if haystack.is_char_boundary(idx) && haystack.is_char_boundary(idx + n_lower.len()) {
+            out.push_str(&haystack[last..idx]);
+            out.push_str(repl);
+            last = idx + n_lower.len();
+        }
+    }
+    out.push_str(&haystack[last..]);
+    out
+}
+
+fn to_title_case(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut cap_next = true;
+    for ch in s.chars() {
+        if !ch.is_alphanumeric() {
+            out.push(ch);
+            cap_next = true;
+        } else if cap_next {
+            for up in ch.to_uppercase() {
+                out.push(up);
+            }
+            cap_next = false;
+        } else {
+            for lo in ch.to_lowercase() {
+                out.push(lo);
+            }
+        }
+    }
+    out
+}
+
+/// Computes live preview rows for batch rename with collision/validity checking before disk writes.
+pub fn compute_batch_rename_plan(
+    targets: &[PathBuf],
+    opts: &BatchRenameOptions,
+) -> Vec<BatchRenameRow> {
+    use std::collections::{HashMap, HashSet};
+
+    let moving_sources: HashSet<PathBuf> = targets.iter().cloned().collect();
+    let mut planned: Vec<BatchRenameRow> = Vec::with_capacity(targets.len());
+    let mut dest_counts: HashMap<PathBuf, usize> = HashMap::new();
+
+    for (idx, src) in targets.iter().enumerate() {
+        let old_name = src
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let is_dir = src.is_dir();
+
+        let (orig_base, orig_ext) = if opts.include_ext || is_dir {
+            (old_name.clone(), String::new())
+        } else if let Some(dot) = old_name.rfind('.')
+            && dot > 0
+        {
+            (
+                old_name[..dot].to_string(),
+                old_name[dot + 1..].to_string(),
+            )
+        } else {
+            (old_name.clone(), String::new())
+        };
+
+        let mut base = if opts.find.is_empty() {
+            orig_base
+        } else if opts.case_sensitive {
+            orig_base.replace(&opts.find, &opts.replace)
+        } else {
+            replace_case_insensitive(&orig_base, &opts.find, &opts.replace)
+        };
+
+        if !opts.template.trim().is_empty() {
+            let num = opts.start_num.saturating_add(idx);
+            let width = opts.pad_digits.clamp(1, 8);
+            let num_str = format!("{num:0width$}");
+            base = opts
+                .template
+                .replace("{name}", &base)
+                .replace("{n}", &num_str)
+                .replace("{ext}", &orig_ext);
+        }
+
+        base = match opts.case_mode {
+            BatchCaseMode::Unchanged => base,
+            BatchCaseMode::Lowercase => base.to_lowercase(),
+            BatchCaseMode::Uppercase => base.to_uppercase(),
+            BatchCaseMode::TitleCase => to_title_case(&base),
+        };
+
+        let new_name = if opts.include_ext || is_dir || orig_ext.is_empty() || opts.template.contains("{ext}") {
+            base
+        } else {
+            format!("{base}.{orig_ext}")
+        };
+
+        let mut conflict = if is_protected_system_path(src) {
+            Some(String::from("Protected system path"))
+        } else {
+            validate_single_name(&new_name).err()
+        };
+
+        let changed = new_name != old_name;
+        if let Some(parent) = src.parent() {
+            let dst = parent.join(&new_name);
+            if changed {
+                *dest_counts.entry(dst.clone()).or_insert(0) += 1;
+                if conflict.is_none()
+                    && !moving_sources.contains(&dst)
+                    && fs::symlink_metadata(&dst).is_ok()
+                    && !is_same_case_only_target(src, &dst)
+                {
+                    conflict = Some(String::from("Already exists on disk"));
+                }
+            } else {
+                // Keep count accurate if another file tries to rename onto an unchanged source.
+                *dest_counts.entry(dst).or_insert(0) += 1;
+            }
+        }
+
+        planned.push(BatchRenameRow {
+            src: src.clone(),
+            old_name,
+            new_name,
+            conflict,
+            changed,
+        });
+    }
+
+    for row in &mut planned {
+        if row.changed
+            && row.conflict.is_none()
+            && let Some(parent) = row.src.parent()
+        {
+            let dst = parent.join(&row.new_name);
+            if dest_counts.get(&dst).copied().unwrap_or(0) > 1 {
+                row.conflict = Some(String::from("Duplicate target name"));
+            }
+        }
+    }
+
+    planned
+}
+
+/// Executes a conflict-free batch rename using two-phase temp names so swaps and case changes succeed safely.
+pub fn execute_batch_rename(plan: &[BatchRenameRow]) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    if let Some(bad) = plan.iter().find(|r| r.changed && r.conflict.is_some()) {
+        return Err(format!(
+            "{}: {}",
+            bad.old_name,
+            bad.conflict.as_deref().unwrap_or("Invalid target name")
+        ));
+    }
+    let ops: Vec<(PathBuf, PathBuf)> = plan
+        .iter()
+        .filter(|r| r.changed)
+        .filter_map(|r| {
+            let valid = validate_single_name(&r.new_name).ok()?;
+            let parent = r.src.parent()?;
+            Some((r.src.clone(), parent.join(valid)))
+        })
+        .collect();
+    if ops.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Phase 1: move all sources to unique staging names inside their own parent folder.
+    let pid = std::process::id();
+    let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(ops.len());
+    for (idx, (src, dst)) in ops.iter().enumerate() {
+        let Some(parent) = src.parent() else {
+            return Err(String::from("Cannot rename root item"));
+        };
+        let mut temp_path = parent.join(format!(".vektor_br_tmp_{pid}_{idx}"));
+        let mut salt = 0usize;
+        while fs::symlink_metadata(&temp_path).is_ok() {
+            salt += 1;
+            temp_path = parent.join(format!(".vektor_br_tmp_{pid}_{idx}_{salt}"));
+        }
+        if let Err(e) = fs::rename(src, &temp_path) {
+            for (orig, tmp, _) in staged.into_iter().rev() {
+                let _ = fs::rename(&tmp, &orig);
+            }
+            return Err(format!("Failed preparing {}: {e}", src.display()));
+        }
+        staged.push((src.clone(), temp_path, dst.clone()));
+    }
+
+    // Phase 2: move staged items into their final destinations, rolling back if any fails.
+    let mut completed: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(staged.len());
+    for idx in 0..staged.len() {
+        let (_, ref tmp, ref dst) = staged[idx];
+        if let Err(e) = fs::rename(tmp, dst) {
+            for (final_dst, orig) in completed.into_iter().rev() {
+                let _ = fs::rename(&final_dst, &orig);
+            }
+            for (orig, rem_tmp, _) in staged.iter().skip(idx).rev() {
+                let _ = fs::rename(rem_tmp, orig);
+            }
+            return Err(format!("Failed renaming to {}: {e}", dst.display()));
+        }
+        completed.push((dst.clone(), staged[idx].0.clone()));
+    }
+
+    Ok(completed)
 }
 
 pub fn undo_rename(current_path: &Path, original_path: &Path) -> Result<PathBuf, String> {
@@ -652,7 +966,7 @@ fn cleanup_incomplete_target(target: &Path) {
     }
 }
 
-fn unique_target_path(dir: &Path, orig_name: &str) -> PathBuf {
+pub fn unique_target_path(dir: &Path, orig_name: &str) -> PathBuf {
     let p = Path::new(orig_name);
     let stem = p
         .file_stem()
@@ -818,11 +1132,21 @@ pub fn ensure_absolute_for_exec(path: &Path) -> PathBuf {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn windows_system32_exe(rel: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(rel)
+}
+
 pub fn open_with_system(path: &Path) -> Result<(), String> {
     let abs_path = ensure_absolute_for_exec(path);
     #[cfg(target_os = "macos")]
     {
         Command::new("open")
+            .arg("--")
             .arg(&abs_path)
             .spawn()
             .map_err(|e| format!("Failed to open {}: {e}", abs_path.display()))?;
@@ -838,9 +1162,10 @@ pub fn open_with_system(path: &Path) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        // Pass path via environment variable to Start-Process -LiteralPath so filenames
-        // containing '&', '|', or '%' cannot trigger cmd.exe command injection.
-        Command::new("powershell")
+        // Resolve absolute System32 path to prevent CWD binary-planting hijacking, and
+        // pass path via env var to Start-Process -LiteralPath to prevent command injection.
+        let ps = windows_system32_exe(r"WindowsPowerShell\v1.0\powershell.exe");
+        Command::new(ps)
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -871,7 +1196,7 @@ pub fn open_in_terminal(dir: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         Command::new("open")
-            .args(["-a", "Terminal"])
+            .args(["-a", "Terminal", "--"])
             .arg(target)
             .spawn()
             .map_err(|e| format!("Failed to open Terminal: {e}"))?;
@@ -879,11 +1204,29 @@ pub fn open_in_terminal(dir: &Path) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        Command::new("cmd")
-            .args(["/C", "start", "cmd.exe", "/K"])
-            .current_dir(target)
-            .spawn()
-            .map_err(|e| format!("Failed to open terminal: {e}"))?;
+        // Use explicit System32 binary paths (never bare `cmd.exe`, which searches target CWD
+        // before %PATH% -> CWD hijacking), and use PowerShell Set-Location for UNC paths.
+        if target.to_string_lossy().starts_with(r"\\") {
+            let ps = windows_system32_exe(r"WindowsPowerShell\v1.0\powershell.exe");
+            Command::new(ps)
+                .args([
+                    "-NoExit",
+                    "-Command",
+                    "Set-Location -LiteralPath $env:VEKTOR_TERM_DIR",
+                ])
+                .env("VEKTOR_TERM_DIR", target)
+                .spawn()
+                .map_err(|e| format!("Failed to open terminal: {e}"))?;
+        } else {
+            let sys_cmd = windows_system32_exe("cmd.exe");
+            Command::new(&sys_cmd)
+                .args(["/C", "start", ""])
+                .arg(&sys_cmd)
+                .arg("/K")
+                .current_dir(target)
+                .spawn()
+                .map_err(|e| format!("Failed to open terminal: {e}"))?;
+        }
         return Ok(());
     }
     #[cfg(target_os = "linux")]
@@ -983,6 +1326,88 @@ mod tests {
             delete_permanently(std::slice::from_ref(&broken_link)).unwrap();
             assert!(fs::symlink_metadata(&broken_link).is_err());
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn batch_rename_handles_swaps_templates_and_conflicts() {
+        let base = std::env::temp_dir().join(format!("vektor_batch_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let a = create_empty_file(&base, "Photo_Alpha.jpg").unwrap();
+        let b = create_empty_file(&base, "Photo_Beta.jpg").unwrap();
+        let conflict_existing = create_empty_file(&base, "taken.jpg").unwrap();
+
+        // Template + numbering preserves extension and formats sequence cleanly.
+        let opts = BatchRenameOptions {
+            find: String::from("photo_"),
+            replace: String::new(),
+            case_sensitive: false,
+            template: String::from("vac_{n}_{name}"),
+            start_num: 1,
+            pad_digits: 3,
+            case_mode: BatchCaseMode::Lowercase,
+            include_ext: false,
+        };
+        let plan = compute_batch_rename_plan(&[a.clone(), b.clone()], &opts);
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].new_name, "vac_001_alpha.jpg");
+        assert_eq!(plan[1].new_name, "vac_002_beta.jpg");
+        assert!(plan.iter().all(|r| r.conflict.is_none()));
+
+        let done = execute_batch_rename(&plan).unwrap();
+        assert_eq!(done.len(), 2);
+        assert!(base.join("vac_001_alpha.jpg").exists());
+        assert!(base.join("vac_002_beta.jpg").exists());
+
+        // Cyclic swap test: swapping two names succeeds cleanly via 2-phase temp staging.
+        let swap_a = base.join("vac_001_alpha.jpg");
+        let swap_b = base.join("vac_002_beta.jpg");
+        let swap_plan = vec![
+            BatchRenameRow {
+                src: swap_a.clone(),
+                old_name: String::from("vac_001_alpha.jpg"),
+                new_name: String::from("vac_002_beta.jpg"),
+                conflict: None,
+                changed: true,
+            },
+            BatchRenameRow {
+                src: swap_b.clone(),
+                old_name: String::from("vac_002_beta.jpg"),
+                new_name: String::from("vac_001_alpha.jpg"),
+                conflict: None,
+                changed: true,
+            },
+        ];
+        execute_batch_rename(&swap_plan).unwrap();
+        assert!(swap_a.exists() && swap_b.exists());
+
+        // Conflict detection blocks overwrite on existing unrelated file.
+        let bad_opts = BatchRenameOptions {
+            template: String::from("taken"),
+            ..BatchRenameOptions::default()
+        };
+        let bad_plan = compute_batch_rename_plan(&[swap_a, swap_b], &bad_opts);
+        assert!(bad_plan.iter().any(|r| r.conflict.is_some()));
+        assert!(execute_batch_rename(&bad_plan).is_err());
+        let _ = conflict_existing;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rename_allows_case_only_change_and_blocks_unrelated_overwrite() {
+        let base = std::env::temp_dir().join(format!("vektor_case_rename_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let src = create_empty_file(&base, "alpha.txt").unwrap();
+        let other = create_empty_file(&base, "beta.txt").unwrap();
+        assert!(rename_item(&src, "beta.txt").is_err());
+
+        let renamed = rename_item(&src, "Alpha.txt").unwrap();
+        assert!(renamed.exists());
+        assert!(other.exists());
 
         let _ = fs::remove_dir_all(&base);
     }

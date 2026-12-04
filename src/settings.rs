@@ -14,6 +14,16 @@ pub enum ThemeMode {
     Dark,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum AccentPreset {
+    #[default]
+    Blue,
+    Lime,
+    Violet,
+    Amber,
+    Custom([u8; 3]),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ViewMode {
     List,
@@ -73,6 +83,7 @@ pub enum AutoUpdateMode {
 pub struct AppSettings {
     pub language: Language,
     pub theme: ThemeMode,
+    pub accent: AccentPreset,
     pub show_hidden: bool,
     pub show_extensions: bool,
     pub folders_first: bool,
@@ -96,6 +107,7 @@ impl Default for AppSettings {
         Self {
             language: Language::Ru,
             theme: ThemeMode::Light,
+            accent: AccentPreset::Blue,
             show_hidden: true,
             show_extensions: true,
             folders_first: true,
@@ -154,7 +166,7 @@ pub fn default_index_roots() -> Vec<PathBuf> {
 pub fn app_data_dir() -> PathBuf {
     let base = dirs::data_local_dir()
         .or_else(dirs::config_dir)
-        .unwrap_or_else(|| PathBuf::from("."));
+        .unwrap_or_else(std::env::temp_dir);
     base.join("vektor")
 }
 

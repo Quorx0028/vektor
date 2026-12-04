@@ -2117,7 +2117,7 @@ fn parse_pdf_content_ops(
             b'[' => {
                 i += 1;
                 let mut arr_text = String::new();
-                while i < stream.len() && stream[i] != b']' {
+                while i < stream.len() && stream[i] != b']' && arr_text.len() < MAX_PREVIEW_TEXT_CHARS * 4 {
                     if stream[i] == b'(' {
                         let (bytes, next) = read_pdf_literal_raw(stream, i);
                         arr_text.push_str(&decode_with_active_font(

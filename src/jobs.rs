@@ -1,6 +1,9 @@
+use crate::archive;
 use crate::fs_ops::{
     self, ClipboardOp, FileClipboard, ItemProperties,
 };
+use rayon::prelude::*;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,6 +14,8 @@ pub enum JobKind {
     Move,
     Trash,
     Delete,
+    Compress,
+    Extract,
 }
 
 #[derive(Debug, Clone)]
@@ -90,6 +95,82 @@ impl JobManager {
                 &dest_dir,
                 Some(&j.bytes_done),
                 Some(&j.items_done),
+                Some(&j.cancelled),
+            ) {
+                Ok(created) => {
+                    if let Ok(mut guard) = j.created_paths.lock() {
+                        *guard = created;
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut guard) = j.error.lock() {
+                        *guard = Some(e);
+                    }
+                }
+            }
+            j.done.store(true, Ordering::Release);
+        });
+
+        self.jobs.push(job);
+        id
+    }
+
+    pub fn spawn_compress(&mut self, sources: Vec<PathBuf>, dest_zip: PathBuf) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+
+        let label = dest_zip
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| describe_paths(&sources));
+        let dest_dir = dest_zip.parent().map(Path::to_path_buf);
+        let job = make_job(id, JobKind::Compress, label, dest_dir);
+        let j = job.clone();
+
+        std::thread::spawn(move || {
+            match archive::compress_to_zip_with_progress(
+                &sources,
+                &dest_zip,
+                Some(&j.bytes_done),
+                Some(&j.bytes_total),
+                Some(&j.items_done),
+                Some(&j.items_total),
+                Some(&j.cancelled),
+            ) {
+                Ok(()) => {
+                    if let Ok(mut guard) = j.created_paths.lock() {
+                        *guard = vec![dest_zip];
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut guard) = j.error.lock() {
+                        *guard = Some(e);
+                    }
+                }
+            }
+            j.done.store(true, Ordering::Release);
+        });
+
+        self.jobs.push(job);
+        id
+    }
+
+    pub fn spawn_extract(&mut self, archive_path: PathBuf, dest_dir: PathBuf) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+
+        let label = describe_paths(std::slice::from_ref(&archive_path));
+        let job = make_job(id, JobKind::Extract, label, Some(dest_dir.clone()));
+        let j = job.clone();
+
+        std::thread::spawn(move || {
+            match archive::extract_archive_with_progress(
+                &archive_path,
+                &dest_dir,
+                Some(&j.bytes_done),
+                Some(&j.bytes_total),
+                Some(&j.items_done),
+                Some(&j.items_total),
                 Some(&j.cancelled),
             ) {
                 Ok(created) => {
@@ -262,6 +343,86 @@ pub fn spawn_read_directory(
     PendingDirRead { path, done, result }
 }
 
+/// Live-updating parallel directory size calculation state (WizTree/DaisyDisk style).
+pub struct PendingFolderSizes {
+    pub dir: PathBuf,
+    pub sizes: Arc<Mutex<HashMap<PathBuf, u64>>>,
+    pub total_dirs: usize,
+    pub completed_dirs: Arc<AtomicUsize>,
+    pub cancel: Arc<AtomicBool>,
+    pub done: Arc<AtomicBool>,
+}
+
+fn dir_recursive_bytes(root: &Path, cancel: &AtomicBool) -> u64 {
+    const MAX_DEPTH: usize = 512;
+    let mut total: u64 = 0;
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    while let Some((cur, depth)) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) || depth > MAX_DEPTH {
+            return total;
+        }
+        let Ok(rd) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            if cancel.load(Ordering::Relaxed) {
+                return total;
+            }
+            let p = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push((p, depth + 1));
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+pub fn spawn_calculate_folder_sizes(dir: PathBuf, subdirs: Vec<PathBuf>) -> PendingFolderSizes {
+    let total_dirs = subdirs.len();
+    let sizes = Arc::new(Mutex::new(HashMap::with_capacity(total_dirs)));
+    let completed_dirs = Arc::new(AtomicUsize::new(0));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+
+    let sizes_c = Arc::clone(&sizes);
+    let comp_c = Arc::clone(&completed_dirs);
+    let cancel_c = Arc::clone(&cancel);
+    let done_c = Arc::clone(&done);
+
+    std::thread::spawn(move || {
+        subdirs.into_par_iter().for_each(|sd| {
+            if cancel_c.load(Ordering::Relaxed) {
+                return;
+            }
+            let bytes = dir_recursive_bytes(&sd, &cancel_c);
+            if !cancel_c.load(Ordering::Relaxed)
+                && let Ok(mut map) = sizes_c.lock()
+            {
+                map.insert(sd, bytes);
+            }
+            comp_c.fetch_add(1, Ordering::Relaxed);
+        });
+        done_c.store(true, Ordering::Release);
+    });
+
+    PendingFolderSizes {
+        dir,
+        sizes,
+        total_dirs,
+        completed_dirs,
+        cancel,
+        done,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,6 +496,33 @@ mod tests {
             Some("Cancelled")
         );
         assert!(!dst_dir.join("cancel_me.bin").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parallel_folder_size_scanner_computes_nested_totals() {
+        let base = std::env::temp_dir().join(format!("vektor_fsize_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let d1 = base.join("folder_a");
+        let d2 = base.join("folder_b/nested");
+        fs::create_dir_all(&d1).unwrap();
+        fs::create_dir_all(&d2).unwrap();
+        fs::write(d1.join("one.bin"), vec![1u8; 4096]).unwrap();
+        fs::write(d2.join("two.bin"), vec![2u8; 2500]).unwrap();
+
+        let pending = spawn_calculate_folder_sizes(
+            base.clone(),
+            vec![base.join("folder_a"), base.join("folder_b")],
+        );
+        let start = std::time::Instant::now();
+        while !pending.done.load(Ordering::Acquire) && start.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(pending.done.load(Ordering::Acquire));
+        let map = pending.sizes.lock().unwrap();
+        assert_eq!(map.get(&base.join("folder_a")).copied(), Some(4096));
+        assert_eq!(map.get(&base.join("folder_b")).copied(), Some(2500));
 
         let _ = fs::remove_dir_all(&base);
     }
