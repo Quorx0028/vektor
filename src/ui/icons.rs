@@ -3,20 +3,35 @@ use crate::ui::theme::Palette;
 use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke, Vec2};
 
 pub fn draw_folder_icon(painter: &Painter, rect: Rect, p: &Palette, is_hidden: bool) {
+    draw_folder_icon_colored(painter, rect, p, is_hidden, None);
+}
+
+pub fn draw_folder_icon_colored(
+    painter: &Painter,
+    rect: Rect,
+    p: &Palette,
+    is_hidden: bool,
+    custom_rgb: Option<[u8; 3]>,
+) {
     let r = rect.shrink(rect.width() * 0.1);
     let alpha = if is_hidden { 150 } else { 255 };
-    let fill = Color32::from_rgba_unmultiplied(
-        p.folder_fill.r(),
-        p.folder_fill.g(),
-        p.folder_fill.b(),
-        alpha,
-    );
-    let tab = Color32::from_rgba_unmultiplied(
-        p.folder_tab.r(),
-        p.folder_tab.g(),
-        p.folder_tab.b(),
-        alpha,
-    );
+    let (base_fill, base_tab) = if let Some([cr, cg, cb]) = custom_rgb {
+        let luma = (u16::from(cr) * 299 + u16::from(cg) * 587 + u16::from(cb) * 114) / 1000;
+        let tab = if luma < 45 {
+            Color32::from_rgb(cr.saturating_add(44), cg.saturating_add(44), cb.saturating_add(44))
+        } else {
+            Color32::from_rgb(
+                ((u16::from(cr) * 3) / 4) as u8,
+                ((u16::from(cg) * 3) / 4) as u8,
+                ((u16::from(cb) * 3) / 4) as u8,
+            )
+        };
+        (Color32::from_rgb(cr, cg, cb), tab)
+    } else {
+        (p.folder_fill, p.folder_tab)
+    };
+    let fill = Color32::from_rgba_unmultiplied(base_fill.r(), base_fill.g(), base_fill.b(), alpha);
+    let tab = Color32::from_rgba_unmultiplied(base_tab.r(), base_tab.g(), base_tab.b(), alpha);
 
     let tab_rect = Rect::from_min_max(
         Pos2::new(r.left(), r.top() + r.height() * 0.12),
@@ -35,6 +50,13 @@ pub fn draw_folder_icon(painter: &Painter, rect: Rect, p: &Palette, is_hidden: b
             body_rect,
             CornerRadius::same(2),
             Stroke::new(1.0, p.text_secondary),
+            egui::StrokeKind::Inside,
+        );
+    } else if custom_rgb.is_some() {
+        painter.rect_stroke(
+            body_rect,
+            CornerRadius::same(2),
+            Stroke::new(0.8, with_alpha(p.border, 140)),
             egui::StrokeKind::Inside,
         );
     }
@@ -603,4 +625,30 @@ pub fn draw_chevron_right(painter: &Painter, rect: Rect, color: Color32) {
     let s = Stroke::new(1.5, color);
     painter.line_segment([Pos2::new(c.x - d * 0.4, c.y - d), Pos2::new(c.x + d * 0.6, c.y)], s);
     painter.line_segment([Pos2::new(c.x + d * 0.6, c.y), Pos2::new(c.x - d * 0.4, c.y + d)], s);
+}
+
+pub fn draw_shelf_icon(painter: &Painter, rect: Rect, color: Color32) {
+    let r = rect.shrink(1.5);
+    let s = Stroke::new(1.3, color);
+    let tray_top = r.center().y;
+    let pts = vec![
+        Pos2::new(r.left(), tray_top),
+        Pos2::new(r.left() + r.width() * 0.16, r.bottom()),
+        Pos2::new(r.right() - r.width() * 0.16, r.bottom()),
+        Pos2::new(r.right(), tray_top),
+    ];
+    painter.add(Shape::line(pts, s));
+    let cx = r.center().x;
+    painter.line_segment(
+        [Pos2::new(cx, r.top() + 1.0), Pos2::new(cx, r.bottom() - 3.5)],
+        s,
+    );
+    painter.line_segment(
+        [Pos2::new(cx - 3.0, r.bottom() - 6.5), Pos2::new(cx, r.bottom() - 3.5)],
+        s,
+    );
+    painter.line_segment(
+        [Pos2::new(cx + 3.0, r.bottom() - 6.5), Pos2::new(cx, r.bottom() - 3.5)],
+        s,
+    );
 }

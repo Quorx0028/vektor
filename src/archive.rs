@@ -1066,16 +1066,43 @@ struct ZipWriteEntryMeta {
 
 type SourceTreeList = Vec<(PathBuf, String, bool, u64)>;
 
+fn unique_zip_root_name(base: &str, used_lower: &mut HashSet<String>) -> String {
+    if used_lower.insert(base.to_ascii_lowercase()) {
+        return base.to_string();
+    }
+    let p = Path::new(base);
+    let stem = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(base);
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty());
+    for idx in 1..10_000 {
+        let candidate = match ext {
+            Some(e) if !base.starts_with('.') => format!("{stem} ({idx}).{e}"),
+            _ => format!("{base} ({idx})"),
+        };
+        if used_lower.insert(candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+    }
+    base.to_string()
+}
+
 fn collect_source_tree(
     sources: &[PathBuf],
     cancelled: Option<&AtomicBool>,
 ) -> Result<(SourceTreeList, u64), String> {
     let mut entries = Vec::new();
     let mut total_bytes = 0u64;
-    let mut stack: Vec<(PathBuf, String, usize)> = Vec::new();
+    let mut used_roots: HashSet<String> = HashSet::with_capacity(sources.len());
+    let mut root_items: Vec<(PathBuf, String, usize)> = Vec::with_capacity(sources.len());
 
-    for src in sources.iter().rev() {
-        let base_name = src
+    for src in sources {
+        let raw_base = src
             .file_name()
             .and_then(|n| {
                 let s = n.to_string_lossy().into_owned();
@@ -1090,8 +1117,11 @@ fn collect_source_tree(
                     })
                     .unwrap_or_else(|| String::from("item"))
             });
-        stack.push((src.clone(), base_name, 0));
+        let base_name = unique_zip_root_name(&raw_base, &mut used_roots);
+        root_items.push((src.clone(), base_name, 0));
     }
+
+    let mut stack: Vec<(PathBuf, String, usize)> = root_items.into_iter().rev().collect();
 
     while let Some((abs_path, rel_name, depth)) = stack.pop() {
         if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -2247,5 +2277,26 @@ mod tests {
             };
             cur = p.to_path_buf();
         }
+    }
+
+    #[test]
+    fn compress_renames_duplicate_root_basenames_across_folders() {
+        let dir = TempDirGuard::new("dup_roots_zip");
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let f1 = a.join("report.txt");
+        let f2 = b.join("report.txt");
+        fs::write(&f1, b"first").unwrap();
+        fs::write(&f2, b"second").unwrap();
+
+        let zip_path = dir.path().join("Shelf.zip");
+        compress_to_zip_with_progress(&[f1, f2], &zip_path, None, None, None, None, None).unwrap();
+
+        let ext = dir.path().join("out");
+        extract_archive_with_progress(&zip_path, &ext, None, None, None, None, None).unwrap();
+        assert_eq!(fs::read(ext.join("report.txt")).unwrap(), b"first");
+        assert_eq!(fs::read(ext.join("report (1).txt")).unwrap(), b"second");
     }
 }

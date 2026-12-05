@@ -32,6 +32,7 @@ pub struct BackgroundJob {
     pub done: Arc<AtomicBool>,
     pub error: Arc<Mutex<Option<String>>>,
     pub created_paths: Arc<Mutex<Vec<PathBuf>>>,
+    pub transferred_pairs: Arc<Mutex<Vec<(PathBuf, PathBuf)>>>,
 }
 
 impl BackgroundJob {
@@ -90,14 +91,17 @@ impl JobManager {
             j.items_total.store(items, Ordering::Relaxed);
             j.bytes_total.store(bytes, Ordering::Relaxed);
 
-            match fs_ops::paste_items_with_progress(
+            match fs_ops::paste_items_tracked_with_progress(
                 &clipboard,
                 &dest_dir,
                 Some(&j.bytes_done),
                 Some(&j.items_done),
                 Some(&j.cancelled),
+                Some(&j.transferred_pairs),
             ) {
-                Ok(created) => {
+                Ok(pairs) => {
+                    let created: Vec<PathBuf> =
+                        pairs.iter().map(|(_, dst)| dst.clone()).collect();
                     if let Ok(mut guard) = j.created_paths.lock() {
                         *guard = created;
                     }
@@ -297,6 +301,7 @@ fn make_job(id: u64, kind: JobKind, label: String, dest_dir: Option<PathBuf>) ->
         done: Arc::new(AtomicBool::new(false)),
         error: Arc::new(Mutex::new(None)),
         created_paths: Arc::new(Mutex::new(Vec::new())),
+        transferred_pairs: Arc::new(Mutex::new(Vec::new())),
     }
 }
 

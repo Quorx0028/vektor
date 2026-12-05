@@ -868,6 +868,28 @@ pub fn paste_items_with_progress(
     items_done: Option<&std::sync::atomic::AtomicUsize>,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Vec<PathBuf>, String> {
+    paste_items_mapped_with_progress(clipboard, dest_dir, bytes_done, items_done, cancelled)
+        .map(|pairs| pairs.into_iter().map(|(_, dst)| dst).collect())
+}
+
+pub fn paste_items_mapped_with_progress(
+    clipboard: &FileClipboard,
+    dest_dir: &Path,
+    bytes_done: Option<&std::sync::atomic::AtomicU64>,
+    items_done: Option<&std::sync::atomic::AtomicUsize>,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    paste_items_tracked_with_progress(clipboard, dest_dir, bytes_done, items_done, cancelled, None)
+}
+
+pub fn paste_items_tracked_with_progress(
+    clipboard: &FileClipboard,
+    dest_dir: &Path,
+    bytes_done: Option<&std::sync::atomic::AtomicU64>,
+    items_done: Option<&std::sync::atomic::AtomicUsize>,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+    transferred_sink: Option<&std::sync::Mutex<Vec<(PathBuf, PathBuf)>>>,
+) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     use std::sync::atomic::Ordering;
 
     if !dest_dir.is_dir() {
@@ -964,7 +986,13 @@ pub fn paste_items_with_progress(
                 }
             }
         }
-        created.push(target);
+        let pair = (src.clone(), target);
+        if let Some(sink) = transferred_sink
+            && let Ok(mut guard) = sink.lock()
+        {
+            guard.push(pair.clone());
+        }
+        created.push(pair);
     }
     Ok(created)
 }
@@ -1636,6 +1664,34 @@ mod tests {
         assert_eq!(moved.len(), 1);
         assert!(!f.exists());
         assert_eq!(fs::read(&moved[0]).unwrap(), b"data");
+
+        let sub = create_folder(&a, "Colored").unwrap();
+        let existing_sub = create_folder(&b, "Colored").unwrap();
+        assert!(existing_sub.exists());
+        let folder_clip = FileClipboard {
+            op: ClipboardOp::Cut,
+            paths: vec![sub.clone()],
+        };
+        let pairs = paste_items_mapped_with_progress(&folder_clip, &b, None, None, None).unwrap();
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].0, sub);
+        assert_ne!(pairs[0].1, existing_sub);
+        assert!(pairs[0].1.exists());
+
+        let ok_dir = create_folder(&a, "OkColored").unwrap();
+        let missing = a.join("MissingDir");
+        let sink = std::sync::Mutex::new(Vec::new());
+        let partial_clip = FileClipboard {
+            op: ClipboardOp::Cut,
+            paths: vec![ok_dir.clone(), missing],
+        };
+        assert!(
+            paste_items_tracked_with_progress(&partial_clip, &b, None, None, None, Some(&sink))
+                .is_err()
+        );
+        let recorded = sink.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0], (ok_dir, b.join("OkColored")));
     }
 
     #[test]

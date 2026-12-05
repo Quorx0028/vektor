@@ -1,7 +1,19 @@
 pub use crate::i18n::Language;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+pub const FOLDER_COLOR_PRESETS: &[(&str, [u8; 3])] = &[
+    ("folder-color-blue", [59, 130, 246]),
+    ("folder-color-green", [34, 197, 94]),
+    ("folder-color-amber", [245, 158, 11]),
+    ("folder-color-red", [239, 68, 68]),
+    ("folder-color-violet", [168, 85, 247]),
+    ("folder-color-pink", [236, 72, 153]),
+    ("folder-color-teal", [20, 184, 166]),
+    ("folder-color-slate", [100, 116, 139]),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemeMode {
@@ -91,7 +103,9 @@ pub struct AppSettings {
     pub search_include_hidden: bool,
     pub row_density: RowDensity,
     pub compact_toolbar: bool,
+    pub show_media_thumbnails: bool,
     pub pinned_folders: Vec<PathBuf>,
+    pub folder_colors: HashMap<PathBuf, [u8; 3]>,
     pub indexed_roots: Vec<PathBuf>,
     pub auto_update: AutoUpdateMode,
     pub last_update_check_secs: u64,
@@ -115,7 +129,9 @@ impl Default for AppSettings {
             search_include_hidden: true,
             row_density: RowDensity::Normal,
             compact_toolbar: false,
+            show_media_thumbnails: false,
             pinned_folders: Vec::new(),
+            folder_colors: HashMap::new(),
             indexed_roots: default_index_roots(),
             auto_update: AutoUpdateMode::Auto,
             last_update_check_secs: 0,
@@ -213,11 +229,82 @@ impl AppSettings {
         Some(parsed)
     }
 
+    pub fn folder_color(&self, path: &Path) -> Option<[u8; 3]> {
+        self.folder_colors.get(path).copied()
+    }
+
+    pub fn set_folder_colors(&mut self, paths: &[PathBuf], rgb: Option<[u8; 3]>) {
+        for p in paths {
+            if p.as_os_str().is_empty() {
+                continue;
+            }
+            match rgb {
+                Some(c) => {
+                    if self.folder_colors.len() >= 1024 && !self.folder_colors.contains_key(p) {
+                        continue;
+                    }
+                    self.folder_colors.insert(p.clone(), c);
+                }
+                None => {
+                    self.folder_colors.remove(p);
+                }
+            }
+        }
+    }
+
+    pub fn relocate_paths(&mut self, pairs: &[(PathBuf, PathBuf)]) -> bool {
+        let mut changed = false;
+        for (old_p, new_p) in pairs {
+            if old_p == new_p || old_p.as_os_str().is_empty() || new_p.as_os_str().is_empty() {
+                continue;
+            }
+            let matching: Vec<(PathBuf, [u8; 3])> = self
+                .folder_colors
+                .iter()
+                .filter(|(k, _)| k.starts_with(old_p))
+                .map(|(k, v)| (k.clone(), *v))
+                .collect();
+            if !matching.is_empty() {
+                for (k, _) in &matching {
+                    self.folder_colors.remove(k);
+                }
+                for (k, rgb) in matching {
+                    let migrated = match k.strip_prefix(old_p) {
+                        Ok(rel) if !rel.as_os_str().is_empty() => new_p.join(rel),
+                        _ => new_p.clone(),
+                    };
+                    self.folder_colors.insert(migrated, rgb);
+                }
+                changed = true;
+            }
+            for pin in &mut self.pinned_folders {
+                if pin.starts_with(old_p) {
+                    *pin = match pin.strip_prefix(old_p) {
+                        Ok(rel) if !rel.as_os_str().is_empty() => new_p.join(rel),
+                        _ => new_p.clone(),
+                    };
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     pub fn sanitize(&mut self) {
         let mut seen_pins = std::collections::HashSet::new();
         self.pinned_folders
             .retain(|p| !p.as_os_str().is_empty() && seen_pins.insert(p.clone()));
         self.pinned_folders.truncate(256);
+        self.folder_colors.retain(|p, _| !p.as_os_str().is_empty());
+        if self.folder_colors.len() > 1024 {
+            let keep: HashMap<PathBuf, [u8; 3]> = self
+                .folder_colors
+                .iter()
+                .take(1024)
+                .map(|(k, v)| (k.clone(), *v))
+                .collect();
+            self.folder_colors = keep;
+        }
 
         let mut seen_roots = std::collections::HashSet::new();
         self.indexed_roots
@@ -295,5 +382,63 @@ mod tests {
         assert_eq!(ja.language, Language::Ja);
         let fallback = AppSettings::from_json_str(r#"{"language":"unknown-99"}"#).unwrap();
         assert_eq!(fallback.language, Language::En);
+        assert!(!fallback.show_media_thumbnails);
+    }
+
+    #[test]
+    fn folder_colors_set_reset_persist_and_sanitize() {
+        let mut s = AppSettings::default();
+        let d1 = PathBuf::from("/tmp/folder_alpha");
+        let d2 = PathBuf::from("/tmp/folder_beta");
+        s.set_folder_colors(&[d1.clone(), d2.clone()], Some([245, 158, 11]));
+        assert_eq!(s.folder_color(&d1), Some([245, 158, 11]));
+        assert_eq!(s.folder_color(&d2), Some([245, 158, 11]));
+
+        let json = serde_json::to_string(&s).unwrap();
+        let loaded = AppSettings::from_json_str(&json).unwrap();
+        assert_eq!(loaded.folder_color(&d1), Some([245, 158, 11]));
+        assert_eq!(loaded.folder_color(&d2), Some([245, 158, 11]));
+
+        s.set_folder_colors(std::slice::from_ref(&d1), None);
+        assert_eq!(s.folder_color(&d1), None);
+        assert_eq!(s.folder_color(&d2), Some([245, 158, 11]));
+
+        s.folder_colors.insert(PathBuf::from(""), [1, 2, 3]);
+        s.sanitize();
+        assert!(!s.folder_colors.contains_key(&PathBuf::from("")));
+    }
+
+    #[test]
+    fn relocate_paths_migrates_folder_colors_subfolders_pins_and_swaps() {
+        let mut s = AppSettings::default();
+        let dir_a = PathBuf::from("/tmp/src/Alpha");
+        let nested_a = dir_a.join("Sub");
+        let dir_b = PathBuf::from("/tmp/src/Beta");
+        let sibling_prefix = PathBuf::from("/tmp/src/AlphaTwo");
+        s.set_folder_colors(std::slice::from_ref(&dir_a), Some([10, 20, 30]));
+        s.set_folder_colors(std::slice::from_ref(&nested_a), Some([40, 50, 60]));
+        s.set_folder_colors(std::slice::from_ref(&dir_b), Some([70, 80, 90]));
+        s.set_folder_colors(std::slice::from_ref(&sibling_prefix), Some([1, 2, 3]));
+        s.pinned_folders = vec![dir_a.clone(), nested_a.clone()];
+
+        let moved_a = PathBuf::from("/tmp/dst/Alpha");
+        assert!(s.relocate_paths(&[(dir_a.clone(), moved_a.clone())]));
+        assert_eq!(s.folder_color(&dir_a), None);
+        assert_eq!(s.folder_color(&moved_a), Some([10, 20, 30]));
+        assert_eq!(s.folder_color(&moved_a.join("Sub")), Some([40, 50, 60]));
+        // Must not collide with /tmp/src/AlphaTwo (component boundary check)
+        assert_eq!(s.folder_color(&sibling_prefix), Some([1, 2, 3]));
+        assert_eq!(s.pinned_folders, vec![moved_a.clone(), moved_a.join("Sub")]);
+
+        // Swap two colored folders sequentially like batch rename does
+        let tmp = PathBuf::from("/tmp/src/__swap_tmp");
+        assert!(s.relocate_paths(&[
+            (moved_a.clone(), tmp.clone()),
+            (dir_b.clone(), moved_a.clone()),
+            (tmp, dir_b.clone()),
+        ]));
+        assert_eq!(s.folder_color(&moved_a), Some([70, 80, 90]));
+        assert_eq!(s.folder_color(&dir_b), Some([10, 20, 30]));
+        assert_eq!(s.folder_color(&dir_b.join("Sub")), Some([40, 50, 60]));
     }
 }

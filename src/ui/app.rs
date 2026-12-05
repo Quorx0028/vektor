@@ -19,6 +19,7 @@ use crate::settings::{
     AccentPreset, AppSettings, AutoUpdateMode, Language, RowDensity, SearchScope, SortField,
     StartView, ThemeMode, ViewMode,
 };
+use crate::thumbs::ThumbCache;
 use crate::ui::icons;
 use crate::ui::theme::{Palette, apply_theme, resolve_accent_color};
 use crate::updater::{CURRENT_VERSION, UpdateManager, UpdateStatus};
@@ -281,6 +282,7 @@ struct InternalDrag {
     paths: Vec<PathBuf>,
     start_pos: egui::Pos2,
     active: bool,
+    from_shelf: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -292,6 +294,8 @@ enum ItemContextAction {
     OpenNewTab(PathBuf),
     RevealInFolder { parent: PathBuf, item: PathBuf },
     TogglePin(PathBuf),
+    SetFolderColor { path: PathBuf, rgb: Option<[u8; 3]> },
+    AddToShelf(PathBuf),
     CopyOrCut { op: ClipboardOp, path: PathBuf },
     Duplicate(PathBuf),
     CompressZip(PathBuf),
@@ -324,6 +328,7 @@ pub struct VektorApp {
     job_mgr: JobManager,
     preview: PreviewManager,
     os_icons: OsIconCache,
+    thumbs: ThumbCache,
     updater: UpdateManager,
     update_status: UpdateStatus,
     pending_props: Option<PendingProperties>,
@@ -355,6 +360,9 @@ pub struct VektorApp {
     internal_drag: Option<InternalDrag>,
     drop_hover_dir: Option<PathBuf>,
     pane_drop_zones: [Option<(ActivePane, egui::Rect, PathBuf)>; 2],
+    shelf_open: bool,
+    shelf_items: Vec<PathBuf>,
+    shelf_drop_rect: Option<egui::Rect>,
     open_with_cache: Option<(PathBuf, Vec<AppChoice>)>,
     pending_open_with_picker: Option<PathBuf>,
     archive_temp_dir: PathBuf,
@@ -450,6 +458,7 @@ impl VektorApp {
             job_mgr: JobManager::new(),
             preview: PreviewManager::new(),
             os_icons: OsIconCache::new(),
+            thumbs: ThumbCache::new(),
             updater,
             update_status,
             pending_props: None,
@@ -481,6 +490,9 @@ impl VektorApp {
             internal_drag: None,
             drop_hover_dir: None,
             pane_drop_zones: [None, None],
+            shelf_open: false,
+            shelf_items: Vec::new(),
+            shelf_drop_rect: None,
             open_with_cache: None,
             pending_open_with_picker: None,
             archive_temp_dir: crate::settings::app_data_dir()
@@ -919,6 +931,16 @@ impl VektorApp {
         self.pending_props = Some(jobs::spawn_inspect_properties(path));
     }
 
+    fn apply_relocated_paths(&mut self, pairs: &[(PathBuf, PathBuf)]) {
+        if pairs.is_empty() {
+            return;
+        }
+        relocate_shelf_paths(&mut self.shelf_items, pairs);
+        if self.settings.relocate_paths(pairs) {
+            self.save_settings();
+        }
+    }
+
     fn undo_last_rename(&mut self) {
         let Some(batch) = self.rename_undo_stack.pop() else {
             return;
@@ -946,6 +968,7 @@ impl VektorApp {
             self.set_notice(e, true);
             return;
         }
+        self.apply_relocated_paths(&undone_reversed);
         self.refresh_all_folder_tabs();
         if let Some(first) = restored_paths.first().cloned() {
             let pane = self.tabs[self.active_tab].active_mut();
@@ -1058,6 +1081,11 @@ impl VektorApp {
         if self.os_icons.poll(ctx) {
             any_pending = true;
         }
+        if self.settings.show_media_thumbnails
+            && (self.thumbs.poll(ctx) || self.thumbs.has_pending())
+        {
+            any_pending = true;
+        }
         let upd_poll = self.updater.poll();
         if let Some(ts) = upd_poll.checked_secs {
             self.settings.last_update_check_secs = ts;
@@ -1148,6 +1176,12 @@ impl VektorApp {
             for job in completed {
                 if matches!(job.kind, JobKind::Delete | JobKind::Trash | JobKind::Move) {
                     had_delete_or_move = true;
+                }
+                if job.kind == JobKind::Move
+                    && let Ok(pairs) = job.transferred_pairs.lock()
+                    && !pairs.is_empty()
+                {
+                    self.apply_relocated_paths(&pairs);
                 }
                 let err_opt = job.error.lock().ok().and_then(|mut g| g.take());
                 if let Some(err) = err_opt {
@@ -1611,6 +1645,7 @@ impl eframe::App for VektorApp {
         let ctx = ui.ctx().clone();
         self.drop_hover_dir = None;
         self.pane_drop_zones = [None, None];
+        self.shelf_drop_rect = None;
         let focused_now = ctx.input(|i| i.focused);
         if focused_now && !self.was_window_focused {
             self.refresh_os_clipboard_flag();
@@ -1662,6 +1697,7 @@ impl eframe::App for VektorApp {
         self.render_status_bar(ui, &palette);
         self.render_jobs_bar(ui, &palette);
         self.render_sidebar(ui, &palette);
+        self.render_drop_shelf(ui, &palette);
         self.render_preview_panel(ui, &palette);
         self.render_main_content(ui, &palette);
         self.render_modals(&ctx, &palette);
@@ -1974,7 +2010,7 @@ impl VektorApp {
                 if !search_active && in_folder && has_clip {
                     need_actions_w += 95.0;
                 }
-                let need_right_w = if in_folder { 415.0 } else { 215.0 };
+                let need_right_w = if in_folder { 495.0 } else { 295.0 };
 
                 let mut actions_inline = false;
                 let mut right_inline = false;
@@ -2210,6 +2246,7 @@ impl VektorApp {
     ) {
         #[derive(Clone, Copy)]
         enum RightToggle {
+            Shelf,
             Preview,
             Split,
             Terminal,
@@ -2217,6 +2254,7 @@ impl VektorApp {
         }
         let order: &[RightToggle] = if rtl_order {
             &[
+                RightToggle::Shelf,
                 RightToggle::Preview,
                 RightToggle::Split,
                 RightToggle::Terminal,
@@ -2228,11 +2266,30 @@ impl VektorApp {
                 RightToggle::Terminal,
                 RightToggle::Split,
                 RightToggle::Preview,
+                RightToggle::Shelf,
             ]
         };
         let active_dir = self.active_folder_path();
         for &item in order {
             match item {
+                RightToggle::Shelf => {
+                    let shelf_active = self.shelf_open;
+                    let shelf_lbl = if self.shelf_items.is_empty() {
+                        String::from(i18n::tr(ui_lang, "action-shelf"))
+                    } else {
+                        format!(
+                            "{} ({})",
+                            i18n::tr(ui_lang, "action-shelf"),
+                            self.shelf_items.len()
+                        )
+                    };
+                    if toolbar_chip(ui, p, shelf_active, &shelf_lbl, icons::draw_shelf_icon)
+                        .on_hover_text(i18n::tr(ui_lang, "action-shelf-tip"))
+                        .clicked()
+                    {
+                        self.shelf_open = !self.shelf_open;
+                    }
+                }
                 RightToggle::Preview => {
                     let preview_active = self.preview.open;
                     if toolbar_chip(
@@ -2512,7 +2569,17 @@ impl VektorApp {
                                 rect.min + Vec2::new(6.0, 4.0),
                                 Vec2::splat(16.0),
                             );
-                            icons::draw_star_icon(ui.painter(), icon_rect, p.accent);
+                            if let Some(rgb) = self.settings.folder_color(pf) {
+                                icons::draw_folder_icon_colored(
+                                    ui.painter(),
+                                    icon_rect,
+                                    p,
+                                    false,
+                                    Some(rgb),
+                                );
+                            } else {
+                                icons::draw_star_icon(ui.painter(), icon_rect, p.accent);
+                            }
                             ui.painter().text(
                                 rect.min + Vec2::new(28.0, 12.0),
                                 egui::Align2::LEFT_CENTER,
@@ -3342,7 +3409,18 @@ impl VektorApp {
                         ui.add_space(10.0);
                         let (icon_rect, _) =
                             ui.allocate_exact_size(Vec2::splat(48.0), Sense::hover());
-                        icons::draw_folder_icon(ui.painter(), icon_rect, p, false);
+                        let folder_col = self
+                            .preview
+                            .target_path
+                            .as_deref()
+                            .and_then(|pt| self.settings.folder_color(pt));
+                        icons::draw_folder_icon_colored(
+                            ui.painter(),
+                            icon_rect,
+                            p,
+                            false,
+                            folder_col,
+                        );
                         ui.add_space(10.0);
                         let suffix = if *capped { "+" } else { "" };
                         let extra = vec![
@@ -3671,6 +3749,449 @@ impl VektorApp {
                             }
                         });
                     });
+                }
+            });
+    }
+
+    fn add_paths_to_shelf(&mut self, incoming: &[PathBuf]) {
+        let added = merge_shelf_paths(&mut self.shelf_items, incoming);
+        if added > 0 {
+            self.shelf_open = true;
+            let msg = self.tf("notice-shelf-added", &[("count", Arg::Int(added as u64))]);
+            self.set_notice(msg, false);
+        } else if !incoming.is_empty() {
+            self.shelf_open = true;
+        }
+    }
+
+    fn render_drop_shelf(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let drag_from_shelf = self.internal_drag.as_ref().is_some_and(|d| d.from_shelf);
+        let has_dropped_files = ui.ctx().input(|i| !i.raw.dropped_files.is_empty());
+        let dragging_into_shelf = self.is_dragging_files(ui.ctx()) && !drag_from_shelf;
+        if !self.shelf_open && !dragging_into_shelf && !has_dropped_files {
+            return;
+        }
+
+        let ui_lang = self.ui_lang();
+        let cursor = ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()));
+
+        if !self.shelf_open {
+            egui::Panel::right("drop_shelf_peek")
+                .exact_size(124.0)
+                .resizable(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(p.sidebar_bg)
+                        .inner_margin(egui::Margin::symmetric(10, 12)),
+                )
+                .show(ui, |ui| {
+                    let full_rect = ui.max_rect().expand2(Vec2::new(10.0, 12.0));
+                    self.shelf_drop_rect = Some(full_rect);
+                    let hovered_drop =
+                        dragging_into_shelf && cursor.is_some_and(|pos| full_rect.contains(pos));
+
+                    ui.painter().vline(
+                        full_rect.left(),
+                        full_rect.top()..=full_rect.bottom(),
+                        Stroke::new(
+                            if hovered_drop { 2.0 } else { 1.0 },
+                            if hovered_drop { p.accent } else { p.border },
+                        ),
+                    );
+                    if hovered_drop {
+                        ui.painter().rect_filled(
+                            full_rect.shrink(1.0),
+                            CornerRadius::ZERO,
+                            Color32::from_rgba_unmultiplied(
+                                p.selected_bg.r(),
+                                p.selected_bg.g(),
+                                p.selected_bg.b(),
+                                120,
+                            ),
+                        );
+                    }
+                    ui.vertical_centered(|ui| {
+                        ui.add_space((ui.available_height() * 0.36).max(16.0));
+                        let (icon_r, _) =
+                            ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                        icons::draw_shelf_icon(
+                            ui.painter(),
+                            icon_r,
+                            if hovered_drop { p.accent } else { p.text_primary },
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(i18n::tr(ui_lang, "shelf-drop-peek"))
+                                .size(12.0)
+                                .strong()
+                                .color(if hovered_drop { p.accent } else { p.text_primary }),
+                        );
+                    });
+                });
+            return;
+        }
+
+        egui::Panel::right("drop_shelf_panel")
+            .default_size(230.0)
+            .min_size(190.0)
+            .max_size(340.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.sidebar_bg)
+                    .inner_margin(egui::Margin::symmetric(10, 10)),
+            )
+            .show(ui, |ui| {
+                let full_rect = ui.max_rect().expand2(Vec2::new(10.0, 10.0));
+                self.shelf_drop_rect = Some(full_rect);
+                let hovered_drop =
+                    dragging_into_shelf && cursor.is_some_and(|pos| full_rect.contains(pos));
+
+                ui.painter().vline(
+                    full_rect.left(),
+                    full_rect.top()..=full_rect.bottom(),
+                    Stroke::new(
+                        if hovered_drop { 2.0 } else { 1.0 },
+                        if hovered_drop { p.accent } else { p.border },
+                    ),
+                );
+                if hovered_drop {
+                    ui.painter().rect_filled(
+                        full_rect.shrink(1.0),
+                        CornerRadius::ZERO,
+                        Color32::from_rgba_unmultiplied(
+                            p.selected_bg.r(),
+                            p.selected_bg.g(),
+                            p.selected_bg.b(),
+                            110,
+                        ),
+                    );
+                }
+
+                let active_dir = self.active_folder_path();
+                let in_archive = self.is_in_archive();
+                let search_active = !self.tabs[self.active_tab].search_query.trim().is_empty();
+                let selected_now = if !in_archive || search_active {
+                    self.active_selected_paths()
+                } else {
+                    Vec::new()
+                };
+
+                let mut close_shelf = false;
+                let mut clear_shelf = false;
+                let mut start_batch_drag_pos: Option<egui::Pos2> = None;
+                let mut do_copy_here = false;
+                let mut do_move_here = false;
+                let mut do_pack_zip = false;
+                let mut add_selected = false;
+
+                ui.horizontal(|ui| {
+                    let count = self.shelf_items.len();
+                    let header = if count == 0 {
+                        String::from(i18n::tr(ui_lang, "shelf-title"))
+                    } else {
+                        format!("{} ({count})", i18n::tr(ui_lang, "shelf-title"))
+                    };
+                    ui.label(
+                        RichText::new(truncate_text(&header, 22))
+                            .size(12.5)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("x").clicked() {
+                            close_shelf = true;
+                        }
+                        if count > 0
+                            && ui
+                                .button(RichText::new(i18n::tr(ui_lang, "shelf-clear")).size(11.0))
+                                .clicked()
+                        {
+                            clear_shelf = true;
+                        }
+                    });
+                });
+
+                ui.separator();
+
+                let count = self.shelf_items.len();
+                if count > 0 {
+                    let drag_lbl = i18n::tf(
+                        ui_lang,
+                        "shelf-drag-all",
+                        &[("count", Arg::Int(count as u64))],
+                    );
+                    let drag_chip = ui.add_sized(
+                        Vec2::new(ui.available_width(), 26.0),
+                        egui::Button::new(RichText::new(drag_lbl).size(12.0).strong().color(p.accent))
+                            .fill(p.selected_bg)
+                            .stroke(Stroke::new(1.0, p.accent))
+                            .sense(Sense::click_and_drag()),
+                    );
+                    if drag_chip.drag_started_by(egui::PointerButton::Primary) {
+                        start_batch_drag_pos = drag_chip
+                            .interact_pointer_pos()
+                            .or(cursor)
+                            .or(Some(drag_chip.rect.center()));
+                    }
+
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+                        if active_dir.is_some() {
+                            if ui
+                                .button(
+                                    RichText::new(i18n::tr(ui_lang, "shelf-copy-here")).size(11.5),
+                                )
+                                .clicked()
+                            {
+                                do_copy_here = true;
+                            }
+                            if ui
+                                .button(
+                                    RichText::new(i18n::tr(ui_lang, "shelf-move-here")).size(11.5),
+                                )
+                                .clicked()
+                            {
+                                do_move_here = true;
+                            }
+                        }
+                        if ui
+                            .button(RichText::new(i18n::tr(ui_lang, "shelf-pack-zip")).size(11.5))
+                            .clicked()
+                        {
+                            do_pack_zip = true;
+                        }
+                        if !selected_now.is_empty()
+                            && ui
+                                .button(
+                                    RichText::new(i18n::tr(ui_lang, "shelf-add-selected"))
+                                        .size(11.5),
+                                )
+                                .clicked()
+                        {
+                            add_selected = true;
+                        }
+                    });
+                    ui.separator();
+                } else if !selected_now.is_empty() {
+                    if ui
+                        .button(RichText::new(i18n::tr(ui_lang, "shelf-add-selected")).size(11.5))
+                        .clicked()
+                    {
+                        add_selected = true;
+                    }
+                    ui.add_space(4.0);
+                }
+
+                let mut remove_idx: Option<usize> = None;
+                let mut reveal_item: Option<PathBuf> = None;
+                if self.shelf_items.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(i18n::tr(ui_lang, "shelf-empty-hint"))
+                            .size(11.5)
+                            .color(if hovered_drop { p.accent } else { p.text_secondary }),
+                    );
+                } else {
+                    ScrollArea::vertical()
+                        .id_salt("drop_shelf_items")
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 5.0;
+                            for idx in 0..self.shelf_items.len() {
+                                let item_path = self.shelf_items[idx].clone();
+                                let is_dir = item_path.is_dir();
+                                let fname = item_path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| item_path.to_string_lossy().to_string());
+                                let parent_name = item_path
+                                    .parent()
+                                    .and_then(|par| par.file_name())
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_default();
+                                let ext = item_path
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .unwrap_or("");
+                                let folder_col = if is_dir {
+                                    self.settings.folder_color(&item_path)
+                                } else {
+                                    None
+                                };
+
+                                egui::Frame::new()
+                                    .fill(p.card_bg)
+                                    .corner_radius(CornerRadius::same(4))
+                                    .stroke(Stroke::new(1.0, p.border))
+                                    .inner_margin(egui::Margin::symmetric(6, 5))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let (icon_rect, _) = ui.allocate_exact_size(
+                                                Vec2::splat(16.0),
+                                                Sense::hover(),
+                                            );
+                                            if is_dir {
+                                                icons::draw_folder_icon_colored(
+                                                    ui.painter(),
+                                                    icon_rect,
+                                                    p,
+                                                    false,
+                                                    folder_col,
+                                                );
+                                            } else {
+                                                paint_file_icon_cached(
+                                                    &mut self.os_icons,
+                                                    ui.painter(),
+                                                    icon_rect,
+                                                    p,
+                                                    "",
+                                                    ext,
+                                                    false,
+                                                );
+                                            }
+
+                                            ui.vertical(|ui| {
+                                                ui.spacing_mut().item_spacing.y = 1.0;
+                                                let max_name_w = (ui.available_width() - 20.0).max(40.0);
+                                                let chip_resp = ui
+                                                    .add_sized(
+                                                        Vec2::new(max_name_w, 16.0),
+                                                        egui::Label::new(
+                                                            RichText::new(truncate_text(&fname, 20))
+                                                                .size(11.5)
+                                                                .color(p.text_primary),
+                                                        )
+                                                        .sense(Sense::click_and_drag()),
+                                                    )
+                                                    .on_hover_text(item_path.to_string_lossy());
+                                                if chip_resp
+                                                    .drag_started_by(egui::PointerButton::Primary)
+                                                {
+                                                    start_batch_drag_pos = chip_resp
+                                                        .interact_pointer_pos()
+                                                        .or(cursor)
+                                                        .or(Some(chip_resp.rect.center()));
+                                                } else if chip_resp.double_clicked() {
+                                                    reveal_item = Some(item_path.clone());
+                                                }
+                                                if !parent_name.is_empty() {
+                                                    ui.label(
+                                                        RichText::new(truncate_text(&parent_name, 22))
+                                                            .size(10.0)
+                                                            .color(p.text_secondary),
+                                                    );
+                                                }
+                                            });
+
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new("x")
+                                                                    .size(10.5)
+                                                                    .color(p.text_secondary),
+                                                            )
+                                                            .frame(false),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        remove_idx = Some(idx);
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+                            }
+                        });
+                }
+
+                if let Some(pos) = start_batch_drag_pos
+                    && !self.shelf_items.is_empty()
+                {
+                    self.internal_drag = Some(InternalDrag {
+                        origin_pane: None,
+                        origin_dir: None,
+                        paths: self.shelf_items.clone(),
+                        start_pos: pos,
+                        active: true,
+                        from_shelf: true,
+                    });
+                }
+                if let Some(idx) = remove_idx
+                    && idx < self.shelf_items.len()
+                {
+                    self.shelf_items.remove(idx);
+                }
+                if let Some(item_path) = reveal_item
+                    && let Some(parent) = item_path.parent()
+                {
+                    self.navigate_and_select(parent.to_path_buf(), item_path);
+                }
+                if add_selected {
+                    self.add_paths_to_shelf(&selected_now);
+                }
+                if do_copy_here && let Some(dest) = active_dir.as_ref() {
+                    self.shelf_items
+                        .retain(|src| std::fs::symlink_metadata(src).is_ok());
+                    let valid: Vec<PathBuf> = self
+                        .shelf_items
+                        .iter()
+                        .filter(|src| !dest.starts_with(src.as_path()))
+                        .cloned()
+                        .collect();
+                    if !valid.is_empty() {
+                        self.job_mgr.spawn_paste(
+                            FileClipboard {
+                                op: ClipboardOp::Copy,
+                                paths: valid,
+                            },
+                            dest.clone(),
+                        );
+                    }
+                }
+                if do_move_here && let Some(dest) = active_dir.as_ref() {
+                    self.shelf_items
+                        .retain(|src| std::fs::symlink_metadata(src).is_ok());
+                    let valid: Vec<PathBuf> = self
+                        .shelf_items
+                        .iter()
+                        .filter(|src| {
+                            src.as_path() != dest.as_path()
+                                && !dest.starts_with(src.as_path())
+                                && src.parent() != Some(dest.as_path())
+                        })
+                        .cloned()
+                        .collect();
+                    if !valid.is_empty() {
+                        self.job_mgr.spawn_paste(
+                            FileClipboard {
+                                op: ClipboardOp::Cut,
+                                paths: valid.clone(),
+                            },
+                            dest.clone(),
+                        );
+                        remove_shelf_paths(&mut self.shelf_items, &valid);
+                    }
+                }
+                if do_pack_zip {
+                    self.shelf_items
+                        .retain(|p| std::fs::symlink_metadata(p).is_ok());
+                    let existing = self.shelf_items.clone();
+                    if !existing.is_empty()
+                        && let Some(dest_zip) = shelf_zip_target(active_dir.as_deref(), &existing)
+                    {
+                        self.job_mgr.spawn_compress(existing, dest_zip);
+                    }
+                }
+                if clear_shelf {
+                    self.shelf_items.clear();
+                }
+                if close_shelf {
+                    self.shelf_open = false;
                 }
             });
     }
@@ -4037,7 +4558,13 @@ impl VektorApp {
                             rect.min + Vec2::new(16.0, 12.0),
                             Vec2::splat(32.0),
                         );
-                        icons::draw_folder_icon(ui.painter(), icon_rect, p, false);
+                        icons::draw_folder_icon_colored(
+                            ui.painter(),
+                            icon_rect,
+                            p,
+                            false,
+                            self.settings.folder_color(pf),
+                        );
                         ui.painter().text(
                             rect.min + Vec2::new(16.0, 60.0),
                             egui::Align2::LEFT_CENTER,
@@ -4290,16 +4817,39 @@ impl VektorApp {
                                 Vec2::splat(icon_sz),
                             );
                             if it.is_dir {
-                                icons::draw_folder_icon(ui.painter(), icon_rect, p, it.is_hidden);
-                            } else {
-                                paint_file_icon_cached(
-                                    &mut self.os_icons,
+                                icons::draw_folder_icon_colored(
                                     ui.painter(),
                                     icon_rect,
                                     p,
-                                    &it.kind_label,
-                                    &it.extension,
                                     it.is_hidden,
+                                    if in_archive {
+                                        None
+                                    } else {
+                                        self.settings.folder_color(&it.path)
+                                    },
+                                );
+                            } else {
+                                let thumb_box = if self.settings.show_media_thumbnails && !in_archive
+                                {
+                                    Some(icon_rect)
+                                } else {
+                                    None
+                                };
+                                paint_item_thumb_or_icon(
+                                    &mut self.os_icons,
+                                    &mut self.thumbs,
+                                    ui.painter(),
+                                    p,
+                                    ThumbItemMeta {
+                                        path: &it.path,
+                                        modified_secs: it.modified_secs,
+                                        size_bytes: it.size,
+                                        kind_label: &it.kind_label,
+                                        ext: &it.extension,
+                                        is_hidden: it.is_hidden,
+                                    },
+                                    thumb_box,
+                                    icon_rect,
                                 );
                             }
 
@@ -4493,6 +5043,7 @@ impl VektorApp {
                                     paths: drag_paths,
                                     start_pos: press_origin.or(hover_ptr).unwrap_or(rect.center()),
                                     active: false,
+                                    from_shelf: false,
                                 });
                             }
 
@@ -4522,6 +5073,11 @@ impl VektorApp {
                             } else {
                                 Vec::new()
                             };
+                            let folder_color = if !in_archive && it.is_dir {
+                                self.settings.folder_color(&it.path)
+                            } else {
+                                None
+                            };
                             resp.context_menu(|ui| {
                                 if let Some(act) = render_item_context_menu(
                                     ui,
@@ -4533,6 +5089,7 @@ impl VektorApp {
                                     eff_sel_count,
                                     false,
                                     is_pinned,
+                                    folder_color,
                                     &cached_apps,
                                     if in_archive { Some(dir) } else { None },
                                 ) {
@@ -4588,21 +5145,47 @@ impl VektorApp {
                                     Vec2::splat(38.0),
                                 );
                                 if it.is_dir {
-                                    icons::draw_folder_icon(
+                                    icons::draw_folder_icon_colored(
                                         ui.painter(),
                                         icon_rect,
                                         p,
                                         it.is_hidden,
+                                        if in_archive {
+                                            None
+                                        } else {
+                                            self.settings.folder_color(&it.path)
+                                        },
                                     );
                                 } else {
-                                    paint_file_icon_cached(
+                                    let thumb_box = if self.settings.show_media_thumbnails
+                                        && !in_archive
+                                        && ui.is_rect_visible(rect)
+                                    {
+                                        Some(egui::Rect::from_center_size(
+                                            Pos2_add(
+                                                rect.min,
+                                                Vec2::new(rect.width() * 0.5, 32.0),
+                                            ),
+                                            Vec2::new(78.0, 48.0),
+                                        ))
+                                    } else {
+                                        None
+                                    };
+                                    paint_item_thumb_or_icon(
                                         &mut self.os_icons,
+                                        &mut self.thumbs,
                                         ui.painter(),
-                                        icon_rect,
                                         p,
-                                        &it.kind_label,
-                                        &it.extension,
-                                        it.is_hidden,
+                                        ThumbItemMeta {
+                                            path: &it.path,
+                                            modified_secs: it.modified_secs,
+                                            size_bytes: it.size,
+                                            kind_label: &it.kind_label,
+                                            ext: &it.extension,
+                                            is_hidden: it.is_hidden,
+                                        },
+                                        thumb_box,
+                                        icon_rect,
                                     );
                                 }
 
@@ -4670,6 +5253,7 @@ impl VektorApp {
                                         paths: drag_paths,
                                         start_pos: press_origin.or(hover_ptr).unwrap_or(rect.center()),
                                         active: false,
+                                        from_shelf: false,
                                     });
                                 }
 
@@ -4698,6 +5282,11 @@ impl VektorApp {
                                 } else {
                                     Vec::new()
                                 };
+                                let folder_color = if !in_archive && it.is_dir {
+                                    self.settings.folder_color(&it.path)
+                                } else {
+                                    None
+                                };
                                 resp.context_menu(|ui| {
                                     if let Some(act) = render_item_context_menu(
                                         ui,
@@ -4709,6 +5298,7 @@ impl VektorApp {
                                         eff_sel_count,
                                         false,
                                         is_pinned,
+                                        folder_color,
                                         &cached_apps,
                                         if in_archive { Some(dir) } else { None },
                                     ) {
@@ -5103,20 +5693,38 @@ impl VektorApp {
                     Vec2::splat(icon_sz),
                 );
                 if hit.is_dir {
-                    icons::draw_folder_icon(ui.painter(), icon_rect, p, hit.is_hidden);
+                    icons::draw_folder_icon_colored(
+                        ui.painter(),
+                        icon_rect,
+                        p,
+                        hit.is_hidden,
+                        self.settings.folder_color(&hit.full_path),
+                    );
                 } else {
                     let hit_ext = Path::new(&hit.name)
                         .extension()
                         .and_then(|e| e.to_str())
                         .unwrap_or("");
-                    paint_file_icon_cached(
+                    let thumb_box = if self.settings.show_media_thumbnails {
+                        Some(icon_rect)
+                    } else {
+                        None
+                    };
+                    paint_item_thumb_or_icon(
                         &mut self.os_icons,
+                        &mut self.thumbs,
                         ui.painter(),
-                        icon_rect,
                         p,
-                        &hit.kind_label,
-                        hit_ext,
-                        hit.is_hidden,
+                        ThumbItemMeta {
+                            path: &hit.full_path,
+                            modified_secs: hit.modified_secs,
+                            size_bytes: hit.size,
+                            kind_label: &hit.kind_label,
+                            ext: hit_ext,
+                            is_hidden: hit.is_hidden,
+                        },
+                        thumb_box,
+                        icon_rect,
                     );
                 }
 
@@ -5246,6 +5854,7 @@ impl VektorApp {
                         paths: drag_paths,
                         start_pos: press_origin.or(hover_ptr).unwrap_or(rect.center()),
                         active: false,
+                        from_shelf: false,
                     });
                 }
 
@@ -5277,6 +5886,11 @@ impl VektorApp {
                 } else {
                     Vec::new()
                 };
+                let folder_color = if hit.is_dir {
+                    self.settings.folder_color(&hit.full_path)
+                } else {
+                    None
+                };
                 item_resp.context_menu(|ui| {
                     if let Some(act) = render_item_context_menu(
                         ui,
@@ -5288,6 +5902,7 @@ impl VektorApp {
                         eff_sel_count,
                         true,
                         is_pinned,
+                        folder_color,
                         &cached_apps,
                         None,
                     ) {
@@ -5482,6 +6097,10 @@ impl VektorApp {
                                             }
                                             self.rename_undo_stack
                                                 .push(vec![(renamed.clone(), target.clone())]);
+                                            self.apply_relocated_paths(&[(
+                                                target.clone(),
+                                                renamed.clone(),
+                                            )]);
                                         }
                                         self.refresh_all_folder_tabs();
                                         let tab = &mut self.tabs[self.active_tab];
@@ -5627,6 +6246,11 @@ impl VektorApp {
                                             self.rename_undo_stack.remove(0);
                                         }
                                         self.rename_undo_stack.push(done_pairs.clone());
+                                        let reloc_pairs: Vec<(PathBuf, PathBuf)> = done_pairs
+                                            .iter()
+                                            .map(|(new_p, old_p)| (old_p.clone(), new_p.clone()))
+                                            .collect();
+                                        self.apply_relocated_paths(&reloc_pairs);
                                         self.refresh_all_folder_tabs();
                                         let tab = &mut self.tabs[self.active_tab];
                                         for (new_p, old_p) in &done_pairs {
@@ -5964,6 +6588,18 @@ impl VektorApp {
                             .changed()
                         {
                             changed = true;
+                        }
+                        if ui
+                            .checkbox(
+                                &mut self.settings.show_media_thumbnails,
+                                i18n::tr(ui_lang, "settings-show-thumbnails"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                            if !self.settings.show_media_thumbnails {
+                                self.thumbs.clear();
+                            }
                         }
                         if ui
                             .checkbox(
@@ -6335,6 +6971,19 @@ impl VektorApp {
             ItemContextAction::TogglePin(dir) => {
                 self.toggle_pin(&dir);
             }
+            ItemContextAction::SetFolderColor { path, rgb } => {
+                let selected = self.selected_paths_for_target(side, &path);
+                let dirs: Vec<PathBuf> = selected
+                    .into_iter()
+                    .filter(|target| target == &path || target.is_dir())
+                    .collect();
+                self.settings.set_folder_colors(&dirs, rgb);
+                self.save_settings();
+            }
+            ItemContextAction::AddToShelf(path) => {
+                let paths = self.selected_paths_for_target(side, &path);
+                self.add_paths_to_shelf(&paths);
+            }
             ItemContextAction::CopyOrCut { op, path } => {
                 let paths = self.selected_paths_for_target(side, &path);
                 let count = paths.len();
@@ -6642,6 +7291,13 @@ impl VektorApp {
                 .map(|df| df.path().to_path_buf())
                 .filter(|p| !p.as_os_str().is_empty())
                 .collect();
+            if !paths.is_empty()
+                && cursor.is_some_and(|pos| self.shelf_drop_rect.is_some_and(|r| r.contains(pos)))
+            {
+                self.add_paths_to_shelf(&paths);
+                self.internal_drag = None;
+                return;
+            }
             let dest = self
                 .drop_hover_dir
                 .clone()
@@ -6663,6 +7319,11 @@ impl VektorApp {
         }
 
         if hovered_os {
+            if cursor.is_some_and(|pos| self.shelf_drop_rect.is_some_and(|r| r.contains(pos))) {
+                self.paint_drag_badge(ctx, p, cursor, i18n::tr(ui_lang, "shelf-title"));
+                let _ = self.internal_drag.take();
+                return;
+            }
             let target_dir = self
                 .drop_hover_dir
                 .clone()
@@ -6700,7 +7361,13 @@ impl VektorApp {
 
         if !primary_down {
             if drag.active {
-                    let target_zone = cursor.and_then(|pos| self.pane_zone_at(pos));
+                if !drag.from_shelf
+                    && cursor.is_some_and(|pos| self.shelf_drop_rect.is_some_and(|r| r.contains(pos)))
+                {
+                    self.add_paths_to_shelf(&drag.paths);
+                    return;
+                }
+                let target_zone = cursor.and_then(|pos| self.pane_zone_at(pos));
                     let same_origin_bg = self.drop_hover_dir.is_none()
                         && target_zone.as_ref().is_some_and(|(tp, _, pd)| {
                             drag.origin_pane == Some(*tp)
@@ -6743,10 +7410,13 @@ impl VektorApp {
                         self.job_mgr.spawn_paste(
                             FileClipboard {
                                 op,
-                                paths: valid_paths,
+                                paths: valid_paths.clone(),
                             },
                             dest,
                         );
+                        if drag.from_shelf && op == ClipboardOp::Cut {
+                            remove_shelf_paths(&mut self.shelf_items, &valid_paths);
+                        }
                     }
                 } else if !dnd::supports_external_drag_out()
                     && hover_pos.is_none()
@@ -6774,7 +7444,11 @@ impl VektorApp {
                 return;
             }
 
-            if self.drop_hover_dir.is_none()
+            let over_shelf = !drag.from_shelf
+                && cursor.is_some_and(|pos| self.shelf_drop_rect.is_some_and(|r| r.contains(pos)));
+
+            if !over_shelf
+                && self.drop_hover_dir.is_none()
                 && let Some(pos) = cursor
                 && let Some((target_pane, pane_rect, pane_dir)) = self.pane_zone_at(pos)
                 && !(drag.origin_pane == Some(target_pane)
@@ -6798,16 +7472,20 @@ impl VektorApp {
             } else {
                 modifiers.ctrl
             };
-            let target_dir = self.drop_hover_dir.clone().or_else(|| {
-                cursor.and_then(|pos| {
-                    self.pane_zone_at(pos)
-                        .filter(|(tp, _, pd)| {
-                            !(drag.origin_pane == Some(*tp)
-                                && drag.origin_dir.as_deref() == Some(pd.as_path()))
-                        })
-                        .map(|(_, _, pd)| pd)
+            let target_dir = if over_shelf {
+                None
+            } else {
+                self.drop_hover_dir.clone().or_else(|| {
+                    cursor.and_then(|pos| {
+                        self.pane_zone_at(pos)
+                            .filter(|(tp, _, pd)| {
+                                !(drag.origin_pane == Some(*tp)
+                                    && drag.origin_dir.as_deref() == Some(pd.as_path()))
+                            })
+                            .map(|(_, _, pd)| pd)
+                    })
                 })
-            });
+            };
             let mut label = if count == 1 {
                 drag.paths[0]
                     .file_name()
@@ -6816,7 +7494,9 @@ impl VektorApp {
             } else {
                 i18n::tf(ui_lang, "drag-items", &[("count", Arg::Int(count as u64))])
             };
-            if let Some(ref td) = target_dir {
+            if over_shelf {
+                label = format!("{label} -> {}", i18n::tr(ui_lang, "shelf-title"));
+            } else if let Some(ref td) = target_dir {
                 let verb = if copy_mod {
                     i18n::tr(ui_lang, "drag-copy-to")
                 } else {
@@ -8261,6 +8941,81 @@ fn paint_pdf_page_sheet(
     }
 }
 
+struct ThumbItemMeta<'a> {
+    path: &'a Path,
+    modified_secs: i64,
+    size_bytes: u64,
+    kind_label: &'a str,
+    ext: &'a str,
+    is_hidden: bool,
+}
+
+fn paint_item_thumb_or_icon(
+    os_icons: &mut OsIconCache,
+    thumbs: &mut ThumbCache,
+    painter: &egui::Painter,
+    p: &Palette,
+    meta: ThumbItemMeta<'_>,
+    thumb_box: Option<egui::Rect>,
+    icon_rect: egui::Rect,
+) {
+    if let Some(box_rect) = thumb_box
+        && let Some(tex) =
+            thumbs.get_or_request(meta.path, meta.modified_secs, meta.size_bytes, meta.ext)
+    {
+        let [tw, th] = tex.resolution();
+        let tw = tw.max(1) as f32;
+        let th = th.max(1) as f32;
+        let scale = (box_rect.width() / tw).min(box_rect.height() / th);
+        let draw_size = Vec2::new((tw * scale).max(6.0), (th * scale).max(6.0));
+        let draw_rect = egui::Rect::from_center_size(box_rect.center(), draw_size);
+        let tint = if meta.is_hidden {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 130)
+        } else {
+            Color32::WHITE
+        };
+        painter.rect_filled(draw_rect, CornerRadius::ZERO, p.toolbar_bg);
+        painter.image(
+            tex.id(),
+            draw_rect,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
+            tint,
+        );
+        painter.rect_stroke(
+            draw_rect,
+            CornerRadius::ZERO,
+            Stroke::new(1.0, p.border),
+            egui::StrokeKind::Inside,
+        );
+        if media::is_video_ext(&crate::thumbs::normalize_ext(meta.ext))
+            && draw_rect.width() >= 28.0
+            && draw_rect.height() >= 20.0
+        {
+            let c = draw_rect.center();
+            painter.circle_filled(c, 8.5, Color32::from_black_alpha(155));
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    egui::Pos2::new(c.x - 2.4, c.y - 4.0),
+                    egui::Pos2::new(c.x + 4.4, c.y),
+                    egui::Pos2::new(c.x - 2.4, c.y + 4.0),
+                ],
+                Color32::WHITE,
+                Stroke::NONE,
+            ));
+        }
+        return;
+    }
+    paint_file_icon_cached(
+        os_icons,
+        painter,
+        icon_rect,
+        p,
+        meta.kind_label,
+        meta.ext,
+        meta.is_hidden,
+    );
+}
+
 fn paint_file_icon_cached(
     os_icons: &mut OsIconCache,
     painter: &egui::Painter,
@@ -8471,6 +9226,7 @@ fn render_item_context_menu(
     selected_count: usize,
     is_search_view: bool,
     is_pinned: bool,
+    folder_color: Option<[u8; 3]>,
     open_with_apps: &[AppChoice],
     archive_root: Option<&Path>,
 ) -> Option<ItemContextAction> {
@@ -8664,6 +9420,83 @@ fn render_item_context_menu(
         )
     {
         action = Some(ItemContextAction::TogglePin(path.to_path_buf()));
+        ui.close();
+    }
+
+    if is_dir {
+        ui.menu_button(i18n::tr(ui_lang, "ctx-folder-color"), |ui| {
+            apply_compact_menu_style(ui, p);
+            ui.set_min_width(196.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(6.0);
+                for &(key, rgb) in crate::settings::FOLDER_COLOR_PRESETS {
+                    let is_active = folder_color == Some(rgb);
+                    let (sw_rect, sw_resp) =
+                        ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+                    let c = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                    ui.painter().circle_filled(sw_rect.center(), 8.0, c);
+                    if is_active || sw_resp.hovered() {
+                        ui.painter().circle_stroke(
+                            sw_rect.center(),
+                            9.5,
+                            Stroke::new(if is_active { 2.0 } else { 1.0 }, p.text_primary),
+                        );
+                    }
+                    if sw_resp.on_hover_text(i18n::tr(ui_lang, key)).clicked() {
+                        action = Some(ItemContextAction::SetFolderColor {
+                            path: path.to_path_buf(),
+                            rgb: Some(rgb),
+                        });
+                        ui.close();
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            let mut custom_rgb = folder_color
+                .unwrap_or_else(|| [p.folder_fill.r(), p.folder_fill.g(), p.folder_fill.b()]);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(i18n::tr(ui_lang, "ctx-folder-color-custom"))
+                        .size(12.0)
+                        .color(p.text_primary),
+                );
+                if ui.color_edit_button_srgb(&mut custom_rgb).changed() {
+                    action = Some(ItemContextAction::SetFolderColor {
+                        path: path.to_path_buf(),
+                        rgb: Some(custom_rgb),
+                    });
+                }
+            });
+            if folder_color.is_some() {
+                menu_sep(ui, p);
+                if menu_btn(
+                    ui,
+                    p,
+                    i18n::tr(ui_lang, "ctx-folder-color-reset"),
+                    None,
+                    false,
+                ) {
+                    action = Some(ItemContextAction::SetFolderColor {
+                        path: path.to_path_buf(),
+                        rgb: None,
+                    });
+                    ui.close();
+                }
+            }
+        });
+    }
+
+    let shelf_lbl = if selected_count > 1 {
+        i18n::tf(
+            ui_lang,
+            "ctx-add-to-shelf-n",
+            &[("count", Arg::Int(selected_count as u64))],
+        )
+    } else {
+        String::from(i18n::tr(ui_lang, "ctx-add-to-shelf"))
+    };
+    if menu_btn(ui, p, shelf_lbl, None, false) {
+        action = Some(ItemContextAction::AddToShelf(path.to_path_buf()));
         ui.close();
     }
 
@@ -8881,9 +9714,61 @@ fn toolbar_chip(
     resp
 }
 
+const MAX_SHELF_ITEMS: usize = 500;
+
+fn merge_shelf_paths(shelf: &mut Vec<PathBuf>, incoming: &[PathBuf]) -> usize {
+    let mut added = 0usize;
+    for p in incoming {
+        if p.as_os_str().is_empty() || shelf.len() >= MAX_SHELF_ITEMS {
+            continue;
+        }
+        if !shelf.iter().any(|existing| existing == p) {
+            shelf.push(p.clone());
+            added += 1;
+        }
+    }
+    added
+}
+
+fn remove_shelf_paths(shelf: &mut Vec<PathBuf>, moved: &[PathBuf]) {
+    let moved_set: HashSet<&PathBuf> = moved.iter().collect();
+    shelf.retain(|p| !moved_set.contains(p));
+}
+
+fn relocate_shelf_paths(shelf: &mut [PathBuf], pairs: &[(PathBuf, PathBuf)]) {
+    for (old_p, new_p) in pairs {
+        if old_p == new_p || old_p.as_os_str().is_empty() || new_p.as_os_str().is_empty() {
+            continue;
+        }
+        for item in shelf.iter_mut() {
+            if item.starts_with(old_p) {
+                *item = match item.strip_prefix(old_p) {
+                    Ok(rel) if !rel.as_os_str().is_empty() => new_p.join(rel),
+                    _ => new_p.clone(),
+                };
+            }
+        }
+    }
+}
+
+fn shelf_zip_target(active_dir: Option<&Path>, items: &[PathBuf]) -> Option<PathBuf> {
+    if items.is_empty() {
+        return None;
+    }
+    if let Some(dir) = active_dir {
+        let candidate = dir.join("Shelf.zip");
+        return if std::fs::symlink_metadata(&candidate).is_err() {
+            Some(candidate)
+        } else {
+            Some(fs_ops::unique_target_path(dir, "Shelf.zip"))
+        };
+    }
+    archive::default_zip_target(items)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::apply_click_selection;
+    use super::{apply_click_selection, merge_shelf_paths, remove_shelf_paths, shelf_zip_target};
     use std::collections::HashSet;
     use std::path::PathBuf;
 
@@ -8938,5 +9823,38 @@ mod tests {
         }
         assert_eq!(super::truncate_text("abc", 3), "abc");
         assert_eq!(super::truncate_text("", 5), "");
+    }
+
+    #[test]
+    fn shelf_merge_remove_and_zip_target_behave_cleanly() {
+        let mut shelf = Vec::new();
+        let a = PathBuf::from("/tmp/dir1/a.txt");
+        let b = PathBuf::from("/tmp/dir2/b.png");
+        let empty = PathBuf::from("");
+
+        let added1 = merge_shelf_paths(&mut shelf, &[a.clone(), empty, b.clone(), a.clone()]);
+        assert_eq!(added1, 2);
+        assert_eq!(shelf, vec![a.clone(), b.clone()]);
+
+        let added2 = merge_shelf_paths(&mut shelf, std::slice::from_ref(&b));
+        assert_eq!(added2, 0);
+
+        remove_shelf_paths(&mut shelf, std::slice::from_ref(&a));
+        assert_eq!(shelf, vec![b.clone()]);
+
+        let dir = std::env::temp_dir().join(format!("vektor_shelf_zip_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target1 = shelf_zip_target(Some(&dir), &shelf).unwrap();
+        assert_eq!(target1, dir.join("Shelf.zip"));
+        std::fs::write(&target1, b"dummy").unwrap();
+        let target2 = shelf_zip_target(Some(&dir), &shelf).unwrap();
+        assert_ne!(target2, target1);
+        assert!(target2.file_name().unwrap().to_string_lossy().contains("Shelf"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(shelf_zip_target(None, &[]).is_none());
+        let fallback = shelf_zip_target(None, std::slice::from_ref(&b)).unwrap();
+        assert_eq!(fallback, PathBuf::from("/tmp/dir2/b.zip"));
     }
 }

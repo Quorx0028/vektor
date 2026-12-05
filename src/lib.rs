@@ -14,5 +14,6 @@ pub mod preview;
 pub mod search;
 pub mod settings;
 pub mod syntax;
+pub mod thumbs;
 pub mod ui;
 pub mod updater;
