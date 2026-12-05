@@ -139,27 +139,41 @@ pub fn standard_folders() -> Vec<StandardFolder> {
 /// Returns a localized display name for standard user directories (Desktop,
 /// Downloads, etc.) and falls back to the folder's actual name.
 pub fn localized_folder_name(path: &Path, is_ru: bool) -> String {
-    if is_ru {
-        if dirs::home_dir().as_deref() == Some(path) {
-            return String::from("Домашняя");
-        }
-        if dirs::desktop_dir().as_deref() == Some(path) {
-            return String::from("Рабочий стол");
-        }
-        if dirs::download_dir().as_deref() == Some(path) {
-            return String::from("Загрузки");
-        }
-        if dirs::document_dir().as_deref() == Some(path) {
-            return String::from("Документы");
-        }
-        if dirs::picture_dir().as_deref() == Some(path) {
-            return String::from("Фото");
-        }
-        if dirs::video_dir().as_deref() == Some(path) {
-            return String::from("Видео");
-        }
-        if dirs::audio_dir().as_deref() == Some(path) {
-            return String::from("Музыка");
+    localized_folder_name_lang(
+        path,
+        if is_ru {
+            crate::i18n::Language::Ru
+        } else {
+            crate::i18n::Language::En
+        },
+    )
+}
+
+/// Returns a localized display name for standard user directories in the chosen UI language.
+pub fn localized_folder_name_lang(path: &Path, lang: crate::i18n::Language) -> String {
+    if lang != crate::i18n::Language::En {
+        let key = if dirs::home_dir().as_deref() == Some(path) {
+            Some("folder-home")
+        } else if dirs::desktop_dir().as_deref() == Some(path) {
+            Some("folder-desktop")
+        } else if dirs::download_dir().as_deref() == Some(path) {
+            Some("folder-downloads")
+        } else if dirs::document_dir().as_deref() == Some(path) {
+            Some("folder-documents")
+        } else if dirs::picture_dir().as_deref() == Some(path) {
+            Some("folder-pictures")
+        } else if dirs::video_dir().as_deref() == Some(path) {
+            Some("folder-videos")
+        } else if dirs::audio_dir().as_deref() == Some(path) {
+            Some("folder-music")
+        } else {
+            None
+        };
+        if let Some(k) = key {
+            let label = crate::i18n::tr(lang, k);
+            if !label.is_empty() {
+                return label.to_string();
+            }
         }
     }
     path.file_name()
@@ -169,25 +183,36 @@ pub fn localized_folder_name(path: &Path, is_ru: bool) -> String {
 }
 
 pub fn format_bytes(bytes: u64) -> String {
-    format_bytes_localized(bytes, false)
+    format_bytes_lang(bytes, crate::i18n::Language::En)
 }
 
 pub fn format_bytes_localized(bytes: u64, is_ru: bool) -> String {
+    format_bytes_lang(
+        bytes,
+        if is_ru {
+            crate::i18n::Language::Ru
+        } else {
+            crate::i18n::Language::En
+        },
+    )
+}
+
+pub fn format_bytes_lang(bytes: u64, lang: crate::i18n::Language) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;
     const GB: f64 = MB * 1024.0;
     const TB: f64 = GB * 1024.0;
     let b = bytes as f64;
     if b >= TB {
-        format!("{:.2} {}", b / TB, if is_ru { "ТБ" } else { "TB" })
+        format!("{:.2} {}", b / TB, crate::i18n::tr(lang, "unit-tb"))
     } else if b >= GB {
-        format!("{:.1} {}", b / GB, if is_ru { "ГБ" } else { "GB" })
+        format!("{:.1} {}", b / GB, crate::i18n::tr(lang, "unit-gb"))
     } else if b >= MB {
-        format!("{:.1} {}", b / MB, if is_ru { "МБ" } else { "MB" })
+        format!("{:.1} {}", b / MB, crate::i18n::tr(lang, "unit-mb"))
     } else if b >= KB {
-        format!("{:.1} {}", b / KB, if is_ru { "КБ" } else { "KB" })
+        format!("{:.1} {}", b / KB, crate::i18n::tr(lang, "unit-kb"))
     } else {
-        format!("{bytes} {}", if is_ru { "Б" } else { "B" })
+        format!("{bytes} {}", crate::i18n::tr(lang, "unit-b"))
     }
 }
 

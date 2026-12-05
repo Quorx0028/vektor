@@ -4,6 +4,7 @@ pub mod dnd;
 pub mod docs;
 pub mod drives;
 pub mod fs_ops;
+pub mod i18n;
 pub mod indexer;
 pub mod jobs;
 pub mod media;

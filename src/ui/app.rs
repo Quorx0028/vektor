@@ -1,6 +1,7 @@
 use crate::archive;
 use crate::dnd::{self, AppChoice};
-use crate::drives::{self, DriveInfo, StandardFolder, format_bytes_localized, localized_folder_name};
+use crate::drives::{self, DriveInfo, StandardFolder, format_bytes_lang, localized_folder_name_lang};
+use crate::i18n::{self, Arg};
 use crate::fs_ops::{
     self, BatchCaseMode, BatchRenameOptions, ClipboardOp, FileClipboard, FileItem,
     ItemProperties, format_timestamp,
@@ -143,16 +144,10 @@ impl PaneState {
         }
     }
 
-    fn title(&self, is_ru: bool) -> String {
+    fn title(&self, ui_lang: Language) -> String {
         match &self.location {
-            Location::Home => {
-                if is_ru {
-                    String::from("Главная")
-                } else {
-                    String::from("Home")
-                }
-            }
-            Location::Folder(p) => localized_folder_name(p, is_ru),
+            Location::Home => String::from(i18n::tr(ui_lang, "common-home")),
+            Location::Folder(p) => localized_folder_name_lang(p, ui_lang),
             Location::Archive { archive, inner } => {
                 let arc_name = archive
                     .file_name()
@@ -255,8 +250,8 @@ impl TabState {
         }
     }
 
-    fn title(&self, is_ru: bool) -> String {
-        self.active().title(is_ru)
+    fn title(&self, ui_lang: Language) -> String {
+        self.active().title(ui_lang)
     }
 }
 
@@ -354,6 +349,7 @@ pub struct VektorApp {
     new_root_input: String,
     status_notice: Option<(String, bool, Instant)>,
     fonts_configured: bool,
+    cjk_font_rx: Option<std::sync::mpsc::Receiver<FontDefinitions>>,
     marquee: Option<MarqueeDrag>,
     marquee_candidate: Option<MarqueeCandidate>,
     internal_drag: Option<InternalDrag>,
@@ -366,8 +362,20 @@ pub struct VektorApp {
 
 impl VektorApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<PathBuf>) -> Self {
-        configure_fonts(&cc.egui_ctx);
         let settings = AppSettings::load();
+        let need_cjk = settings.language.needs_cjk_fallback();
+        configure_fonts(&cc.egui_ctx, need_cjk);
+        let cjk_font_rx = if !need_cjk {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                if let Some(fonts) = build_font_definitions(true) {
+                    let _ = tx.send(fonts);
+                }
+            });
+            Some(rx)
+        } else {
+            None
+        };
         apply_theme(&cc.egui_ctx, settings.theme, settings.accent);
 
         let mut initial_select: Option<PathBuf> = None;
@@ -467,6 +475,7 @@ impl VektorApp {
             new_root_input: String::new(),
             status_notice: None,
             fonts_configured: true,
+            cjk_font_rx,
             marquee: None,
             marquee_candidate: None,
             internal_drag: None,
@@ -480,12 +489,16 @@ impl VektorApp {
         }
     }
 
-    fn is_ru(&self) -> bool {
-        self.settings.language == Language::Ru
+    fn ui_lang(&self) -> Language {
+        self.settings.language
     }
 
-    fn t<'a>(&self, ru: &'a str, en: &'a str) -> &'a str {
-        if self.is_ru() { ru } else { en }
+    fn tr(&self, key: &str) -> &'static str {
+        i18n::tr(self.settings.language, key)
+    }
+
+    fn tf(&self, key: &str, args: &[(&str, Arg<'_>)]) -> String {
+        i18n::tf(self.settings.language, key, args)
     }
 
     fn set_notice(&mut self, msg: impl Into<String>, is_error: bool) {
@@ -496,7 +509,7 @@ impl VektorApp {
         match self.updater.apply_ready_update(true) {
             Ok(true) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Ok(false) => self.set_notice(
-                self.t("Обновление еще не готово", "Update is not ready yet"),
+                self.tr("notice-update-not-ready"),
                 false,
             ),
             Err(err) => {
@@ -862,12 +875,11 @@ impl VektorApp {
             self.clipboard_os_snapshot.clear();
         }
         self.clipboard = Some(FileClipboard { op, paths });
-        let msg = match (op, self.is_ru()) {
-            (ClipboardOp::Copy, true) => format!("Скопировано объектов: {count}"),
-            (ClipboardOp::Copy, false) => format!("Copied {count} item(s)"),
-            (ClipboardOp::Cut, true) => format!("Вырезано объектов: {count}"),
-            (ClipboardOp::Cut, false) => format!("Cut {count} item(s)"),
+        let key = match op {
+            ClipboardOp::Copy => "notice-clipboard-copied",
+            ClipboardOp::Cut => "notice-clipboard-cut",
         };
+        let msg = self.tf(key, &[("count", Arg::Int(count as u64))]);
         self.set_notice(msg, false);
     }
 
@@ -943,7 +955,7 @@ impl VektorApp {
                 self.preview.request_for(first);
             }
         }
-        self.set_notice(self.t("Переименование отменено", "Rename undone"), false);
+        self.set_notice(self.tr("notice-rename-undone"), false);
     }
 
     fn move_selection_by(&mut self, delta: isize) {
@@ -1130,7 +1142,7 @@ impl VektorApp {
 
         let completed = self.job_mgr.take_completed();
         if !completed.is_empty() {
-            let is_ru = self.is_ru();
+            let ui_lang = self.ui_lang();
             self.refresh_all_folder_tabs();
             let mut had_delete_or_move = false;
             for job in completed {
@@ -1140,11 +1152,7 @@ impl VektorApp {
                 let err_opt = job.error.lock().ok().and_then(|mut g| g.take());
                 if let Some(err) = err_opt {
                     let msg = if err == "Cancelled" {
-                        if is_ru {
-                            format!("Отменено: {}", job.label)
-                        } else {
-                            format!("Cancelled: {}", job.label)
-                        }
+                        i18n::tf(ui_lang, "notice-cancelled", &[("label", Arg::Str(&job.label))])
                     } else {
                         err
                     };
@@ -1158,20 +1166,15 @@ impl VektorApp {
                         self.tabs[self.active_tab].active_mut().selected =
                             created.iter().cloned().collect();
                     }
-                    let verb = match (job.kind, is_ru) {
-                        (JobKind::Copy, true) => "Скопировано",
-                        (JobKind::Copy, false) => "Copied",
-                        (JobKind::Move, true) => "Перемещено",
-                        (JobKind::Move, false) => "Moved",
-                        (JobKind::Trash, true) => "Перемещено в корзину",
-                        (JobKind::Trash, false) => "Moved to trash",
-                        (JobKind::Delete, true) => "Удалено",
-                        (JobKind::Delete, false) => "Deleted",
-                        (JobKind::Compress, true) => "Сжато",
-                        (JobKind::Compress, false) => "Compressed",
-                        (JobKind::Extract, true) => "Распаковано",
-                        (JobKind::Extract, false) => "Extracted",
+                    let verb_key = match job.kind {
+                        JobKind::Copy => "job-done-copy",
+                        JobKind::Move => "job-done-move",
+                        JobKind::Trash => "job-done-trash",
+                        JobKind::Delete => "job-done-delete",
+                        JobKind::Compress => "job-done-compress",
+                        JobKind::Extract => "job-done-extract",
                     };
+                    let verb = i18n::tr(ui_lang, verb_key);
                     self.set_notice(format!("{verb}: {}", job.label), false);
                 }
             }
@@ -1482,7 +1485,7 @@ impl VektorApp {
         {
             self.open_modal(ModalState::NewFolder {
                 parent,
-                name: String::from(self.t("Новая папка", "New Folder")),
+                name: String::from(self.tr("modal-new-folder")),
             });
         }
         if f2 && (!self.is_in_archive() || search_active) {
@@ -1614,8 +1617,25 @@ impl eframe::App for VektorApp {
         }
         self.was_window_focused = focused_now;
         if !self.fonts_configured {
-            configure_fonts(&ctx);
+            let need_cjk = self.settings.language.needs_cjk_fallback();
+            configure_fonts(&ctx, need_cjk);
             self.fonts_configured = true;
+        }
+        let mut clear_cjk_rx = false;
+        if let Some(ref rx) = self.cjk_font_rx {
+            match rx.try_recv() {
+                Ok(fonts) => {
+                    ctx.set_fonts(fonts);
+                    clear_cjk_rx = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    clear_cjk_rx = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if clear_cjk_rx {
+            self.cjk_font_rx = None;
         }
         let palette = apply_theme(&ctx, self.settings.theme, self.settings.accent);
 
@@ -1664,14 +1684,14 @@ impl VektorApp {
             .show(ui, |ui| {
                 let panel_rect = ui.max_rect();
                 ui.horizontal(|ui| {
-                    let is_ru = self.is_ru();
+                    let ui_lang = self.ui_lang();
                     let tab_count = self.tabs.len();
                     let mut switch_to = None;
                     let mut close_idx = None;
 
                     for i in 0..tab_count {
                         let is_active = i == self.active_tab;
-                        let title = self.tabs[i].title(is_ru);
+                        let title = self.tabs[i].title(ui_lang);
                         let bg = if is_active { p.window_bg } else { Color32::TRANSPARENT };
                         let border_col = if is_active { p.border } else { Color32::TRANSPARENT };
 
@@ -1720,7 +1740,7 @@ impl VektorApp {
 
                     if ui
                         .button(RichText::new("+").size(13.5))
-                        .on_hover_text(self.t("Новая вкладка (Ctrl/Cmd+T)", "New tab (Ctrl/Cmd+T)"))
+                        .on_hover_text(self.tr("nav-new-tab-tip"))
                         .clicked()
                     {
                         self.open_new_tab(Location::Home);
@@ -1729,7 +1749,7 @@ impl VektorApp {
                     let mut trigger_restart = false;
                     let mut trigger_download = false;
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let settings_lbl = self.t("Настройки", "Settings");
+                        let settings_lbl = self.tr("nav-settings");
                         if toolbar_chip(
                             ui,
                             p,
@@ -1745,14 +1765,11 @@ impl VektorApp {
                             UpdateStatus::ReadyToInstall { version } => {
                                 let label = format!(
                                     "{} v{version}",
-                                    self.t("Обновить до", "Update to")
+                                    self.tr("update-banner-to")
                                 );
                                 if ui
                                     .button(RichText::new(label).color(p.accent))
-                                    .on_hover_text(self.t(
-                                        "Установить скачанное обновление и перезапустить",
-                                        "Install downloaded update and restart",
-                                    ))
+                                    .on_hover_text(self.tr("update-banner-tip"))
                                     .clicked()
                                 {
                                     trigger_restart = true;
@@ -1761,7 +1778,7 @@ impl VektorApp {
                             UpdateStatus::Available { version, .. } => {
                                 let label = format!(
                                     "{} v{version}",
-                                    self.t("Скачать", "Download")
+                                    self.tr("settings-download")
                                 );
                                 if ui.button(RichText::new(label).color(p.accent)).clicked() {
                                     trigger_download = true;
@@ -1800,17 +1817,17 @@ impl VektorApp {
                     let can_fwd = active_pane.history_idx + 1 < active_pane.history.len();
                     let can_up = !matches!(active_pane.location, Location::Home);
 
-                    if icon_button(ui, p, can_back, self.t("Назад", "Back"), icons::draw_arrow_left) {
+                    if icon_button(ui, p, can_back, self.tr("nav-back"), icons::draw_arrow_left) {
                         self.go_back();
                     }
-                    if icon_button(ui, p, can_fwd, self.t("Вперед", "Forward"), icons::draw_arrow_right) {
+                    if icon_button(ui, p, can_fwd, self.tr("nav-forward"), icons::draw_arrow_right) {
                         self.go_forward();
                     }
                     if icon_button(
                         ui,
                         p,
                         can_up,
-                        self.t("Вверх (Backspace)", "Up (Backspace)"),
+                        self.tr("nav-up-tip"),
                         icons::draw_arrow_up,
                     ) {
                         self.go_up();
@@ -1819,7 +1836,7 @@ impl VektorApp {
                         ui,
                         p,
                         true,
-                        self.t("Обновить (F5)", "Refresh (F5)"),
+                        self.tr("nav-refresh-tip"),
                         icons::draw_refresh_icon,
                     ) {
                         self.refresh_active_tab();
@@ -1838,18 +1855,13 @@ impl VektorApp {
                     );
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let scope_lbl = match (self.settings.search_scope, self.is_ru()) {
-                            (SearchScope::AllIndexed, true) => "Все диски",
-                            (SearchScope::AllIndexed, false) => "All drives",
-                            (SearchScope::CurrentFolder, true) => "Эта папка",
-                            (SearchScope::CurrentFolder, false) => "This folder",
+                        let scope_lbl = match self.settings.search_scope {
+                            SearchScope::AllIndexed => self.tr("search-scope-all"),
+                            SearchScope::CurrentFolder => self.tr("search-scope-folder"),
                         };
                         if ui
                             .button(scope_lbl)
-                            .on_hover_text(self.t(
-                                "Где искать: все диски или текущая папка",
-                                "Where to search: all indexed drives or current folder",
-                            ))
+                            .on_hover_text(self.tr("search-scope-tip"))
                             .clicked()
                         {
                             self.settings.search_scope = match self.settings.search_scope {
@@ -1860,20 +1872,13 @@ impl VektorApp {
                             self.tabs[self.active_tab].last_search_key.clear();
                         }
 
-                        let content_lbl = if self.is_ru() {
-                            "Внутри файлов"
-                        } else {
-                            "Inside files"
-                        };
+                        let content_lbl = self.tr("search-inside-files");
                         if ui
                             .selectable_label(
                                 self.tabs[self.active_tab].search_content_mode,
                                 content_lbl,
                             )
-                            .on_hover_text(self.t(
-                                "Искать текст внутри файлов (или используйте in:\"фраза\")",
-                                "Search inside file contents (or use in:\"phrase\")",
-                            ))
+                            .on_hover_text(self.tr("search-inside-files-tip"))
                             .clicked()
                         {
                             let tab = &mut self.tabs[self.active_tab];
@@ -1881,20 +1886,14 @@ impl VektorApp {
                             tab.last_search_key.clear();
                         }
 
-                        let type_lbl = match (self.tabs[self.active_tab].search_type, self.is_ru()) {
-                            (SearchTypeFilter::All, true) => "Тип: Все",
-                            (SearchTypeFilter::All, false) => "Type: All",
-                            (SearchTypeFilter::FilesOnly, true) => "Только файлы",
-                            (SearchTypeFilter::FilesOnly, false) => "Files only",
-                            (SearchTypeFilter::FoldersOnly, true) => "Только папки",
-                            (SearchTypeFilter::FoldersOnly, false) => "Dirs only",
+                        let type_lbl = match self.tabs[self.active_tab].search_type {
+                            SearchTypeFilter::All => self.tr("search-type-all"),
+                            SearchTypeFilter::FilesOnly => self.tr("search-type-files"),
+                            SearchTypeFilter::FoldersOnly => self.tr("search-type-folders"),
                         };
                         if ui
                             .button(type_lbl)
-                            .on_hover_text(self.t(
-                                "Фильтр по типу: все, только файлы или только папки",
-                                "Filter by kind: all, files only, or folders only",
-                            ))
+                            .on_hover_text(self.tr("search-type-tip"))
                             .clicked()
                         {
                             let tab = &mut self.tabs[self.active_tab];
@@ -1918,11 +1917,8 @@ impl VektorApp {
                             tab.last_search_key.clear();
                         }
 
-                        let hint = self.t("Поиск...", "Search...");
-                        let tip = self.t(
-                            "Поиск (Ctrl/Cmd+F). ^начало, *.ext, ext:rs,md, size:>10mb, modified:7d, is:file, in:\"текст\"",
-                            "Search (Ctrl/Cmd+F). ^prefix, *.ext, ext:rs,md, size:>10mb, modified:7d, is:file, in:\"text\"",
-                        );
+                        let hint = self.tr("search-hint");
+                        let tip = self.tr("search-tip");
                         let search_w = ui.available_width().max(130.0);
                         let resp = ui
                             .add_sized(
@@ -1954,7 +1950,7 @@ impl VektorApp {
             )
             .show(ui, |ui| {
                 let panel_rect = ui.max_rect();
-                let is_ru = self.is_ru();
+                let ui_lang = self.ui_lang();
 
                 let search_active = !self.tabs[self.active_tab].search_query.trim().is_empty();
                 let in_folder = self.active_folder_path().is_some();
@@ -1978,7 +1974,7 @@ impl VektorApp {
                 if !search_active && in_folder && has_clip {
                     need_actions_w += 95.0;
                 }
-                let need_right_w = if in_folder { 395.0 } else { 205.0 };
+                let need_right_w = if in_folder { 415.0 } else { 215.0 };
 
                 let mut actions_inline = false;
                 let mut right_inline = false;
@@ -1989,7 +1985,7 @@ impl VektorApp {
                     if ui
                         .checkbox(
                             &mut self.settings.show_hidden,
-                            if is_ru { "Скрытые" } else { "Hidden" },
+                            i18n::tr(ui_lang, "view-hidden"),
                         )
                         .changed()
                     {
@@ -1998,7 +1994,7 @@ impl VektorApp {
                     if ui
                         .checkbox(
                             &mut self.settings.show_extensions,
-                            if is_ru { "Расширения" } else { "Extensions" },
+                            i18n::tr(ui_lang, "view-extensions"),
                         )
                         .changed()
                     {
@@ -2007,7 +2003,7 @@ impl VektorApp {
                     if ui
                         .checkbox(
                             &mut self.settings.folders_first,
-                            if is_ru { "Папки сверху" } else { "Folders first" },
+                            i18n::tr(ui_lang, "view-folders-first"),
                         )
                         .changed()
                     {
@@ -2026,7 +2022,7 @@ impl VektorApp {
                         ui,
                         p,
                         is_list,
-                        if is_ru { "Список" } else { "List" },
+                        i18n::tr(ui_lang, "view-list"),
                         icons::draw_list_icon,
                     )
                     .clicked()
@@ -2038,7 +2034,7 @@ impl VektorApp {
                         ui,
                         p,
                         !is_list,
-                        if is_ru { "Плитка" } else { "Tiles" },
+                        i18n::tr(ui_lang, "view-tiles"),
                         icons::draw_tiles_icon,
                     )
                     .clicked()
@@ -2049,28 +2045,25 @@ impl VektorApp {
 
                     ui.separator();
 
-                    let sort_label = match (self.settings.sort_by, is_ru) {
-                        (SortField::Name, true) => "Имя",
-                        (SortField::Name, false) => "Name",
-                        (SortField::Size, true) => "Размер",
-                        (SortField::Size, false) => "Size",
-                        (SortField::Modified, true) => "Дата",
-                        (SortField::Modified, false) => "Date",
-                        (SortField::Kind, true) => "Тип",
-                        (SortField::Kind, false) => "Type",
+                    let sort_key = |field| match field {
+                        SortField::Name => "sort-name",
+                        SortField::Size => "sort-size",
+                        SortField::Modified => "sort-date",
+                        SortField::Kind => "sort-type",
                     };
+                    let sort_label = i18n::tr(ui_lang, sort_key(self.settings.sort_by));
                     let dir_mark = if self.settings.sort_asc { "^" } else { "v" };
                     egui::ComboBox::from_id_salt("sort_combo")
                         .selected_text(format!("{sort_label} {dir_mark}"))
-                        .width(86.0)
+                        .width(106.0)
                         .show_ui(ui, |ui| {
-                            for (field, ru_name, en_name) in [
-                                (SortField::Name, "Имя", "Name"),
-                                (SortField::Size, "Размер", "Size"),
-                                (SortField::Modified, "Дата", "Date"),
-                                (SortField::Kind, "Тип", "Type"),
+                            for field in [
+                                SortField::Name,
+                                SortField::Size,
+                                SortField::Modified,
+                                SortField::Kind,
                             ] {
-                                let label = if is_ru { ru_name } else { en_name };
+                                let label = i18n::tr(ui_lang, sort_key(field));
                                 if ui
                                     .selectable_label(self.settings.sort_by == field, label)
                                     .clicked()
@@ -2084,13 +2077,13 @@ impl VektorApp {
                     actions_inline = has_context_actions && avail >= need_actions_w + need_right_w;
                     if actions_inline {
                         ui.separator();
-                        self.render_action_bar_context_buttons(ui, is_ru);
+                        self.render_action_bar_context_buttons(ui, ui_lang);
                     }
 
                     right_inline = ui.available_width() >= need_right_w;
                     if right_inline {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            self.render_action_bar_right_toggles(ui, p, is_ru, true);
+                            self.render_action_bar_right_toggles(ui, p, ui_lang, true);
                         });
                     }
                 });
@@ -2099,13 +2092,13 @@ impl VektorApp {
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         if has_context_actions && !actions_inline {
-                            self.render_action_bar_context_buttons(ui, is_ru);
+                            self.render_action_bar_context_buttons(ui, ui_lang);
                         }
                         if !right_inline {
                             if has_context_actions && !actions_inline {
                                 ui.separator();
                             }
-                            self.render_action_bar_right_toggles(ui, p, is_ru, false);
+                            self.render_action_bar_right_toggles(ui, p, ui_lang, false);
                         }
                     });
                 }
@@ -2119,7 +2112,7 @@ impl VektorApp {
             });
     }
 
-    fn render_action_bar_context_buttons(&mut self, ui: &mut egui::Ui, is_ru: bool) {
+    fn render_action_bar_context_buttons(&mut self, ui: &mut egui::Ui, ui_lang: Language) {
         let search_active = !self.tabs[self.active_tab].search_query.trim().is_empty();
         let in_archive = self.is_in_archive();
         if !(self.active_folder_path().is_some() || search_active || in_archive) {
@@ -2132,20 +2125,16 @@ impl VektorApp {
             && let Some(cur) = self.active_folder_path()
         {
             if ui
-                .button(if is_ru { "+ Папка" } else { "+ Folder" })
+                .button(i18n::tr(ui_lang, "action-new-folder-btn"))
                 .clicked()
             {
                 self.open_modal(ModalState::NewFolder {
                     parent: cur.clone(),
-                    name: String::from(if is_ru {
-                        "Новая папка"
-                    } else {
-                        "New Folder"
-                    }),
+                    name: String::from(i18n::tr(ui_lang, "modal-new-folder")),
                 });
             }
             if ui
-                .button(if is_ru { "+ Файл" } else { "+ File" })
+                .button(i18n::tr(ui_lang, "action-new-file-btn"))
                 .clicked()
             {
                 self.open_modal(ModalState::NewFile {
@@ -2158,19 +2147,13 @@ impl VektorApp {
                 .as_ref()
                 .is_some_and(|pfs| pfs.dir == cur);
             let sizes_lbl = if scanning_sizes {
-                if is_ru { "Размеры..." } else { "Sizing..." }
-            } else if is_ru {
-                "Размеры папок"
+                i18n::tr(ui_lang, "action-folder-sizes-busy")
             } else {
-                "Folder sizes"
+                i18n::tr(ui_lang, "action-folder-sizes")
             };
             if ui
                 .selectable_label(scanning_sizes, sizes_lbl)
-                .on_hover_text(if is_ru {
-                    "Посчитать размер всех подпапок в фоне"
-                } else {
-                    "Calculate subfolder disk sizes in background"
-                })
+                .on_hover_text(i18n::tr(ui_lang, "action-folder-sizes-tip"))
                 .clicked()
             {
                 self.start_folder_size_scan();
@@ -2180,22 +2163,14 @@ impl VektorApp {
                 self.tabs[self.active_tab].active().location.clone()
         {
             if ui
-                .button(if is_ru {
-                    "Распаковать архив"
-                } else {
-                    "Extract archive"
-                })
+                .button(i18n::tr(ui_lang, "action-extract-archive"))
                 .clicked()
             {
                 let dest = archive::default_extract_subdir(archive);
                 self.job_mgr.spawn_extract(archive.clone(), dest);
             }
             if ui
-                .button(if is_ru {
-                    "Открыть системно"
-                } else {
-                    "Open with OS"
-                })
+                .button(i18n::tr(ui_lang, "action-open-with-os"))
                 .clicked()
                 && let Err(e) = fs_ops::open_with_system(archive)
             {
@@ -2203,13 +2178,13 @@ impl VektorApp {
             }
         }
         if has_sel && (!in_archive || search_active) {
-            if ui.button(if is_ru { "Копировать" } else { "Copy" }).clicked() {
+            if ui.button(i18n::tr(ui_lang, "common-copy")).clicked() {
                 self.copy_selected(ClipboardOp::Copy);
             }
-            if ui.button(if is_ru { "Вырезать" } else { "Cut" }).clicked() {
+            if ui.button(i18n::tr(ui_lang, "common-cut")).clicked() {
                 self.copy_selected(ClipboardOp::Cut);
             }
-            if ui.button(if is_ru { "В корзину" } else { "Trash" }).clicked() {
+            if ui.button(i18n::tr(ui_lang, "common-trash")).clicked() {
                 let paths = self.active_selected_paths();
                 self.open_modal(ModalState::ConfirmDelete {
                     paths,
@@ -2220,7 +2195,7 @@ impl VektorApp {
         if !search_active
             && self.active_folder_path().is_some()
             && has_clip
-            && ui.button(if is_ru { "Вставить" } else { "Paste" }).clicked()
+            && ui.button(i18n::tr(ui_lang, "common-paste")).clicked()
         {
             self.paste_into_active();
         }
@@ -2230,7 +2205,7 @@ impl VektorApp {
         &mut self,
         ui: &mut egui::Ui,
         p: &Palette,
-        is_ru: bool,
+        ui_lang: Language,
         rtl_order: bool,
     ) {
         #[derive(Clone, Copy)]
@@ -2264,14 +2239,10 @@ impl VektorApp {
                         ui,
                         p,
                         preview_active,
-                        if is_ru { "Превью" } else { "Preview" },
+                        i18n::tr(ui_lang, "action-preview"),
                         icons::draw_preview_icon,
                     )
-                    .on_hover_text(if is_ru {
-                        "Быстрый просмотр (Пробел)"
-                    } else {
-                        "Quick Preview (Space)"
-                    })
+                    .on_hover_text(i18n::tr(ui_lang, "action-preview-tip"))
                     .clicked()
                     {
                         self.toggle_preview();
@@ -2283,14 +2254,10 @@ impl VektorApp {
                         ui,
                         p,
                         split_active,
-                        if is_ru { "2 панели" } else { "Split" },
+                        i18n::tr(ui_lang, "action-split"),
                         icons::draw_split_icon,
                     )
-                    .on_hover_text(if is_ru {
-                        "Двухпанельный режим (Ctrl/Cmd+\\)"
-                    } else {
-                        "Split View (Ctrl/Cmd+\\)"
-                    })
+                    .on_hover_text(i18n::tr(ui_lang, "action-split-tip"))
                     .clicked()
                     {
                         self.toggle_split_view();
@@ -2298,7 +2265,7 @@ impl VektorApp {
                 }
                 RightToggle::Terminal => {
                     if let Some(cur) = active_dir.as_ref()
-                        && ui.button(if is_ru { "Терминал" } else { "Terminal" }).clicked()
+                        && ui.button(i18n::tr(ui_lang, "action-terminal")).clicked()
                         && let Err(e) = fs_ops::open_in_terminal(cur)
                     {
                         self.set_notice(e, true);
@@ -2308,22 +2275,14 @@ impl VektorApp {
                     if let Some(cur) = active_dir.as_ref() {
                         let is_pinned = self.settings.pinned_folders.contains(cur);
                         let pin_lbl = if is_pinned {
-                            if is_ru { "В избранном" } else { "Pinned" }
-                        } else if is_ru {
-                            "В избранное"
+                            i18n::tr(ui_lang, "action-pinned")
                         } else {
-                            "Pin"
+                            i18n::tr(ui_lang, "action-pin")
                         };
                         let pin_tip = if is_pinned {
-                            if is_ru {
-                                "Убрать папку из избранного"
-                            } else {
-                                "Unpin folder from Favorites"
-                            }
-                        } else if is_ru {
-                            "Закрепить папку в избранном"
+                            i18n::tr(ui_lang, "action-unpin-tip")
                         } else {
-                            "Pin folder to Favorites"
+                            i18n::tr(ui_lang, "action-pin-tip")
                         };
                         if toolbar_chip(ui, p, is_pinned, pin_lbl, |painter, r, col| {
                             icons::draw_star_toggle(painter, r, col, is_pinned);
@@ -2341,7 +2300,7 @@ impl VektorApp {
 
     fn render_address_bar(&mut self, ui: &mut egui::Ui, p: &Palette, width: f32) {
         if self.editing_address {
-            let hint = self.t("Введите путь...", "Enter path...").to_string();
+            let hint = self.tr("nav-enter-path-hint").to_string();
             let resp = ui.add_sized(
                 Vec2::new(width, 22.0),
                 TextEdit::singleline(&mut self.address_input).hint_text(hint),
@@ -2377,7 +2336,7 @@ impl VektorApp {
                     self.set_notice(
                         format!(
                             "{}: {}",
-                            self.t("Путь не найден", "Path not found"),
+                            self.tr("nav-path-not-found"),
                             target.display()
                         ),
                         true,
@@ -2410,14 +2369,14 @@ impl VektorApp {
             .show(ui, |ui| {
                 ui.set_min_width((width - 14.0).max(80.0));
                 ui.set_min_height(18.0);
-                let is_ru = self.is_ru();
+                let ui_lang = self.ui_lang();
                 let loc = self.tabs[self.active_tab].active().location.clone();
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
                     if let Some(hit) = render_breadcrumbs_tail(
                         ui,
                         p,
-                        is_ru,
+                        ui_lang,
                         true,
                         &loc,
                         5,
@@ -2433,15 +2392,11 @@ impl VektorApp {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let edit_tip = if is_ru {
-                            "Нажмите, чтобы скопировать или изменить путь (Ctrl/Cmd+L)"
-                        } else {
-                            "Click to copy or edit path (Ctrl/Cmd+L)"
-                        };
+                        let edit_tip = i18n::tr(ui_lang, "nav-edit-path-tip");
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new(if is_ru { "Путь" } else { "Edit" })
+                                    RichText::new(i18n::tr(ui_lang, "nav-edit-path"))
                                         .size(11.0)
                                         .color(p.text_secondary),
                                 )
@@ -2489,7 +2444,7 @@ impl VektorApp {
             )
             .show(ui, |ui| {
                 let panel_rect = ui.max_rect();
-                let is_ru = self.is_ru();
+                let ui_lang = self.ui_lang();
                 ScrollArea::vertical().show(ui, |ui| {
                     let active_loc = self.tabs[self.active_tab].active().location.clone();
                     let is_home = matches!(active_loc, Location::Home)
@@ -2499,7 +2454,7 @@ impl VektorApp {
                         p,
                         is_home,
                         false,
-                        self.t("Главная", "Home"),
+                        self.tr("common-home"),
                         |painter, rect| icons::draw_home_icon(painter, rect, p.accent),
                     )
                     .clicked()
@@ -2511,7 +2466,7 @@ impl VektorApp {
                     if !pinned_clone.is_empty() {
                         ui.add_space(12.0);
                         ui.label(
-                            RichText::new(self.t("Избранное", "Pinned"))
+                            RichText::new(self.tr("sidebar-pinned"))
                                 .size(11.5)
                                 .strong()
                                 .color(p.text_secondary),
@@ -2525,7 +2480,7 @@ impl VektorApp {
                         let hover_ptr = ui.input(|i| i.pointer.hover_pos());
 
                         for pf in &pinned_clone {
-                            let name = localized_folder_name(pf, is_ru);
+                            let name = localized_folder_name_lang(pf, ui_lang);
                             let active = matches!(&active_loc, Location::Folder(cur) if cur == pf);
 
                             let (rect, resp) = ui.allocate_exact_size(
@@ -2573,7 +2528,7 @@ impl VektorApp {
                                 if menu_btn(
                                     ui,
                                     p,
-                                    self.t("Убрать из избранного", "Unpin"),
+                                    self.tr("action-unpin-tip"),
                                     None,
                                     false,
                                 ) {
@@ -2592,7 +2547,7 @@ impl VektorApp {
 
                     ui.add_space(12.0);
                     ui.label(
-                        RichText::new(self.t("Папки", "Folders"))
+                        RichText::new(self.tr("sidebar-folders"))
                             .size(11.5)
                             .strong()
                             .color(p.text_secondary),
@@ -2604,7 +2559,7 @@ impl VektorApp {
                     let std_hover_ptr = ui.input(|i| i.pointer.hover_pos());
                     let mut std_drop_candidate = None;
                     for sf in std_folders {
-                        let title = localized_folder_name(&sf.path, is_ru);
+                        let title = localized_folder_name_lang(&sf.path, ui_lang);
                         let active = matches!(&active_loc, Location::Folder(cur) if cur == &sf.path);
                         let expected_rect = egui::Rect::from_min_size(
                             ui.cursor().min,
@@ -2632,7 +2587,7 @@ impl VektorApp {
 
                     ui.add_space(12.0);
                     ui.label(
-                        RichText::new(self.t("Диски", "Drives"))
+                        RichText::new(self.tr("sidebar-drives"))
                             .size(11.5)
                             .strong()
                             .color(p.text_secondary),
@@ -2700,7 +2655,7 @@ impl VektorApp {
         if !self.preview.open {
             return;
         }
-        let is_ru = self.is_ru();
+        let ui_lang = self.ui_lang();
         let mut open_path_req: Option<PathBuf> = None;
         let mut copy_path_req: Option<PathBuf> = None;
         let mut sheet_select_req: Option<usize> = None;
@@ -2731,7 +2686,7 @@ impl VektorApp {
                         .and_then(|pt| pt.file_name())
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_else(|| {
-                            String::from(if is_ru { "Предпросмотр" } else { "Preview" })
+                            String::from(i18n::tr(ui_lang, "preview-title"))
                         });
                     ui.label(
                         RichText::new(truncate_text(&title, 30))
@@ -2750,7 +2705,7 @@ impl VektorApp {
                 if self.preview.is_loading() {
                     ui.add_space(12.0);
                     ui.label(
-                        RichText::new(if is_ru { "Загрузка..." } else { "Loading..." })
+                        RichText::new(i18n::tr(ui_lang, "common-loading"))
                             .color(p.text_secondary),
                     );
                     return;
@@ -2764,11 +2719,7 @@ impl VektorApp {
                 let Some(ref data) = self.preview.data else {
                     ui.add_space(12.0);
                     ui.label(
-                        RichText::new(if is_ru {
-                            "Выберите файл для просмотра"
-                        } else {
-                            "Select a file to preview"
-                        })
+                        RichText::new(i18n::tr(ui_lang, "preview-select-file"))
                         .color(p.text_secondary),
                     );
                     return;
@@ -2804,14 +2755,14 @@ impl VektorApp {
                         ui.add_space(10.0);
                         let res_val = format!("{orig_width} x {orig_height} px");
                         let extra = vec![(
-                            if is_ru { "Разрешение" } else { "Resolution" },
+                            i18n::tr(ui_lang, "preview-resolution"),
                             res_val,
                         )];
                         if let Some(ref meta) = meta_opt {
                             render_preview_meta_card(
                                 ui,
                                 p,
-                                is_ru,
+                                ui_lang,
                                 meta,
                                 &extra,
                                 &mut open_path_req,
@@ -2846,31 +2797,26 @@ impl VektorApp {
                             format!(
                                 "{}  |  {}: {line_lbl}  |  {}  |  {}",
                                 encoding,
-                                if is_ru { "Строк" } else { "Lines" },
-                                format_bytes_localized(*total_bytes, is_ru),
+                                i18n::tr(ui_lang, "preview-lines"),
+                                format_bytes_lang(*total_bytes, ui_lang),
                                 format_timestamp(meta.modified_secs),
                             )
                         } else {
                             format!(
                                 "{}  |  {}: {line_lbl}",
                                 encoding,
-                                if is_ru { "Строк" } else { "Lines" },
+                                i18n::tr(ui_lang, "preview-lines"),
                             )
                         };
                         ui.label(RichText::new(summary).size(11.0).color(p.text_secondary));
                         if *truncated {
+                            let total_sz = format_bytes_lang(*total_bytes, ui_lang);
                             ui.label(
-                                RichText::new(if is_ru {
-                                    format!(
-                                        "Показаны первые 64 КБ из {}",
-                                        format_bytes_localized(*total_bytes, true)
-                                    )
-                                } else {
-                                    format!(
-                                        "Showing first 64 KB of {}",
-                                        format_bytes_localized(*total_bytes, false)
-                                    )
-                                })
+                                RichText::new(i18n::tf(
+                                    ui_lang,
+                                    "preview-text-capped",
+                                    &[("size", Arg::Str(&total_sz))],
+                                ))
                                 .size(11.0)
                                 .color(p.text_secondary),
                             );
@@ -2881,7 +2827,7 @@ impl VektorApp {
                                 if ui
                                     .selectable_label(
                                         !self.preview.md_raw_mode,
-                                        if is_ru { "Чтение" } else { "Rendered" },
+                                        i18n::tr(ui_lang, "preview-md-rendered"),
                                     )
                                     .clicked()
                                 {
@@ -2893,7 +2839,7 @@ impl VektorApp {
                                 if ui
                                     .selectable_label(
                                         self.preview.md_raw_mode,
-                                        if is_ru { "Исходник" } else { "Source" },
+                                        i18n::tr(ui_lang, "preview-md-source"),
                                     )
                                     .clicked()
                                 {
@@ -2928,7 +2874,7 @@ impl VektorApp {
                         let active_match = render_preview_find_bar(
                             ui,
                             p,
-                            is_ru,
+                            ui_lang,
                             total_matches,
                             &mut self.preview.find_query,
                             &mut self.preview.find_match_idx,
@@ -2994,7 +2940,7 @@ impl VektorApp {
                             render_preview_path_footer(
                                 ui,
                                 p,
-                                is_ru,
+                                ui_lang,
                                 &meta.path,
                                 &mut open_path_req,
                                 &mut copy_path_req,
@@ -3005,20 +2951,18 @@ impl VektorApp {
                         let mut info_parts = vec![doc.format_label.clone()];
                         if let Some(pages) = doc.page_count {
                             let lbl = if doc.format_label.contains("PowerPoint") {
-                                if is_ru { "Слайдов" } else { "Slides" }
+                                i18n::tr(ui_lang, "preview-slides")
                             } else if doc.format_label.contains("Word") {
-                                if is_ru { "Абзацев" } else { "Paragraphs" }
-                            } else if is_ru {
-                                "Стр."
+                                i18n::tr(ui_lang, "preview-paragraphs")
                             } else {
-                                "Pages"
+                                i18n::tr(ui_lang, "preview-pages-short")
                             };
                             info_parts.push(format!("{lbl}: {pages}"));
                         }
                         if doc.word_count > 0 {
                             info_parts.push(format!(
                                 "{}: {}",
-                                if is_ru { "Слов" } else { "Words" },
+                                i18n::tr(ui_lang, "preview-words"),
                                 format_count(doc.word_count)
                             ));
                         }
@@ -3066,7 +3010,7 @@ impl VektorApp {
                             let active_match = render_preview_find_bar(
                                 ui,
                                 p,
-                                is_ru,
+                                ui_lang,
                                 doc_matches.len(),
                                 &mut self.preview.find_query,
                                 &mut self.preview.find_match_idx,
@@ -3107,11 +3051,7 @@ impl VektorApp {
                                     if doc.truncated {
                                         ui.add_space(4.0);
                                         ui.label(
-                                            RichText::new(if is_ru {
-                                                "Показана начальная часть документа"
-                                            } else {
-                                                "Showing initial portion of document"
-                                            })
+                                            RichText::new(i18n::tr(ui_lang, "preview-doc-capped"))
                                             .size(11.0)
                                             .color(p.text_secondary),
                                         );
@@ -3120,11 +3060,7 @@ impl VektorApp {
                         } else if self.preview.texture.is_none() {
                             ui.add_space(8.0);
                             ui.label(
-                                RichText::new(if is_ru {
-                                    "Текстовый слой не найден (возможно, скан или защищённый PDF)"
-                                } else {
-                                    "No extractable text layer found (possibly scanned or encrypted)"
-                                })
+                                RichText::new(i18n::tr(ui_lang, "preview-no-text-layer"))
                                 .size(11.5)
                                 .color(p.text_secondary),
                             );
@@ -3135,7 +3071,7 @@ impl VektorApp {
                             render_preview_path_footer(
                                 ui,
                                 p,
-                                is_ru,
+                                ui_lang,
                                 &meta.path,
                                 &mut open_path_req,
                                 &mut copy_path_req,
@@ -3146,7 +3082,7 @@ impl VektorApp {
                         render_pdf_book_preview(
                             ui,
                             p,
-                            is_ru,
+                            ui_lang,
                             book,
                             &mut self.preview.pdf,
                         );
@@ -3155,7 +3091,7 @@ impl VektorApp {
                             render_preview_path_footer(
                                 ui,
                                 p,
-                                is_ru,
+                                ui_lang,
                                 &meta.path,
                                 &mut open_path_req,
                                 &mut copy_path_req,
@@ -3167,7 +3103,7 @@ impl VektorApp {
                             RichText::new(format!(
                                 "{}  |  {}: {}",
                                 sp.format_label,
-                                if is_ru { "Листов" } else { "Sheets" },
+                                i18n::tr(ui_lang, "preview-sheets"),
                                 sp.sheets.len()
                             ))
                             .size(11.0)
@@ -3213,11 +3149,15 @@ impl VektorApp {
                             ui.label(
                                 RichText::new(format!(
                                     "{}: {}  |  {}: {}{}",
-                                    if is_ru { "Строк" } else { "Rows" },
+                                    i18n::tr(ui_lang, "preview-rows"),
                                     format_count(sheet.total_rows),
-                                    if is_ru { "Столбцов" } else { "Cols" },
+                                    i18n::tr(ui_lang, "preview-cols"),
                                     sheet.total_cols,
-                                    if sheet.truncated { " (preview cap)" } else { "" }
+                                    if sheet.truncated {
+                                        i18n::tr(ui_lang, "preview-sheet-capped")
+                                    } else {
+                                        ""
+                                    }
                                 ))
                                 .size(11.0)
                                 .color(p.text_secondary),
@@ -3259,7 +3199,7 @@ impl VektorApp {
                             render_preview_path_footer(
                                 ui,
                                 p,
-                                is_ru,
+                                ui_lang,
                                 &meta.path,
                                 &mut open_path_req,
                                 &mut copy_path_req,
@@ -3270,22 +3210,18 @@ impl VektorApp {
                         ui.label(
                             RichText::new(format!(
                                 "{}: {}  |  {}: {}  |  {}",
-                                if is_ru { "Файлов" } else { "Files" },
+                                i18n::tr(ui_lang, "preview-files"),
                                 format_count(arch.total_files),
-                                if is_ru { "Папок" } else { "Dirs" },
+                                i18n::tr(ui_lang, "preview-dirs"),
                                 format_count(arch.total_dirs),
-                                format_bytes_localized(arch.total_uncompressed, is_ru),
+                                format_bytes_lang(arch.total_uncompressed, ui_lang),
                             ))
                             .size(11.0)
                             .color(p.text_secondary),
                         );
                         if arch.truncated {
                             ui.label(
-                                RichText::new(if is_ru {
-                                    "Показаны первые 2 000 записей"
-                                } else {
-                                    "Showing first 2,000 entries"
-                                })
+                                RichText::new(i18n::tr(ui_lang, "preview-arch-capped"))
                                 .size(11.0)
                                 .color(p.text_secondary),
                             );
@@ -3313,9 +3249,9 @@ impl VektorApp {
                                                 Layout::right_to_left(Align::Center),
                                                 |ui| {
                                                     ui.label(
-                                                        RichText::new(format_bytes_localized(
+                                                        RichText::new(format_bytes_lang(
                                                             e.uncompressed_size,
-                                                            is_ru,
+                                                            ui_lang,
                                                         ))
                                                         .size(11.0)
                                                         .color(p.text_secondary),
@@ -3331,7 +3267,7 @@ impl VektorApp {
                             render_preview_path_footer(
                                 ui,
                                 p,
-                                is_ru,
+                                ui_lang,
                                 &meta.path,
                                 &mut open_path_req,
                                 &mut copy_path_req,
@@ -3342,7 +3278,7 @@ impl VektorApp {
                         render_media_preview_card(
                             ui,
                             p,
-                            is_ru,
+                            ui_lang,
                             false,
                             kind_label,
                             &self.preview.media,
@@ -3354,7 +3290,7 @@ impl VektorApp {
                             render_preview_meta_card(
                                 ui,
                                 p,
-                                is_ru,
+                                ui_lang,
                                 meta,
                                 &[],
                                 &mut open_path_req,
@@ -3371,7 +3307,7 @@ impl VektorApp {
                         render_media_preview_card(
                             ui,
                             p,
-                            is_ru,
+                            ui_lang,
                             true,
                             kind_label,
                             &self.preview.media,
@@ -3382,7 +3318,7 @@ impl VektorApp {
                         let mut extra = Vec::new();
                         if let Some((w, h)) = self.preview.media.status.natural_size {
                             extra.push((
-                                if is_ru { "Разрешение" } else { "Resolution" },
+                                i18n::tr(ui_lang, "preview-resolution"),
                                 format!("{w} x {h} px"),
                             ));
                         }
@@ -3390,7 +3326,7 @@ impl VektorApp {
                             render_preview_meta_card(
                                 ui,
                                 p,
-                                is_ru,
+                                ui_lang,
                                 meta,
                                 &extra,
                                 &mut open_path_req,
@@ -3411,19 +3347,19 @@ impl VektorApp {
                         let suffix = if *capped { "+" } else { "" };
                         let extra = vec![
                             (
-                                if is_ru { "Внутри" } else { "Direct items" },
+                                i18n::tr(ui_lang, "preview-dir-inside"),
                                 format_count(*direct_items),
                             ),
                             (
-                                if is_ru { "Объем" } else { "Scanned size" },
-                                format!("{}{suffix}", format_bytes_localized(*size_bytes, is_ru)),
+                                i18n::tr(ui_lang, "preview-dir-volume"),
+                                format!("{}{suffix}", format_bytes_lang(*size_bytes, ui_lang)),
                             ),
                         ];
                         if let Some(ref meta) = meta_opt {
                             render_preview_meta_card(
                                 ui,
                                 p,
-                                is_ru,
+                                ui_lang,
                                 meta,
                                 &extra,
                                 &mut open_path_req,
@@ -3440,15 +3376,15 @@ impl VektorApp {
                             let summary = if let Some(ref meta) = meta_opt {
                                 format!(
                                     "Hex ({} / {})  |  {}",
-                                    format_bytes_localized(head_bytes.len() as u64, is_ru),
-                                    format_bytes_localized(*size_bytes, is_ru),
+                                    format_bytes_lang(head_bytes.len() as u64, ui_lang),
+                                    format_bytes_lang(*size_bytes, ui_lang),
                                     format_timestamp(meta.modified_secs),
                                 )
                             } else {
                                 format!(
                                     "{kind_label}  |  Hex ({} / {})",
-                                    format_bytes_localized(head_bytes.len() as u64, is_ru),
-                                    format_bytes_localized(*size_bytes, is_ru),
+                                    format_bytes_lang(head_bytes.len() as u64, ui_lang),
+                                    format_bytes_lang(*size_bytes, ui_lang),
                                 )
                             };
                             ui.label(RichText::new(summary).size(11.0).color(p.text_secondary));
@@ -3466,7 +3402,7 @@ impl VektorApp {
                             let active_match = render_preview_find_bar(
                                 ui,
                                 p,
-                                is_ru,
+                                ui_lang,
                                 hex_matches.len(),
                                 &mut self.preview.find_query,
                                 &mut self.preview.find_match_idx,
@@ -3510,7 +3446,7 @@ impl VektorApp {
                                 render_preview_path_footer(
                                     ui,
                                     p,
-                                    is_ru,
+                                    ui_lang,
                                     &meta.path,
                                     &mut open_path_req,
                                     &mut copy_path_req,
@@ -3535,11 +3471,7 @@ impl VektorApp {
                             );
                             ui.add_space(8.0);
                             ui.label(
-                                RichText::new(if is_ru {
-                                    "Встроенный предпросмотр недоступен для этого формата"
-                                } else {
-                                    "Inline preview unavailable for this file format"
-                                })
+                                RichText::new(i18n::tr(ui_lang, "preview-unavailable"))
                                 .size(11.5)
                                 .color(p.text_secondary),
                             );
@@ -3548,7 +3480,7 @@ impl VektorApp {
                                 render_preview_meta_card(
                                     ui,
                                     p,
-                                    is_ru,
+                                    ui_lang,
                                     meta,
                                     &[],
                                     &mut open_path_req,
@@ -3558,8 +3490,8 @@ impl VektorApp {
                                 ui.label(
                                     RichText::new(format!(
                                         "{}: {kind_label} ({})",
-                                        if is_ru { "Тип" } else { "Kind" },
-                                        format_bytes_localized(*size_bytes, is_ru)
+                                        i18n::tr(ui_lang, "preview-kind"),
+                                        format_bytes_lang(*size_bytes, ui_lang)
                                     ))
                                     .size(12.0)
                                     .color(p.text_secondary),
@@ -3593,7 +3525,7 @@ impl VektorApp {
         }
         if let Some(path) = copy_path_req {
             ui.ctx().copy_text(path.to_string_lossy().to_string());
-            self.set_notice(self.t("Путь скопирован", "Path copied"), false);
+            self.set_notice(self.tr("notice-path-copied"), false);
         }
     }
 
@@ -3612,23 +3544,21 @@ impl VektorApp {
                     Stroke::new(1.0, p.border),
                 );
                 ui.horizontal(|ui| {
-                    let is_ru = self.is_ru();
+                    let ui_lang = self.ui_lang();
                     let tab = &self.tabs[self.active_tab];
                     let active_pane = tab.active();
                     let left_text = if let Some(ref resp) = tab.search_response {
-                        format!(
-                            "{}: {}",
-                            self.t("Найдено", "Found"),
-                            format_count(resp.total_matches)
-                        )
+                        let cnt = format_count(resp.total_matches);
+                        i18n::tf(ui_lang, "status-found", &[("count", Arg::Str(&cnt))])
                     } else if matches!(active_pane.location, Location::Home) {
-                        format!(
-                            "{}: {}",
-                            self.t("Дисков", "Drives"),
-                            self.drives.len()
+                        i18n::tf(
+                            ui_lang,
+                            "status-drives",
+                            &[("count", Arg::Int(self.drives.len() as u64))],
                         )
                     } else {
                         let sel_count = active_pane.selected.len();
+                        let items_cnt = format_count(active_pane.items.len());
                         if sel_count > 0 {
                             let sel_bytes: u64 = active_pane
                                 .items
@@ -3636,20 +3566,19 @@ impl VektorApp {
                                 .filter(|it| active_pane.selected.contains(&it.path) && !it.is_dir)
                                 .map(|it| it.size)
                                 .sum();
-                            format!(
-                                "{}: {}, {}: {} ({})",
-                                self.t("Объектов", "Items"),
-                                format_count(active_pane.items.len()),
-                                self.t("выбрано", "selected"),
-                                sel_count,
-                                format_bytes_localized(sel_bytes, is_ru)
+                            let sel_s = format_count(sel_count);
+                            let sz_s = format_bytes_lang(sel_bytes, ui_lang);
+                            i18n::tf(
+                                ui_lang,
+                                "status-items-selected",
+                                &[
+                                    ("count", Arg::Str(&items_cnt)),
+                                    ("selected", Arg::Str(&sel_s)),
+                                    ("size", Arg::Str(&sz_s)),
+                                ],
                             )
                         } else {
-                            format!(
-                                "{}: {}",
-                                self.t("Объектов", "Items"),
-                                format_count(active_pane.items.len())
-                            )
+                            i18n::tf(ui_lang, "status-items", &[("count", Arg::Str(&items_cnt))])
                         }
                     };
                     ui.label(RichText::new(left_text).size(11.5).color(p.text_secondary));
@@ -3657,11 +3586,11 @@ impl VektorApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let scanning = self.index_mgr.is_scanning.load(Ordering::Relaxed);
                         let index_txt = if scanning {
-                            let cnt = self.index_mgr.scanned_count.load(Ordering::Relaxed);
-                            format!("{}: {}...", self.t("Индексация", "Scanning"), format_count(cnt))
+                            let cnt = format_count(self.index_mgr.scanned_count.load(Ordering::Relaxed));
+                            i18n::tf(ui_lang, "status-scanning", &[("count", Arg::Str(&cnt))])
                         } else {
-                            let cnt = self.index_mgr.total_count.load(Ordering::Relaxed);
-                            format!("{}: {}", self.t("Индекс", "Index"), format_count(cnt))
+                            let cnt = format_count(self.index_mgr.total_count.load(Ordering::Relaxed));
+                            i18n::tf(ui_lang, "status-index", &[("count", Arg::Str(&cnt))])
                         };
                         ui.label(RichText::new(index_txt).size(11.5).color(p.text_secondary));
                     });
@@ -3673,7 +3602,7 @@ impl VektorApp {
         if self.job_mgr.jobs.is_empty() {
             return;
         }
-        let is_ru = self.is_ru();
+        let ui_lang = self.ui_lang();
         egui::Panel::bottom("jobs_bar")
             .frame(
                 egui::Frame::new()
@@ -3689,28 +3618,25 @@ impl VektorApp {
                 );
                 for job in &self.job_mgr.jobs {
                     ui.horizontal(|ui| {
-                        let verb = match (job.kind, is_ru) {
-                            (JobKind::Copy, true) => "Копирование",
-                            (JobKind::Copy, false) => "Copying",
-                            (JobKind::Move, true) => "Перемещение",
-                            (JobKind::Move, false) => "Moving",
-                            (JobKind::Trash, true) => "Корзина",
-                            (JobKind::Trash, false) => "Trashing",
-                            (JobKind::Delete, true) => "Удаление",
-                            (JobKind::Delete, false) => "Deleting",
-                            (JobKind::Compress, true) => "Архивация",
-                            (JobKind::Compress, false) => "Compressing",
-                            (JobKind::Extract, true) => "Распаковка",
-                            (JobKind::Extract, false) => "Extracting",
-                        };
+                        let verb = i18n::tr(
+                            ui_lang,
+                            match job.kind {
+                                JobKind::Copy => "job-running-copy",
+                                JobKind::Move => "job-running-move",
+                                JobKind::Trash => "job-running-trash",
+                                JobKind::Delete => "job-running-delete",
+                                JobKind::Compress => "job-running-compress",
+                                JobKind::Extract => "job-running-extract",
+                            },
+                        );
                         let bt = job.bytes_total.load(Ordering::Relaxed);
                         let bd = job.bytes_done.load(Ordering::Relaxed);
                         let info = if bt > 0 {
                             format!(
                                 "{verb}: {} ({} / {})",
                                 job.label,
-                                format_bytes_localized(bd, is_ru),
-                                format_bytes_localized(bt, is_ru)
+                                format_bytes_lang(bd, ui_lang),
+                                format_bytes_lang(bt, ui_lang)
                             )
                         } else {
                             let id = job.items_done.load(Ordering::Relaxed);
@@ -3736,11 +3662,9 @@ impl VektorApp {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let cancelling = job.cancelled.load(Ordering::Relaxed);
                             let btn_lbl = if cancelling {
-                                if is_ru { "Отмена..." } else { "Cancelling..." }
-                            } else if is_ru {
-                                "Отмена"
+                                i18n::tr(ui_lang, "common-cancelling")
                             } else {
-                                "Cancel"
+                                i18n::tr(ui_lang, "common-cancel")
                             };
                             if ui.add_enabled(!cancelling, egui::Button::new(btn_lbl)).clicked() {
                                 job.cancelled.store(true, Ordering::Relaxed);
@@ -3832,7 +3756,7 @@ impl VektorApp {
         in_split: bool,
     ) {
         let is_active = self.tabs[self.active_tab].active_pane == side;
-        let is_ru = self.is_ru();
+        let ui_lang = self.ui_lang();
         let mut loc = self.tabs[self.active_tab].pane(side).location.clone();
 
         if in_split {
@@ -3862,7 +3786,7 @@ impl VektorApp {
                         if let Some(BreadcrumbClick::Navigate(target)) = render_breadcrumbs_tail(
                             ui,
                             p,
-                            is_ru,
+                            ui_lang,
                             is_active,
                             &loc,
                             3,
@@ -3880,7 +3804,7 @@ impl VektorApp {
                                     ui,
                                     p,
                                     true,
-                                    if is_ru { "Вверх" } else { "Up" },
+                                    i18n::tr(ui_lang, "nav-up"),
                                     icons::draw_arrow_up,
                                 )
                             {
@@ -3970,10 +3894,10 @@ impl VektorApp {
     }
 
     fn render_home_view(&mut self, ui: &mut egui::Ui, p: &Palette, side: ActivePane) {
-        let is_ru = self.is_ru();
+        let ui_lang = self.ui_lang();
         ScrollArea::vertical().show(ui, |ui| {
             ui.label(
-                RichText::new(if is_ru { "Диски" } else { "Drives" })
+                RichText::new(i18n::tr(ui_lang, "sidebar-drives"))
                     .size(14.5)
                     .strong()
                     .color(p.text_primary),
@@ -4034,19 +3958,13 @@ impl VektorApp {
                     ui.painter()
                         .rect_filled(fill, CornerRadius::same(3), fill_col);
 
-                    let free_txt = if is_ru {
-                        format!(
-                            "{} свободно из {}",
-                            format_bytes_localized(d.available_bytes, true),
-                            format_bytes_localized(d.total_bytes, true),
-                        )
-                    } else {
-                        format!(
-                            "{} free of {}",
-                            format_bytes_localized(d.available_bytes, false),
-                            format_bytes_localized(d.total_bytes, false),
-                        )
-                    };
+                    let avail_s = format_bytes_lang(d.available_bytes, ui_lang);
+                    let total_s = format_bytes_lang(d.total_bytes, ui_lang);
+                    let free_txt = i18n::tf(
+                        ui_lang,
+                        "home-drive-free",
+                        &[("avail", Arg::Str(&avail_s)), ("total", Arg::Str(&total_s))],
+                    );
                     ui.painter().text(
                         rect.min + Vec2::new(64.0, 56.0),
                         egui::Align2::LEFT_CENTER,
@@ -4072,11 +3990,7 @@ impl VektorApp {
                         if menu_btn(
                             ui,
                             p,
-                            if is_ru {
-                                "Открыть в новой вкладке"
-                            } else {
-                                "Open in new tab"
-                            },
+                            i18n::tr(ui_lang, "home-open-new-tab"),
                             None,
                             false,
                         ) {
@@ -4089,11 +4003,7 @@ impl VektorApp {
 
             ui.add_space(24.0);
             ui.label(
-                RichText::new(if is_ru {
-                    "Закрепленные папки"
-                } else {
-                    "Pinned Folders"
-                })
+                RichText::new(i18n::tr(ui_lang, "home-pinned-folders"))
                 .size(14.5)
                 .strong()
                 .color(p.text_primary),
@@ -4103,11 +4013,7 @@ impl VektorApp {
             let pinned = self.settings.pinned_folders.clone();
             if pinned.is_empty() {
                 ui.label(
-                    RichText::new(if is_ru {
-                        "Чтобы закрепить папку, откройте её и нажмите «В избранное»."
-                    } else {
-                        "Open any folder and click Pin to add it here."
-                    })
+                    RichText::new(i18n::tr(ui_lang, "home-pinned-empty"))
                     .size(12.5)
                     .color(p.text_secondary),
                 );
@@ -4115,7 +4021,7 @@ impl VektorApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::splat(12.0);
                     for pf in &pinned {
-                        let name = localized_folder_name(pf, is_ru);
+                        let name = localized_folder_name_lang(pf, ui_lang);
                         let (rect, resp) =
                             ui.allocate_exact_size(Vec2::new(152.0, 80.0), Sense::click());
                         let bg = if resp.hovered() { p.card_hover } else { p.card_bg };
@@ -4156,11 +4062,7 @@ impl VektorApp {
                             if menu_btn(
                                 ui,
                                 p,
-                                if is_ru {
-                                    "Открыть в новой вкладке"
-                                } else {
-                                    "Open in new tab"
-                                },
+                                i18n::tr(ui_lang, "home-open-new-tab"),
                                 None,
                                 false,
                             ) {
@@ -4170,7 +4072,7 @@ impl VektorApp {
                             if menu_btn(
                                 ui,
                                 p,
-                                if is_ru { "Открепить" } else { "Unpin" },
+                                i18n::tr(ui_lang, "action-unpin"),
                                 None,
                                 false,
                             ) {
@@ -4224,14 +4126,14 @@ impl VektorApp {
 
         if is_loading && items.is_empty() {
             ui.label(
-                RichText::new(self.t("Загрузка...", "Loading..."))
+                RichText::new(self.tr("common-loading"))
                     .size(13.5)
                     .color(p.text_secondary),
             );
             return;
         }
 
-        let is_ru = self.is_ru();
+        let ui_lang = self.ui_lang();
         let ordered_paths: Vec<PathBuf> = items.iter().map(|it| it.path.clone()).collect();
         let mut open_dir: Option<PathBuf> = None;
         let mut open_file: Option<PathBuf> = None;
@@ -4259,7 +4161,7 @@ impl VektorApp {
 
         if items.is_empty() {
             ui.label(
-                RichText::new(if is_ru { "Папка пуста" } else { "Folder is empty" })
+                RichText::new(i18n::tr(ui_lang, "folder-empty"))
                     .size(13.5)
                     .color(p.text_secondary),
             );
@@ -4280,7 +4182,7 @@ impl VektorApp {
                             ui,
                             p,
                             (name_w - 32.0).max(60.0),
-                            if is_ru { "Имя" } else { "Name" },
+                            i18n::tr(ui_lang, "sort-name"),
                             cur_sort == SortField::Name,
                             cur_asc,
                         ) {
@@ -4290,7 +4192,7 @@ impl VektorApp {
                             ui,
                             p,
                             size_w,
-                            if is_ru { "Размер" } else { "Size" },
+                            i18n::tr(ui_lang, "sort-size"),
                             cur_sort == SortField::Size,
                             cur_asc,
                         ) {
@@ -4301,7 +4203,7 @@ impl VektorApp {
                                 ui,
                                 p,
                                 date_w,
-                                if is_ru { "Изменен" } else { "Modified" },
+                                i18n::tr(ui_lang, "sort-modified"),
                                 cur_sort == SortField::Modified,
                                 cur_asc,
                             )
@@ -4314,7 +4216,7 @@ impl VektorApp {
                                 ui,
                                 p,
                                 kind_w,
-                                if is_ru { "Тип" } else { "Type" },
+                                i18n::tr(ui_lang, "sort-type"),
                                 cur_sort == SortField::Kind,
                                 cur_asc,
                             ) {
@@ -4441,7 +4343,7 @@ impl VektorApp {
                                 ui.painter().text(
                                     badge_rect.center(),
                                     egui::Align2::CENTER_CENTER,
-                                    if is_ru { "скрыт" } else { "hidden" },
+                                    i18n::tr(ui_lang, "common-hidden-badge"),
                                     egui::FontId::proportional(10.0),
                                     p.hidden_badge_fg,
                                 );
@@ -4459,7 +4361,7 @@ impl VektorApp {
                                 Some(it.size)
                             };
                             let size_str = match eff_size {
-                                Some(sz) => format_bytes_localized(sz, is_ru),
+                                Some(sz) => format_bytes_lang(sz, ui_lang),
                                 None => String::from("-"),
                             };
                             let size_clip = egui::Rect::from_min_max(
@@ -4624,7 +4526,7 @@ impl VektorApp {
                                 if let Some(act) = render_item_context_menu(
                                     ui,
                                     p,
-                                    is_ru,
+                                    ui_lang,
                                     &it.path,
                                     &it.name,
                                     it.is_dir,
@@ -4715,15 +4617,12 @@ impl VektorApp {
 
                                 let sub = if it.is_dir {
                                     if it.is_hidden {
-                                        if is_ru { "Папка (скрыт)" } else { "Dir (hidden)" }
-                                            .to_string()
-                                    } else if is_ru {
-                                        "Папка".to_string()
+                                        i18n::tr(ui_lang, "tile-dir-hidden").to_string()
                                     } else {
-                                        "Folder".to_string()
+                                        i18n::tr(ui_lang, "tile-dir").to_string()
                                     }
                                 } else {
-                                    format_bytes_localized(it.size, is_ru)
+                                    format_bytes_lang(it.size, ui_lang)
                                 };
                                 ui.painter().text(
                                     Pos2_add(rect.min, Vec2::new(rect.width() * 0.5, 84.0)),
@@ -4803,7 +4702,7 @@ impl VektorApp {
                                     if let Some(act) = render_item_context_menu(
                                         ui,
                                         p,
-                                        is_ru,
+                                        ui_lang,
                                         &it.path,
                                         &it.name,
                                         it.is_dir,
@@ -4888,20 +4787,20 @@ impl VektorApp {
                     if menu_btn(
                         ui,
                         p,
-                        if is_ru { "Новая папка" } else { "New folder" },
+                        i18n::tr(ui_lang, "ctx-new-folder"),
                         Some(mod_new),
                         false,
                     ) {
                         modal_req = Some(ModalState::NewFolder {
                             parent: dir.to_path_buf(),
-                            name: String::from(if is_ru { "Новая папка" } else { "New Folder" }),
+                            name: String::from(i18n::tr(ui_lang, "modal-new-folder")),
                         });
                         ui.close();
                     }
                     if menu_btn(
                         ui,
                         p,
-                        if is_ru { "Новый файл" } else { "New file" },
+                        i18n::tr(ui_lang, "ctx-new-file"),
                         None,
                         false,
                     ) {
@@ -4915,7 +4814,7 @@ impl VektorApp {
                         && menu_btn(
                             ui,
                             p,
-                            if is_ru { "Вставить" } else { "Paste" },
+                            i18n::tr(ui_lang, "common-paste"),
                             Some(mod_paste),
                             false,
                         )
@@ -4927,11 +4826,7 @@ impl VektorApp {
                     if menu_btn(
                         ui,
                         p,
-                        if is_ru {
-                            "Открыть в терминале"
-                        } else {
-                            "Open in terminal"
-                        },
+                        i18n::tr(ui_lang, "ctx-open-in-terminal"),
                         None,
                         false,
                     ) {
@@ -4941,7 +4836,7 @@ impl VektorApp {
                     if menu_btn(
                         ui,
                         p,
-                        if is_ru { "Обновить" } else { "Refresh" },
+                        i18n::tr(ui_lang, "common-refresh"),
                         Some(mod_refresh),
                         false,
                     ) {
@@ -5061,34 +4956,24 @@ impl VektorApp {
     fn render_search_results(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let Some(resp) = self.tabs[self.active_tab].search_response.clone() else {
             ui.label(
-                RichText::new(self.t("Выполняется поиск...", "Searching..."))
+                RichText::new(self.tr("search-searching"))
                     .color(p.text_secondary),
             );
             return;
         };
 
-        let is_ru = self.is_ru();
+        let ui_lang = self.ui_lang();
         ui.horizontal(|ui| {
+            let total_s = format_count(resp.total_matches);
             let header = if resp.total_matches > resp.hits.len() {
-                if is_ru {
-                    format!(
-                        "Найдено: {} (показано {})",
-                        format_count(resp.total_matches),
-                        resp.hits.len()
-                    )
-                } else {
-                    format!(
-                        "Found: {} (showing {})",
-                        format_count(resp.total_matches),
-                        resp.hits.len()
-                    )
-                }
-            } else {
-                format!(
-                    "{}: {}",
-                    if is_ru { "Найдено" } else { "Found" },
-                    format_count(resp.total_matches)
+                let shown_s = format_count(resp.hits.len());
+                i18n::tf(
+                    ui_lang,
+                    "search-found-truncated",
+                    &[("total", Arg::Str(&total_s)), ("shown", Arg::Str(&shown_s))],
                 )
+            } else {
+                i18n::tf(ui_lang, "search-found", &[("count", Arg::Str(&total_s))])
             };
             ui.label(RichText::new(header).size(13.0).strong().color(p.text_primary));
         });
@@ -5098,10 +4983,7 @@ impl VektorApp {
         if resp.hits.is_empty() {
             ui.add_space(12.0);
             ui.label(
-                RichText::new(self.t(
-                    "Ничего не найдено по этому имени.",
-                    "No files or folders match this name.",
-                ))
+                RichText::new(self.tr("search-empty"))
                 .size(14.0)
                 .color(p.text_secondary),
             );
@@ -5118,7 +5000,7 @@ impl VektorApp {
             ui.add_sized(
                 Vec2::new(name_w - 32.0, 20.0),
                 egui::Label::new(
-                    RichText::new(if is_ru { "Имя" } else { "Name" })
+                    RichText::new(i18n::tr(ui_lang, "sort-name"))
                         .size(12.0)
                         .strong()
                         .color(p.text_secondary),
@@ -5127,7 +5009,7 @@ impl VektorApp {
             ui.add_sized(
                 Vec2::new(path_w, 20.0),
                 egui::Label::new(
-                    RichText::new(if is_ru { "Расположение" } else { "Location" })
+                    RichText::new(i18n::tr(ui_lang, "col-location"))
                         .size(12.0)
                         .strong()
                         .color(p.text_secondary),
@@ -5136,14 +5018,14 @@ impl VektorApp {
             ui.add_sized(
                 Vec2::new(size_w, 20.0),
                 egui::Label::new(
-                    RichText::new(if is_ru { "Размер" } else { "Size" })
+                    RichText::new(i18n::tr(ui_lang, "sort-size"))
                         .size(12.0)
                         .strong()
                         .color(p.text_secondary),
                 ),
             );
             ui.label(
-                RichText::new(if is_ru { "Тип" } else { "Type" })
+                RichText::new(i18n::tr(ui_lang, "sort-type"))
                     .size(12.0)
                     .strong()
                     .color(p.text_secondary),
@@ -5266,7 +5148,7 @@ impl VektorApp {
                     ui.painter().text(
                         badge_rect.center(),
                         egui::Align2::CENTER_CENTER,
-                        if is_ru { "скрыт" } else { "hidden" },
+                        i18n::tr(ui_lang, "common-hidden-badge"),
                         egui::FontId::proportional(10.0),
                         p.hidden_badge_fg,
                     );
@@ -5292,7 +5174,7 @@ impl VektorApp {
                 let size_str = if hit.is_dir {
                     String::from("-")
                 } else {
-                    format_bytes_localized(hit.size, is_ru)
+                    format_bytes_lang(hit.size, ui_lang)
                 };
                 let size_clip = egui::Rect::from_min_max(
                     egui::Pos2::new(rect.min.x + name_w + path_w, rect.min.y),
@@ -5399,7 +5281,7 @@ impl VektorApp {
                     if let Some(act) = render_item_context_menu(
                         ui,
                         p,
-                        is_ru,
+                        ui_lang,
                         &hit.full_path,
                         &hit.name,
                         hit.is_dir,
@@ -5498,19 +5380,19 @@ impl VektorApp {
 
     fn render_modals(&mut self, ctx: &Context, p: &Palette) {
         let mut next_modal: Option<ModalState> = None;
-        let is_ru = self.is_ru();
+        let ui_lang = self.ui_lang();
 
         match self.modal.clone() {
             ModalState::None => {}
             ModalState::NewFolder { parent, mut name } => {
-                egui::Window::new(if is_ru { "Новая папка" } else { "New Folder" })
+                egui::Window::new(i18n::tr(ui_lang, "modal-new-folder"))
                     .collapsible(false)
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .show(ctx, |ui| {
                         ui.label(format!(
                             "{}: {}",
-                            if is_ru { "В папке" } else { "Parent" },
+                            i18n::tr(ui_lang, "modal-parent"),
                             parent.display()
                         ));
                         let resp = ui.text_edit_singleline(&mut name);
@@ -5520,7 +5402,7 @@ impl VektorApp {
                         }
                         let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         ui.horizontal(|ui| {
-                            if ui.button(if is_ru { "Создать" } else { "Create" }).clicked() || enter {
+                            if ui.button(i18n::tr(ui_lang, "common-create")).clicked() || enter {
                                 match fs_ops::create_folder(&parent, &name) {
                                     Ok(created) => {
                                         self.refresh_active_tab();
@@ -5534,7 +5416,7 @@ impl VektorApp {
                                         next_modal = Some(ModalState::None);
                                     }
                                 }
-                            } else if ui.button(if is_ru { "Отмена" } else { "Cancel" }).clicked() {
+                            } else if ui.button(i18n::tr(ui_lang, "common-cancel")).clicked() {
                                 next_modal = Some(ModalState::None);
                             } else {
                                 next_modal = Some(ModalState::NewFolder { parent, name });
@@ -5543,7 +5425,7 @@ impl VektorApp {
                     });
             }
             ModalState::NewFile { parent, mut name } => {
-                egui::Window::new(if is_ru { "Новый файл" } else { "New File" })
+                egui::Window::new(i18n::tr(ui_lang, "modal-new-file"))
                     .collapsible(false)
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
@@ -5555,7 +5437,7 @@ impl VektorApp {
                         }
                         let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         ui.horizontal(|ui| {
-                            if ui.button(if is_ru { "Создать" } else { "Create" }).clicked() || enter {
+                            if ui.button(i18n::tr(ui_lang, "common-create")).clicked() || enter {
                                 match fs_ops::create_empty_file(&parent, &name) {
                                     Ok(created) => {
                                         self.refresh_active_tab();
@@ -5566,7 +5448,7 @@ impl VektorApp {
                                     Err(e) => self.set_notice(e, true),
                                 }
                                 next_modal = Some(ModalState::None);
-                            } else if ui.button(if is_ru { "Отмена" } else { "Cancel" }).clicked() {
+                            } else if ui.button(i18n::tr(ui_lang, "common-cancel")).clicked() {
                                 next_modal = Some(ModalState::None);
                             } else {
                                 next_modal = Some(ModalState::NewFile { parent, name });
@@ -5578,7 +5460,7 @@ impl VektorApp {
                 target,
                 mut new_name,
             } => {
-                egui::Window::new(if is_ru { "Переименовать" } else { "Rename" })
+                egui::Window::new(i18n::tr(ui_lang, "common-rename"))
                     .collapsible(false)
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
@@ -5628,7 +5510,7 @@ impl VektorApp {
                                     Err(e) => self.set_notice(e, true),
                                 }
                                 next_modal = Some(ModalState::None);
-                            } else if ui.button(if is_ru { "Отмена" } else { "Cancel" }).clicked() {
+                            } else if ui.button(i18n::tr(ui_lang, "common-cancel")).clicked() {
                                 next_modal = Some(ModalState::None);
                             } else {
                                 next_modal = Some(ModalState::Rename { target, new_name });
@@ -5637,63 +5519,55 @@ impl VektorApp {
                     });
             }
             ModalState::BatchRename { targets, mut opts } => {
-                egui::Window::new(if is_ru {
-                    "Пакетное переименование"
-                } else {
-                    "Batch Rename"
-                })
+                egui::Window::new(i18n::tr(ui_lang, "modal-batch-rename"))
                 .collapsible(false)
                 .default_width(560.0)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(if is_ru { "Найти:" } else { "Find:" });
+                        ui.label(i18n::tr(ui_lang, "modal-find"));
                         let r = ui.text_edit_singleline(&mut opts.find);
                         if self.focus_modal_next {
                             r.request_focus();
                             self.focus_modal_next = false;
                         }
-                        ui.label(if is_ru { "Заменить:" } else { "Replace:" });
+                        ui.label(i18n::tr(ui_lang, "modal-replace"));
                         ui.text_edit_singleline(&mut opts.replace);
                     });
                     ui.horizontal(|ui| {
                         ui.checkbox(
                             &mut opts.case_sensitive,
-                            if is_ru { "Регистр" } else { "Match case" },
+                            i18n::tr(ui_lang, "modal-match-case"),
                         );
                         ui.checkbox(
                             &mut opts.include_ext,
-                            if is_ru {
-                                "Включать расширение"
-                            } else {
-                                "Include extension"
-                            },
+                            i18n::tr(ui_lang, "modal-include-ext"),
                         );
                     });
                     ui.horizontal(|ui| {
-                        ui.label(if is_ru { "Шаблон:" } else { "Template:" });
+                        ui.label(i18n::tr(ui_lang, "modal-template"));
                         ui.add(
                             TextEdit::singleline(&mut opts.template)
                                 .desired_width(180.0)
                                 .hint_text("{name}_{n}"),
                         );
-                        ui.label(if is_ru { "Старт:" } else { "Start:" });
+                        ui.label(i18n::tr(ui_lang, "modal-start"));
                         ui.add(egui::DragValue::new(&mut opts.start_num).range(0..=999_999));
-                        ui.label(if is_ru { "Цифр:" } else { "Digits:" });
+                        ui.label(i18n::tr(ui_lang, "modal-digits"));
                         ui.add(egui::DragValue::new(&mut opts.pad_digits).range(1..=8));
                     });
                     ui.horizontal(|ui| {
-                        ui.label(if is_ru { "Регистр:" } else { "Case:" });
-                        for (mode, ru_l, en_l) in [
-                            (BatchCaseMode::Unchanged, "Как есть", "Keep"),
-                            (BatchCaseMode::Lowercase, "нижний", "lower"),
-                            (BatchCaseMode::Uppercase, "ВЕРХНИЙ", "UPPER"),
-                            (BatchCaseMode::TitleCase, "Заглавные", "Title"),
+                        ui.label(i18n::tr(ui_lang, "modal-case"));
+                        for (mode, k) in [
+                            (BatchCaseMode::Unchanged, "modal-case-keep"),
+                            (BatchCaseMode::Lowercase, "modal-case-lower"),
+                            (BatchCaseMode::Uppercase, "modal-case-upper"),
+                            (BatchCaseMode::TitleCase, "modal-case-title"),
                         ] {
                             ui.selectable_value(
                                 &mut opts.case_mode,
                                 mode,
-                                if is_ru { ru_l } else { en_l },
+                                i18n::tr(ui_lang, k),
                             );
                         }
                     });
@@ -5736,11 +5610,11 @@ impl VektorApp {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         let can_apply = !has_conflict && changed_count > 0;
-                        let apply_lbl = if is_ru {
-                            format!("Переименовать ({changed_count})")
-                        } else {
-                            format!("Rename ({changed_count})")
-                        };
+                        let apply_lbl = i18n::tf(
+                            ui_lang,
+                            "modal-rename-count",
+                            &[("count", Arg::Int(changed_count as u64))],
+                        );
                         if ui
                             .add_enabled(can_apply, egui::Button::new(apply_lbl))
                             .clicked()
@@ -5774,18 +5648,18 @@ impl VektorApp {
                                         pane.selection_anchor =
                                             done_pairs.first().map(|(n, _)| n.clone());
                                     }
-                                    let n = done_pairs.len();
-                                    let msg = if is_ru {
-                                        format!("Переименовано объектов: {n}")
-                                    } else {
-                                        format!("Renamed {n} item(s)")
-                                    };
+                                    let n = done_pairs.len() as u64;
+                                    let msg = i18n::tf(
+                                        ui_lang,
+                                        "notice-renamed-items",
+                                        &[("count", Arg::Int(n))],
+                                    );
                                     self.set_notice(msg, false);
                                 }
                                 Err(e) => self.set_notice(e, true),
                             }
                             next_modal = Some(ModalState::None);
-                        } else if ui.button(if is_ru { "Отмена" } else { "Cancel" }).clicked() {
+                        } else if ui.button(i18n::tr(ui_lang, "common-cancel")).clicked() {
                             next_modal = Some(ModalState::None);
                         } else {
                             next_modal = Some(ModalState::BatchRename { targets, opts });
@@ -5794,7 +5668,7 @@ impl VektorApp {
                 });
             }
             ModalState::OpenWith { target, mut cmd } => {
-                egui::Window::new(if is_ru { "Открыть с помощью" } else { "Open With" })
+                egui::Window::new(i18n::tr(ui_lang, "modal-open-with"))
                     .collapsible(false)
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
@@ -5805,11 +5679,7 @@ impl VektorApp {
                             .unwrap_or_else(|| target.to_string_lossy().to_string());
                         ui.label(name);
                         ui.label(
-                            RichText::new(if is_ru {
-                                "Команда или путь к программе (например: code, subl, gimp):"
-                            } else {
-                                "Application command or path (e.g. code, subl, gimp):"
-                            })
+                            RichText::new(i18n::tr(ui_lang, "modal-open-with-prompt"))
                             .size(11.5)
                             .color(p.text_secondary),
                         );
@@ -5824,7 +5694,7 @@ impl VektorApp {
                             if ui
                                 .add_enabled(
                                     valid,
-                                    egui::Button::new(if is_ru { "Открыть" } else { "Open" }),
+                                    egui::Button::new(i18n::tr(ui_lang, "common-open")),
                                 )
                                 .clicked()
                                 || (enter && valid)
@@ -5833,7 +5703,7 @@ impl VektorApp {
                                     self.set_notice(e, true);
                                 }
                                 next_modal = Some(ModalState::None);
-                            } else if ui.button(if is_ru { "Отмена" } else { "Cancel" }).clicked() {
+                            } else if ui.button(i18n::tr(ui_lang, "common-cancel")).clicked() {
                                 next_modal = Some(ModalState::None);
                             } else {
                                 next_modal = Some(ModalState::OpenWith { target, cmd });
@@ -5843,9 +5713,9 @@ impl VektorApp {
             }
             ModalState::ConfirmDelete { paths, permanent } => {
                 let title = if permanent {
-                    if is_ru { "Удалить навсегда?" } else { "Delete permanently?" }
+                    i18n::tr(ui_lang, "modal-confirm-delete-perm")
                 } else {
-                    if is_ru { "Переместить в корзину?" } else { "Move to trash?" }
+                    i18n::tr(ui_lang, "modal-confirm-delete-trash")
                 };
                 egui::Window::new(title)
                     .collapsible(false)
@@ -5854,7 +5724,7 @@ impl VektorApp {
                     .show(ctx, |ui| {
                         ui.label(format!(
                             "{}: {}",
-                            if is_ru { "Объектов" } else { "Items" },
+                            i18n::tr(ui_lang, "modal-items-label"),
                             paths.len()
                         ));
                         for path in paths.iter().take(5) {
@@ -5867,9 +5737,9 @@ impl VektorApp {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             let btn_lbl = if permanent {
-                                if is_ru { "Удалить" } else { "Delete" }
+                                i18n::tr(ui_lang, "common-delete")
                             } else {
-                                if is_ru { "В корзину" } else { "Trash" }
+                                i18n::tr(ui_lang, "common-trash")
                             };
                             if ui
                                 .button(RichText::new(btn_lbl).color(p.danger))
@@ -5877,14 +5747,14 @@ impl VektorApp {
                             {
                                 self.job_mgr.spawn_delete(paths, permanent);
                                 next_modal = Some(ModalState::None);
-                            } else if ui.button(if is_ru { "Отмена" } else { "Cancel" }).clicked() {
+                            } else if ui.button(i18n::tr(ui_lang, "common-cancel")).clicked() {
                                 next_modal = Some(ModalState::None);
                             }
                         });
                     });
             }
             ModalState::Properties(props) => {
-                egui::Window::new(if is_ru { "Свойства" } else { "Properties" })
+                egui::Window::new(i18n::tr(ui_lang, "common-properties"))
                     .collapsible(false)
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
@@ -5893,55 +5763,55 @@ impl VektorApp {
                             .num_columns(2)
                             .spacing([14.0, 6.0])
                             .show(ui, |ui| {
-                                ui.label(if is_ru { "Имя:" } else { "Name:" });
+                                ui.label(i18n::tr(ui_lang, "modal-prop-name"));
                                 ui.label(&props.name);
                                 ui.end_row();
 
-                                ui.label(if is_ru { "Путь:" } else { "Path:" });
+                                ui.label(i18n::tr(ui_lang, "modal-prop-path"));
                                 ui.label(&props.full_path);
                                 ui.end_row();
 
-                                ui.label(if is_ru { "Тип:" } else { "Kind:" });
+                                ui.label(i18n::tr(ui_lang, "modal-prop-kind"));
                                 ui.label(&props.kind);
                                 ui.end_row();
 
-                                ui.label(if is_ru { "Размер:" } else { "Size:" });
+                                ui.label(i18n::tr(ui_lang, "modal-prop-size"));
                                 ui.label(format!(
                                     "{} ({} B)",
-                                    format_bytes_localized(props.size_bytes, is_ru),
+                                    format_bytes_lang(props.size_bytes, ui_lang),
                                     props.size_bytes
                                 ));
                                 ui.end_row();
 
-                                ui.label(if is_ru { "Изменен:" } else { "Modified:" });
+                                ui.label(i18n::tr(ui_lang, "modal-prop-modified"));
                                 ui.label(&props.modified_text);
                                 ui.end_row();
 
-                                ui.label(if is_ru { "Создан:" } else { "Created:" });
+                                ui.label(i18n::tr(ui_lang, "modal-prop-created"));
                                 ui.label(&props.created_text);
                                 ui.end_row();
 
-                                ui.label(if is_ru { "Скрытый:" } else { "Hidden:" });
+                                ui.label(i18n::tr(ui_lang, "modal-prop-hidden"));
                                 ui.label(if props.is_hidden {
-                                    if is_ru { "Да" } else { "Yes" }
+                                    i18n::tr(ui_lang, "common-yes")
                                 } else {
-                                    if is_ru { "Нет" } else { "No" }
+                                    i18n::tr(ui_lang, "common-no")
                                 });
                                 ui.end_row();
 
-                                ui.label(if is_ru { "Права:" } else { "Permissions:" });
+                                ui.label(i18n::tr(ui_lang, "modal-prop-permissions"));
                                 ui.label(&props.permissions_text);
                                 ui.end_row();
                             });
                         ui.add_space(8.0);
-                        if ui.button(if is_ru { "Закрыть" } else { "Close" }).clicked() {
+                        if ui.button(i18n::tr(ui_lang, "common-close")).clicked() {
                             next_modal = Some(ModalState::None);
                         }
                     });
             }
             ModalState::Settings => {
                 let mut open = true;
-                egui::Window::new(if is_ru { "Настройки Vektor" } else { "Vektor Settings" })
+                egui::Window::new(i18n::tr(ui_lang, "settings-title"))
                     .open(&mut open)
                     .collapsible(false)
                     .default_width(480.0)
@@ -5950,29 +5820,37 @@ impl VektorApp {
                         ScrollArea::vertical().max_height(460.0).show(ui, |ui| {
                         let mut changed = false;
 
-                        ui.label(RichText::new(if is_ru { "Внешний вид" } else { "Appearance" }).strong());
+                        ui.label(RichText::new(i18n::tr(ui_lang, "settings-appearance")).strong());
                         ui.horizontal(|ui| {
-                            ui.label(if is_ru { "Язык:" } else { "Language:" });
-                            if ui
-                                .selectable_value(&mut self.settings.language, Language::Ru, "Русский")
-                                .changed()
-                            {
-                                changed = true;
-                            }
-                            if ui
-                                .selectable_value(&mut self.settings.language, Language::En, "English")
-                                .changed()
-                            {
-                                changed = true;
-                            }
+                            ui.label(i18n::tr(ui_lang, "settings-language"));
+                            let cur_label = format!(
+                                "{} ({})",
+                                self.settings.language.native_name(),
+                                self.settings.language.code()
+                            );
+                            egui::ComboBox::from_id_salt("settings_language_combo")
+                                .selected_text(cur_label)
+                                .width(230.0)
+                                .show_ui(ui, |ui| {
+                                    for &lang in &Language::ALL {
+                                        let label =
+                                            format!("{} ({})", lang.native_name(), lang.code());
+                                        if ui
+                                            .selectable_value(&mut self.settings.language, lang, label)
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                    }
+                                });
                         });
                         ui.horizontal(|ui| {
-                            ui.label(if is_ru { "Тема:" } else { "Theme:" });
+                            ui.label(i18n::tr(ui_lang, "settings-theme"));
                             if ui
                                 .selectable_value(
                                     &mut self.settings.theme,
                                     ThemeMode::Light,
-                                    if is_ru { "Светлая" } else { "Light" },
+                                    i18n::tr(ui_lang, "settings-theme-light"),
                                 )
                                 .changed()
                             {
@@ -5982,7 +5860,7 @@ impl VektorApp {
                                 .selectable_value(
                                     &mut self.settings.theme,
                                     ThemeMode::Dark,
-                                    if is_ru { "Темная" } else { "Dark" },
+                                    i18n::tr(ui_lang, "settings-theme-dark"),
                                 )
                                 .changed()
                             {
@@ -5990,18 +5868,18 @@ impl VektorApp {
                             }
                         });
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(if is_ru { "Акцент:" } else { "Accent:" });
-                            for (preset, ru_l, en_l) in [
-                                (AccentPreset::Blue, "Синий", "Blue"),
-                                (AccentPreset::Lime, "Лайм", "Lime"),
-                                (AccentPreset::Violet, "Фиолет", "Violet"),
-                                (AccentPreset::Amber, "Янтарь", "Amber"),
+                            ui.label(i18n::tr(ui_lang, "settings-accent"));
+                            for (preset, k) in [
+                                (AccentPreset::Blue, "settings-accent-blue"),
+                                (AccentPreset::Lime, "settings-accent-lime"),
+                                (AccentPreset::Violet, "settings-accent-violet"),
+                                (AccentPreset::Amber, "settings-accent-amber"),
                             ] {
                                 if ui
                                     .selectable_value(
                                         &mut self.settings.accent,
                                         preset,
-                                        if is_ru { ru_l } else { en_l },
+                                        i18n::tr(ui_lang, k),
                                     )
                                     .changed()
                                 {
@@ -6017,7 +5895,7 @@ impl VektorApp {
                                 }
                             };
                             if ui
-                                .selectable_label(is_custom, if is_ru { "Свой" } else { "Custom" })
+                                .selectable_label(is_custom, i18n::tr(ui_lang, "settings-accent-custom"))
                                 .clicked()
                             {
                                 self.settings.accent = AccentPreset::Custom(custom_rgb);
@@ -6028,18 +5906,18 @@ impl VektorApp {
                                 changed = true;
                             }
                         });
-                        ui.horizontal(|ui| {
-                            ui.label(if is_ru { "Плотность строк:" } else { "Row density:" });
-                            for (dens, ru_l, en_l) in [
-                                (RowDensity::Compact, "Компактно", "Compact"),
-                                (RowDensity::Normal, "Обычно", "Normal"),
-                                (RowDensity::Comfortable, "Крупно", "Comfortable"),
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(i18n::tr(ui_lang, "settings-row-density"));
+                            for (dens, k) in [
+                                (RowDensity::Compact, "settings-density-compact"),
+                                (RowDensity::Normal, "settings-density-normal"),
+                                (RowDensity::Comfortable, "settings-density-comfortable"),
                             ] {
                                 if ui
                                     .selectable_value(
                                         &mut self.settings.row_density,
                                         dens,
-                                        if is_ru { ru_l } else { en_l },
+                                        i18n::tr(ui_lang, k),
                                     )
                                     .changed()
                                 {
@@ -6050,11 +5928,7 @@ impl VektorApp {
                         if ui
                             .checkbox(
                                 &mut self.settings.compact_toolbar,
-                                if is_ru {
-                                    "Компактные верхние панели"
-                                } else {
-                                    "Compact top toolbars"
-                                },
+                                i18n::tr(ui_lang, "settings-compact-toolbar"),
                             )
                             .changed()
                         {
@@ -6062,15 +5936,11 @@ impl VektorApp {
                         }
 
                         ui.separator();
-                        ui.label(RichText::new(if is_ru { "Файлы и поиск" } else { "Files & Search" }).strong());
+                        ui.label(RichText::new(i18n::tr(ui_lang, "settings-files-search")).strong());
                         if ui
                             .checkbox(
                                 &mut self.settings.show_hidden,
-                                if is_ru {
-                                    "Всегда показывать скрытые файлы и папки"
-                                } else {
-                                    "Always show hidden files and folders"
-                                },
+                                i18n::tr(ui_lang, "settings-show-hidden"),
                             )
                             .changed()
                         {
@@ -6080,11 +5950,7 @@ impl VektorApp {
                         if ui
                             .checkbox(
                                 &mut self.settings.search_include_hidden,
-                                if is_ru {
-                                    "Поиск проверяет скрытые файлы и папки даже если они скрыты в списке"
-                                } else {
-                                    "Search always checks hidden items"
-                                },
+                                i18n::tr(ui_lang, "settings-search-hidden"),
                             )
                             .changed()
                         {
@@ -6093,11 +5959,7 @@ impl VektorApp {
                         if ui
                             .checkbox(
                                 &mut self.settings.show_extensions,
-                                if is_ru {
-                                    "Показывать расширения файлов"
-                                } else {
-                                    "Show file extensions"
-                                },
+                                i18n::tr(ui_lang, "settings-show-extensions"),
                             )
                             .changed()
                         {
@@ -6106,11 +5968,7 @@ impl VektorApp {
                         if ui
                             .checkbox(
                                 &mut self.settings.folders_first,
-                                if is_ru {
-                                    "Папки всегда сверху"
-                                } else {
-                                    "Keep folders on top"
-                                },
+                                i18n::tr(ui_lang, "settings-folders-first"),
                             )
                             .changed()
                         {
@@ -6118,12 +5976,12 @@ impl VektorApp {
                             self.resort_all_folder_tabs();
                         }
 
-                        ui.horizontal(|ui| {
-                            ui.label(if is_ru { "При запуске открывать:" } else { "On startup open:" });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(i18n::tr(ui_lang, "settings-on-startup"));
                             if ui
                                 .selectable_label(
                                     matches!(self.settings.start_view, StartView::Home),
-                                    if is_ru { "Главная" } else { "Home" },
+                                    i18n::tr(ui_lang, "common-home"),
                                 )
                                 .clicked()
                             {
@@ -6133,7 +5991,7 @@ impl VektorApp {
                             if ui
                                 .selectable_label(
                                     matches!(self.settings.start_view, StartView::LastFolder),
-                                    if is_ru { "Последнюю папку" } else { "Last folder" },
+                                    i18n::tr(ui_lang, "settings-start-last"),
                                 )
                                 .clicked()
                             {
@@ -6143,7 +6001,7 @@ impl VektorApp {
                         });
 
                         ui.separator();
-                        ui.label(RichText::new(if is_ru { "Индексируемые диски/папки" } else { "Indexed Roots" }).strong());
+                        ui.label(RichText::new(i18n::tr(ui_lang, "settings-indexed-roots")).strong());
                         let mut remove_idx = None;
                         for (i, root) in self.settings.indexed_roots.iter().enumerate() {
                             ui.horizontal(|ui| {
@@ -6158,7 +6016,7 @@ impl VektorApp {
                             changed = true;
                         }
 
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let hint = if cfg!(target_os = "windows") {
                                 "D:\\ ..."
                             } else if cfg!(target_os = "macos") {
@@ -6167,7 +6025,7 @@ impl VektorApp {
                                 "/mnt/data ..."
                             };
                             ui.add(TextEdit::singleline(&mut self.new_root_input).hint_text(hint));
-                            if ui.button(if is_ru { "Добавить" } else { "Add" }).clicked() {
+                            if ui.button(i18n::tr(ui_lang, "common-add")).clicked() {
                                 let raw = self.new_root_input.trim();
                                 if !raw.is_empty() {
                                     let p = expand_tilde(raw);
@@ -6175,18 +6033,14 @@ impl VektorApp {
                                         self.set_notice(
                                             format!(
                                                 "{}: {}",
-                                                if is_ru { "Путь не найден" } else { "Path not found" },
+                                                i18n::tr(ui_lang, "nav-path-not-found"),
                                                 p.display()
                                             ),
                                             true,
                                         );
                                     } else if self.settings.indexed_roots.contains(&p) {
                                         self.set_notice(
-                                            if is_ru {
-                                                "Этот путь уже добавлен"
-                                            } else {
-                                                "Root already added"
-                                            },
+                                            i18n::tr(ui_lang, "notice-root-exists"),
                                             false,
                                         );
                                     } else {
@@ -6197,11 +6051,7 @@ impl VektorApp {
                                 }
                             }
                             if ui
-                                .button(if is_ru {
-                                    "Переиндексировать сейчас"
-                                } else {
-                                    "Rebuild index now"
-                                })
+                                .button(i18n::tr(ui_lang, "settings-rebuild-index"))
                                 .clicked()
                             {
                                 self.watcher_warn_shown = false;
@@ -6218,35 +6068,27 @@ impl VektorApp {
                         }
 
                         ui.separator();
-                        ui.label(RichText::new(if is_ru { "Обновления" } else { "Updates" }).strong());
+                        ui.label(RichText::new(i18n::tr(ui_lang, "settings-updates")).strong());
                         ui.label(
                             RichText::new(format!(
                                 "{} v{CURRENT_VERSION}",
-                                if is_ru { "Текущая версия:" } else { "Current version:" }
+                                i18n::tr(ui_lang, "settings-current-version")
                             ))
                             .size(11.5)
                             .color(p.text_secondary),
                         );
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(if is_ru { "Режим:" } else { "Mode:" });
-                            for (mode, ru_l, en_l) in [
-                                (
-                                    AutoUpdateMode::Auto,
-                                    "Вкл (фоном и при закрытии)",
-                                    "Auto (background + on close)",
-                                ),
-                                (
-                                    AutoUpdateMode::NotifyOnly,
-                                    "Только уведомлять",
-                                    "Notify only",
-                                ),
-                                (AutoUpdateMode::Disabled, "Выкл", "Off"),
+                            ui.label(i18n::tr(ui_lang, "settings-mode"));
+                            for (mode, k) in [
+                                (AutoUpdateMode::Auto, "settings-update-auto"),
+                                (AutoUpdateMode::NotifyOnly, "settings-update-notify"),
+                                (AutoUpdateMode::Disabled, "settings-update-off"),
                             ] {
                                 if ui
                                     .selectable_value(
                                         &mut self.settings.auto_update,
                                         mode,
-                                        if is_ru { ru_l } else { en_l },
+                                        i18n::tr(ui_lang, k),
                                     )
                                     .changed()
                                 {
@@ -6270,11 +6112,7 @@ impl VektorApp {
                             if ui
                                 .add_enabled(
                                     !busy,
-                                    egui::Button::new(if is_ru {
-                                        "Проверить сейчас"
-                                    } else {
-                                        "Check now"
-                                    }),
+                                    egui::Button::new(i18n::tr(ui_lang, "settings-check-now")),
                                 )
                                 .clicked()
                             {
@@ -6286,11 +6124,7 @@ impl VektorApp {
                                 UpdateStatus::Idle => {}
                                 UpdateStatus::Checking => {
                                     ui.label(
-                                        RichText::new(if is_ru {
-                                            "Проверка обновлений..."
-                                        } else {
-                                            "Checking for updates..."
-                                        })
+                                        RichText::new(i18n::tr(ui_lang, "settings-checking"))
                                         .size(11.5)
                                         .color(p.text_secondary),
                                     );
@@ -6299,7 +6133,7 @@ impl VektorApp {
                                     ui.label(
                                         RichText::new(format!(
                                             "{} v{version}...",
-                                            if is_ru { "Скачивание" } else { "Downloading" }
+                                            i18n::tr(ui_lang, "settings-downloading")
                                         ))
                                         .size(11.5)
                                         .color(p.accent),
@@ -6309,13 +6143,13 @@ impl VektorApp {
                                     ui.label(
                                         RichText::new(format!(
                                             "{} v{version}",
-                                            if is_ru { "Доступна" } else { "Available:" }
+                                            i18n::tr(ui_lang, "settings-available")
                                         ))
                                         .size(11.5)
                                         .color(p.accent),
                                     );
                                     if ui
-                                        .button(if is_ru { "Скачать" } else { "Download" })
+                                        .button(i18n::tr(ui_lang, "settings-download"))
                                         .clicked()
                                     {
                                         self.updater.download_available();
@@ -6325,21 +6159,13 @@ impl VektorApp {
                                     ui.label(
                                         RichText::new(format!(
                                             "v{version} {}",
-                                            if is_ru {
-                                                "готова к установке"
-                                            } else {
-                                                "ready to install"
-                                            }
+                                            i18n::tr(ui_lang, "settings-ready-to-install")
                                         ))
                                         .size(11.5)
                                         .color(p.accent),
                                     );
                                     if ui
-                                        .button(if is_ru {
-                                            "Перезапустить и обновить"
-                                        } else {
-                                            "Restart & update"
-                                        })
+                                        .button(i18n::tr(ui_lang, "settings-restart-update"))
                                         .clicked()
                                     {
                                         self.trigger_update_restart(ctx);
@@ -6347,11 +6173,7 @@ impl VektorApp {
                                 }
                                 UpdateStatus::UpToDate { .. } => {
                                     ui.label(
-                                        RichText::new(if is_ru {
-                                            "Установлена актуальная версия"
-                                        } else {
-                                            "Up to date"
-                                        })
+                                        RichText::new(i18n::tr(ui_lang, "settings-up-to-date"))
                                         .size(11.5)
                                         .color(p.text_secondary),
                                     );
@@ -6523,12 +6345,11 @@ impl VektorApp {
                     self.clipboard_os_snapshot.clear();
                 }
                 self.clipboard = Some(FileClipboard { op, paths });
-                let msg = match (op, self.is_ru()) {
-                    (ClipboardOp::Copy, true) => format!("Скопировано объектов: {count}"),
-                    (ClipboardOp::Copy, false) => format!("Copied {count} item(s)"),
-                    (ClipboardOp::Cut, true) => format!("Вырезано объектов: {count}"),
-                    (ClipboardOp::Cut, false) => format!("Cut {count} item(s)"),
+                let clip_key = match op {
+                    ClipboardOp::Copy => "notice-clipboard-copied",
+                    ClipboardOp::Cut => "notice-clipboard-cut",
                 };
+                let msg = self.tf(clip_key, &[("count", Arg::Int(count as u64))]);
                 self.set_notice(msg, false);
             }
             ItemContextAction::CompressZip(path) => {
@@ -6565,11 +6386,8 @@ impl VektorApp {
                 match archive::extract_single_to_path(&archive, &inner, &target) {
                     Ok(()) => {
                         self.refresh_all_folder_tabs();
-                        let msg = if self.is_ru() {
-                            format!("Извлечено: {}", target.file_name().unwrap_or_default().to_string_lossy())
-                        } else {
-                            format!("Extracted: {}", target.file_name().unwrap_or_default().to_string_lossy())
-                        };
+                        let arc_name = target.file_name().unwrap_or_default().to_string_lossy();
+                        let msg = self.tf("notice-extracted", &[("name", Arg::Str(&arc_name))]);
                         self.set_notice(msg, false);
                     }
                     Err(e) => self.set_notice(e, true),
@@ -6617,13 +6435,9 @@ impl VektorApp {
                 let count = paths.len();
                 ctx.copy_text(joined);
                 let msg = if count > 1 {
-                    if self.is_ru() {
-                        format!("Скопировано путей: {count}")
-                    } else {
-                        format!("Copied {count} path(s)")
-                    }
+                    self.tf("notice-copied-paths", &[("count", Arg::Int(count as u64))])
                 } else {
-                    String::from(self.t("Путь скопирован", "Path copied"))
+                    String::from(self.tr("notice-path-copied"))
                 };
                 self.set_notice(msg, false);
             }
@@ -6809,7 +6623,7 @@ impl VektorApp {
     }
 
     fn process_drag_and_drop(&mut self, ctx: &Context, frame: &eframe::Frame, p: &Palette) {
-        let is_ru = self.is_ru();
+        let ui_lang = self.ui_lang();
         let (dropped, hovered_os, primary_down, modifiers, hover_pos, latest_pos) = ctx.input(|i| {
             (
                 i.raw.dropped_files.clone(),
@@ -6870,13 +6684,11 @@ impl VektorApp {
                 );
             }
             if let Some(dest) = target_dir {
-                let folder_name = localized_folder_name(&dest, is_ru);
+                let folder_name = localized_folder_name_lang(&dest, ui_lang);
                 let verb = if modifiers.shift {
-                    if is_ru { "Переместить в" } else { "Move to" }
-                } else if is_ru {
-                    "Копировать в"
+                    i18n::tr(ui_lang, "drag-move-to")
                 } else {
-                    "Copy into"
+                    i18n::tr(ui_lang, "drag-copy-into")
                 };
                 self.paint_drag_badge(ctx, p, cursor, &format!("{verb}: {folder_name}"));
             }
@@ -6940,10 +6752,7 @@ impl VektorApp {
                     && hover_pos.is_none()
                 {
                     self.set_notice(
-                        self.t(
-                            "Перетаскивание в другие приложения поддерживается на macOS и Windows",
-                            "Dragging out to external apps is supported on macOS and Windows",
-                        ),
+                        self.tr("notice-drag-unsupported"),
                         false,
                     );
                 }
@@ -7004,20 +6813,16 @@ impl VektorApp {
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| drag.paths[0].to_string_lossy().to_string())
-            } else if is_ru {
-                format!("{count} объектов")
             } else {
-                format!("{count} items")
+                i18n::tf(ui_lang, "drag-items", &[("count", Arg::Int(count as u64))])
             };
             if let Some(ref td) = target_dir {
                 let verb = if copy_mod {
-                    if is_ru { "Копировать в" } else { "Copy to" }
-                } else if is_ru {
-                    "Переместить в"
+                    i18n::tr(ui_lang, "drag-copy-to")
                 } else {
-                    "Move to"
+                    i18n::tr(ui_lang, "drag-move-to")
                 };
-                label = format!("{label} -> {verb}: {}", localized_folder_name(td, is_ru));
+                label = format!("{label} -> {verb}: {}", localized_folder_name_lang(td, ui_lang));
             }
             self.paint_drag_badge(ctx, p, cursor, &label);
             ctx.request_repaint();
@@ -7377,7 +7182,7 @@ enum BreadcrumbClick {
 fn render_breadcrumbs_tail(
     ui: &mut egui::Ui,
     p: &Palette,
-    is_ru: bool,
+    ui_lang: Language,
     is_active: bool,
     loc: &Location,
     max_tail_crumbs: usize,
@@ -7397,7 +7202,7 @@ fn render_breadcrumbs_tail(
             if ui
                 .add(
                     egui::Button::new(
-                        RichText::new(if is_ru { "Главная" } else { "Home" })
+                        RichText::new(i18n::tr(ui_lang, "common-home"))
                             .size(12.0)
                             .color(text_col),
                     )
@@ -7483,7 +7288,7 @@ fn render_breadcrumbs_tail(
         }
         Location::Archive { archive, inner } => {
             if let Some(parent) = archive.parent() {
-                let parent_lbl = localized_folder_name(parent, is_ru);
+                let parent_lbl = localized_folder_name_lang(parent, ui_lang);
                 if ui
                     .add(
                         egui::Button::new(
@@ -7558,7 +7363,7 @@ fn render_breadcrumbs_tail(
 fn render_preview_meta_card(
     ui: &mut egui::Ui,
     p: &Palette,
-    is_ru: bool,
+    ui_lang: Language,
     meta: &PreviewMeta,
     extra: &[(&str, String)],
     open_path_req: &mut Option<PathBuf>,
@@ -7581,7 +7386,7 @@ fn render_preview_meta_card(
                         ui.end_row();
                     }
                     ui.label(
-                        RichText::new(if is_ru { "Тип" } else { "Kind" })
+                        RichText::new(i18n::tr(ui_lang, "preview-kind"))
                             .size(11.5)
                             .color(p.text_secondary),
                     );
@@ -7589,19 +7394,19 @@ fn render_preview_meta_card(
                     ui.end_row();
 
                     ui.label(
-                        RichText::new(if is_ru { "Размер" } else { "Size" })
+                        RichText::new(i18n::tr(ui_lang, "sort-size"))
                             .size(11.5)
                             .color(p.text_secondary),
                     );
                     ui.label(
-                        RichText::new(format_bytes_localized(meta.size_bytes, is_ru))
+                        RichText::new(format_bytes_lang(meta.size_bytes, ui_lang))
                             .size(11.5)
                             .color(p.text_primary),
                     );
                     ui.end_row();
 
                     ui.label(
-                        RichText::new(if is_ru { "Изменен" } else { "Modified" })
+                        RichText::new(i18n::tr(ui_lang, "sort-modified"))
                             .size(11.5)
                             .color(p.text_secondary),
                     );
@@ -7615,7 +7420,7 @@ fn render_preview_meta_card(
 
             ui.add_space(6.0);
             ui.label(
-                RichText::new(if is_ru { "Путь" } else { "Path" })
+                RichText::new(i18n::tr(ui_lang, "preview-path"))
                     .size(11.0)
                     .color(p.text_secondary),
             );
@@ -7629,14 +7434,14 @@ fn render_preview_meta_card(
                 .wrap(),
             );
             ui.add_space(6.0);
-            render_preview_actions(ui, is_ru, &meta.path, open_path_req, copy_path_req);
+            render_preview_actions(ui, ui_lang, &meta.path, open_path_req, copy_path_req);
         });
 }
 
 fn render_preview_find_bar(
     ui: &mut egui::Ui,
     p: &Palette,
-    is_ru: bool,
+    ui_lang: Language,
     total_matches: usize,
     find_query: &mut String,
     find_match_idx: &mut usize,
@@ -7650,11 +7455,7 @@ fn render_preview_find_bar(
 
     ui.horizontal(|ui| {
         let input_w = (ui.available_width() - 124.0).max(90.0);
-        let hint = if is_ru {
-            "Поиск в тексте..."
-        } else {
-            "Find in preview..."
-        };
+        let hint = i18n::tr(ui_lang, "preview-find-hint");
         let resp = ui.add(
             egui::TextEdit::singleline(find_query)
                 .desired_width(input_w)
@@ -7729,7 +7530,7 @@ fn scroll_to_label_fraction(ui: &mut egui::Ui, label_rect: egui::Rect, frac: f32
 fn render_preview_path_footer(
     ui: &mut egui::Ui,
     p: &Palette,
-    is_ru: bool,
+    ui_lang: Language,
     path: &Path,
     open_path_req: &mut Option<PathBuf>,
     copy_path_req: &mut Option<PathBuf>,
@@ -7746,22 +7547,22 @@ fn render_preview_path_footer(
     )
     .on_hover_text(path.to_string_lossy().as_ref());
     ui.add_space(4.0);
-    render_preview_actions(ui, is_ru, path, open_path_req, copy_path_req);
+    render_preview_actions(ui, ui_lang, path, open_path_req, copy_path_req);
 }
 
 fn render_preview_actions(
     ui: &mut egui::Ui,
-    is_ru: bool,
+    ui_lang: Language,
     path: &Path,
     open_path_req: &mut Option<PathBuf>,
     copy_path_req: &mut Option<PathBuf>,
 ) {
     ui.horizontal(|ui| {
-        if ui.button(if is_ru { "Открыть" } else { "Open" }).clicked() {
+        if ui.button(i18n::tr(ui_lang, "common-open")).clicked() {
             *open_path_req = Some(path.to_path_buf());
         }
         if ui
-            .button(if is_ru { "Копировать путь" } else { "Copy path" })
+            .button(i18n::tr(ui_lang, "ctx-copy-path"))
             .clicked()
         {
             *copy_path_req = Some(path.to_path_buf());
@@ -7780,7 +7581,7 @@ enum MediaUiAction {
 fn render_media_preview_card(
     ui: &mut egui::Ui,
     p: &Palette,
-    is_ru: bool,
+    ui_lang: Language,
     is_video: bool,
     kind_label: &str,
     ctrl: &media::MediaController,
@@ -7868,11 +7669,9 @@ fn render_media_preview_card(
                                 .color(p.text_primary),
                         );
                         let state_lbl = if st.playing {
-                            if is_ru { "Воспроизведение" } else { "Playing" }
-                        } else if is_ru {
-                            "На паузе"
+                            i18n::tr(ui_lang, "preview-playing")
                         } else {
-                            "Paused"
+                            i18n::tr(ui_lang, "preview-paused")
                         };
                         ui.label(
                             RichText::new(state_lbl)
@@ -7925,11 +7724,9 @@ fn render_media_preview_card(
                 }
                 if play_resp
                     .on_hover_text(if st.playing {
-                        if is_ru { "Пауза" } else { "Pause" }
-                    } else if is_ru {
-                        "Воспроизвести"
+                        i18n::tr(ui_lang, "preview-pause")
                     } else {
-                        "Play"
+                        i18n::tr(ui_lang, "preview-play")
                     })
                     .clicked()
                 {
@@ -7937,15 +7734,15 @@ fn render_media_preview_card(
                 }
 
                 if ui
-                    .button(if is_ru { "-10с" } else { "-10s" })
-                    .on_hover_text(if is_ru { "Назад на 10 сек" } else { "Back 10s" })
+                    .button(i18n::tr(ui_lang, "preview-back10"))
+                    .on_hover_text(i18n::tr(ui_lang, "preview-back10-tip"))
                     .clicked()
                 {
                     actions.push(MediaUiAction::Seek((st.position_secs - 10.0).max(0.0)));
                 }
                 if ui
-                    .button(if is_ru { "+10с" } else { "+10s" })
-                    .on_hover_text(if is_ru { "Вперед на 10 сек" } else { "Forward 10s" })
+                    .button(i18n::tr(ui_lang, "preview-fwd10"))
+                    .on_hover_text(i18n::tr(ui_lang, "preview-fwd10-tip"))
                     .clicked()
                 {
                     let next = if st.duration_secs > 0.0 {
@@ -8008,11 +7805,9 @@ fn render_media_preview_card(
                 );
                 if mute_resp
                     .on_hover_text(if ctrl.muted() {
-                        if is_ru { "Включить звук" } else { "Unmute" }
-                    } else if is_ru {
-                        "Без звука"
+                        i18n::tr(ui_lang, "preview-unmute")
                     } else {
-                        "Mute"
+                        i18n::tr(ui_lang, "preview-mute")
                     })
                     .clicked()
                 {
@@ -8047,22 +7842,22 @@ fn render_media_preview_card(
 fn render_pdf_book_preview(
     ui: &mut egui::Ui,
     p: &Palette,
-    is_ru: bool,
+    ui_lang: Language,
     book: &PdfBookData,
     pdf: &mut crate::pdf::PdfBookController,
 ) {
-    let mut info_parts = vec![String::from(if is_ru { "PDF Книга" } else { "PDF Book" })];
+    let mut info_parts = vec![String::from(i18n::tr(ui_lang, "pdf-book-title"))];
     if book.total_pages > 0 {
         info_parts.push(format!(
             "{}: {}",
-            if is_ru { "Стр." } else { "Pages" },
+            i18n::tr(ui_lang, "preview-pages-short"),
             book.total_pages
         ));
     }
     if book.word_count > 0 {
         info_parts.push(format!(
             "{}: {}",
-            if is_ru { "Слов" } else { "Words" },
+            i18n::tr(ui_lang, "preview-words"),
             format_count(book.word_count)
         ));
     }
@@ -8081,11 +7876,7 @@ fn render_pdf_book_preview(
     }
     if book.encrypted_locked {
         ui.label(
-            RichText::new(if is_ru {
-                "Документ защищен паролем. Рендер страниц недоступен."
-            } else {
-                "Password-protected PDF. Page rendering unavailable."
-            })
+            RichText::new(i18n::tr(ui_lang, "pdf-encrypted"))
             .size(11.0)
             .color(p.text_secondary),
         );
@@ -8095,15 +7886,11 @@ fn render_pdf_book_preview(
     // Toolbar row 1: Mode switcher + Zoom
     ui.horizontal(|ui| {
         if pdf.can_render_pages && book.total_pages > 0 {
-            let book_lbl = if is_ru { "Книга" } else { "Book" };
-            let scroll_lbl = if is_ru { "Лента" } else { "Scroll" };
+            let book_lbl = i18n::tr(ui_lang, "pdf-mode-book");
+            let scroll_lbl = i18n::tr(ui_lang, "pdf-mode-scroll");
             if ui
                 .selectable_label(pdf.view_mode == PdfViewMode::Book, book_lbl)
-                .on_hover_text(if is_ru {
-                    "Постраничный режим книги"
-                } else {
-                    "Single-page book mode"
-                })
+                .on_hover_text(i18n::tr(ui_lang, "pdf-mode-book-tip"))
                 .clicked()
             {
                 pdf.view_mode = PdfViewMode::Book;
@@ -8112,11 +7899,7 @@ fn render_pdf_book_preview(
             }
             if ui
                 .selectable_label(pdf.view_mode == PdfViewMode::Scroll, scroll_lbl)
-                .on_hover_text(if is_ru {
-                    "Непрерывная лента страниц (вверх-вниз)"
-                } else {
-                    "Continuous vertical scroll mode"
-                })
+                .on_hover_text(i18n::tr(ui_lang, "pdf-mode-scroll-tip"))
                 .clicked()
             {
                 pdf.view_mode = PdfViewMode::Scroll;
@@ -8124,7 +7907,7 @@ fn render_pdf_book_preview(
                 pdf.request_with_neighbors(pdf.current_page);
             }
         }
-        let text_lbl = if is_ru { "Текст" } else { "Text" };
+        let text_lbl = i18n::tr(ui_lang, "pdf-mode-text");
         if ui
             .selectable_label(pdf.view_mode == PdfViewMode::Text, text_lbl)
             .clicked()
@@ -8140,11 +7923,7 @@ fn render_pdf_book_preview(
                 let pct = format!("{}%", (pdf.zoom * 100.0).round() as u32);
                 if ui
                     .small_button(pct)
-                    .on_hover_text(if is_ru {
-                        "Сбросить масштаб 100%"
-                    } else {
-                        "Reset zoom to 100%"
-                    })
+                    .on_hover_text(i18n::tr(ui_lang, "pdf-reset-zoom-tip"))
                     .clicked()
                 {
                     pdf.set_zoom(1.0);
@@ -8165,11 +7944,7 @@ fn render_pdf_book_preview(
             let total = view_pages;
             let prev_btn = ui.add_enabled(cur > 0, egui::Button::new("<").small());
             if prev_btn
-                .on_hover_text(if is_ru {
-                    "Назад (Left / PageUp)"
-                } else {
-                    "Previous page (Left / PageUp)"
-                })
+                .on_hover_text(i18n::tr(ui_lang, "pdf-prev-page-tip"))
                 .clicked()
             {
                 pdf.step_page(-1);
@@ -8192,11 +7967,7 @@ fn render_pdf_book_preview(
 
             let next_btn = ui.add_enabled(cur + 1 < total, egui::Button::new(">").small());
             if next_btn
-                .on_hover_text(if is_ru {
-                    "Вперёд (Right / PageDown)"
-                } else {
-                    "Next page (Right / PageDown)"
-                })
+                .on_hover_text(i18n::tr(ui_lang, "pdf-next-page-tip"))
                 .clicked()
             {
                 pdf.step_page(1);
@@ -8226,11 +7997,7 @@ fn render_pdf_book_preview(
                 |ui| {
                     ui.add_space(12.0);
                     ui.label(
-                        RichText::new(if is_ru {
-                            "Текстовый слой не найден в этом PDF."
-                        } else {
-                            "No extractable text layer found in this PDF."
-                        })
+                        RichText::new(i18n::tr(ui_lang, "pdf-no-text"))
                         .size(11.5)
                         .color(p.text_secondary),
                     );
@@ -8252,11 +8019,7 @@ fn render_pdf_book_preview(
                     if book.truncated {
                         ui.add_space(6.0);
                         ui.label(
-                            RichText::new(if is_ru {
-                                "Текстовый слой сокращён до первых 48 000 символов."
-                            } else {
-                                "Text preview capped at first 48,000 characters."
-                            })
+                            RichText::new(i18n::tr(ui_lang, "pdf-text-capped"))
                             .size(11.0)
                             .color(p.text_secondary),
                         );
@@ -8323,7 +8086,7 @@ fn render_pdf_book_preview(
                                 ui,
                                 page_rect,
                                 cur,
-                                is_ru,
+                                ui_lang,
                                 pdf.get_texture(cur),
                                 pdf.is_page_failed(cur),
                             );
@@ -8337,7 +8100,7 @@ fn render_pdf_book_preview(
                         ui.add_space(8.0);
                         ui.vertical_centered(|ui| {
                             ui.horizontal(|ui| {
-                                let prev_lbl = if is_ru { "< Назад" } else { "< Prev" };
+                                let prev_lbl = i18n::tr(ui_lang, "pdf-prev-btn");
                                 if ui
                                     .add_enabled(cur > 0, egui::Button::new(prev_lbl).small())
                                     .clicked()
@@ -8347,14 +8110,14 @@ fn render_pdf_book_preview(
                                 ui.label(
                                     RichText::new(format!(
                                         "{} {} / {}",
-                                        if is_ru { "Стр." } else { "Page" },
+                                        i18n::tr(ui_lang, "pdf-page"),
                                         cur + 1,
                                         view_pages
                                     ))
                                     .size(11.0)
                                     .color(p.text_secondary),
                                 );
-                                let next_lbl = if is_ru { "Вперёд >" } else { "Next >" };
+                                let next_lbl = i18n::tr(ui_lang, "pdf-next-btn");
                                 if ui
                                     .add_enabled(
                                         cur + 1 < view_pages,
@@ -8438,7 +8201,7 @@ fn render_pdf_book_preview(
                                         ui,
                                         page_rect,
                                         idx,
-                                        is_ru,
+                                        ui_lang,
                                         pdf.get_texture(idx),
                                         pdf.is_page_failed(idx),
                                     );
@@ -8459,7 +8222,7 @@ fn paint_pdf_page_sheet(
     ui: &mut egui::Ui,
     page_rect: egui::Rect,
     page_idx: usize,
-    is_ru: bool,
+    ui_lang: Language,
     tex: Option<&egui::TextureHandle>,
     failed: bool,
 ) {
@@ -8479,17 +8242,15 @@ fn paint_pdf_page_sheet(
                 .corner_radius(CornerRadius::same(3)),
         );
     } else {
-        let lbl = if failed {
-            if is_ru {
-                format!("Ошибка рендера стр. {}", page_idx + 1)
+        let lbl = i18n::tf(
+            ui_lang,
+            if failed {
+                "pdf-render-failed"
             } else {
-                format!("Failed to render page {}", page_idx + 1)
-            }
-        } else if is_ru {
-            format!("Страница {}...", page_idx + 1)
-        } else {
-            format!("Page {}...", page_idx + 1)
-        };
+                "pdf-render-loading"
+            },
+            &[("page", Arg::Int((page_idx + 1) as u64))],
+        );
         ui.painter().text(
             page_rect.center(),
             egui::Align2::CENTER_CENTER,
@@ -8526,7 +8287,13 @@ fn paint_file_icon_cached(
     }
 }
 
-fn configure_fonts(ctx: &Context) {
+fn configure_fonts(ctx: &Context, include_cjk: bool) {
+    if let Some(fonts) = build_font_definitions(include_cjk) {
+        ctx.set_fonts(fonts);
+    }
+}
+
+fn build_font_definitions(include_cjk: bool) -> Option<FontDefinitions> {
     let candidates: &[&str] = &[
         "/System/Library/Fonts/SFNS.ttf",
         "/System/Library/Fonts/Supplemental/Arial.ttf",
@@ -8541,9 +8308,10 @@ fn configure_fonts(ctx: &Context) {
         "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
     ];
 
+    let mut fonts = FontDefinitions::default();
+    let mut loaded_primary = false;
     for path in candidates {
         if let Ok(bytes) = std::fs::read(path) {
-            let mut fonts = FontDefinitions::default();
             fonts.font_data.insert(
                 "system_sans".to_owned(),
                 FontData::from_owned(bytes).into(),
@@ -8553,9 +8321,58 @@ fn configure_fonts(ctx: &Context) {
                 .entry(FontFamily::Proportional)
                 .or_default()
                 .insert(0, "system_sans".to_owned());
-            ctx.set_fonts(fonts);
-            return;
+            loaded_primary = true;
+            break;
         }
+    }
+
+    let mut loaded_cjk = false;
+    if include_cjk {
+        let cjk_candidates: &[&str] = &[
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+            "C:\\Windows\\Fonts\\msyh.ttc",
+            "C:\\Windows\\Fonts\\YuGothR.ttc",
+            "C:\\Windows\\Fonts\\malgun.ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        ];
+        for (idx, path) in cjk_candidates.iter().enumerate() {
+            if let Ok(bytes) = std::fs::read(path) {
+                let id = format!("cjk_fallback_{idx}");
+                fonts
+                    .font_data
+                    .insert(id.clone(), FontData::from_owned(bytes).into());
+                fonts
+                    .families
+                    .entry(FontFamily::Proportional)
+                    .or_default()
+                    .push(id.clone());
+                fonts
+                    .families
+                    .entry(FontFamily::Monospace)
+                    .or_default()
+                    .push(id);
+                loaded_cjk = true;
+                // Arial Unicode covers JP/KR/SC/TC in one font; avoid piling 70MB on macOS.
+                if path.ends_with("Arial Unicode.ttf")
+                    || path.contains("NotoSansCJK")
+                    || path.ends_with("DroidSansFallbackFull.ttf")
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    if loaded_primary || loaded_cjk {
+        Some(fonts)
+    } else {
+        None
     }
 }
 
@@ -8647,7 +8464,7 @@ fn menu_sep(ui: &mut egui::Ui, _p: &Palette) {
 fn render_item_context_menu(
     ui: &mut egui::Ui,
     p: &Palette,
-    is_ru: bool,
+    ui_lang: Language,
     path: &Path,
     name: &str,
     is_dir: bool,
@@ -8663,7 +8480,7 @@ fn render_item_context_menu(
     let mod_cut = if cfg!(target_os = "macos") { "Cmd+X" } else { "Ctrl+X" };
 
     if let Some(arc) = archive_root {
-        if menu_btn(ui, p, if is_ru { "Открыть" } else { "Open" }, None, false) {
+        if menu_btn(ui, p, i18n::tr(ui_lang, "common-open"), None, false) {
             action = Some(ItemContextAction::Open {
                 path: path.to_path_buf(),
                 is_dir,
@@ -8674,11 +8491,7 @@ fn render_item_context_menu(
             && menu_btn(
                 ui,
                 p,
-                if is_ru {
-                    "Извлечь файл рядом с архивом"
-                } else {
-                    "Extract file next to archive"
-                },
+                i18n::tr(ui_lang, "ctx-extract-entry"),
                 None,
                 false,
             )
@@ -8692,11 +8505,7 @@ fn render_item_context_menu(
         if menu_btn(
             ui,
             p,
-            if is_ru {
-                "Распаковать весь архив"
-            } else {
-                "Extract entire archive"
-            },
+            i18n::tr(ui_lang, "ctx-extract-all"),
             None,
             false,
         ) {
@@ -8710,11 +8519,7 @@ fn render_item_context_menu(
         if menu_btn(
             ui,
             p,
-            if is_ru {
-                "Копировать путь в архиве"
-            } else {
-                "Copy inner path"
-            },
+            i18n::tr(ui_lang, "ctx-copy-inner-path"),
             None,
             false,
         ) {
@@ -8726,15 +8531,9 @@ fn render_item_context_menu(
 
     let is_archive_file = !is_dir && archive::is_browsable_archive(path);
     let open_lbl = if is_archive_file {
-        if is_ru {
-            "Открыть как папку"
-        } else {
-            "Browse archive"
-        }
-    } else if is_ru {
-        "Открыть"
+        i18n::tr(ui_lang, "ctx-browse-archive")
     } else {
-        "Open"
+        i18n::tr(ui_lang, "common-open")
     };
     if menu_btn(ui, p, open_lbl, None, false) {
         action = Some(ItemContextAction::Open {
@@ -8748,11 +8547,7 @@ fn render_item_context_menu(
         if menu_btn(
             ui,
             p,
-            if is_ru {
-                "Открыть системно"
-            } else {
-                "Open with OS"
-            },
+            i18n::tr(ui_lang, "action-open-with-os"),
             None,
             false,
         ) {
@@ -8762,11 +8557,7 @@ fn render_item_context_menu(
         if menu_btn(
             ui,
             p,
-            if is_ru {
-                "Распаковать сюда"
-            } else {
-                "Extract here"
-            },
+            i18n::tr(ui_lang, "ctx-extract-here"),
             None,
             false,
         ) {
@@ -8779,11 +8570,7 @@ fn render_item_context_menu(
         if menu_btn(
             ui,
             p,
-            if is_ru {
-                "Распаковать в папку"
-            } else {
-                "Extract to folder"
-            },
+            i18n::tr(ui_lang, "ctx-extract-to-folder"),
             None,
             false,
         ) {
@@ -8797,20 +8584,12 @@ fn render_item_context_menu(
 
     if !is_dir {
         ui.menu_button(
-            if is_ru {
-                "Открыть с помощью"
-            } else {
-                "Open with"
-            },
+            i18n::tr(ui_lang, "ctx-open-with"),
             |ui| {
                 apply_compact_menu_style(ui, p);
                 if open_with_apps.is_empty() {
                     ui.label(
-                        RichText::new(if is_ru {
-                            "Нет готового списка"
-                        } else {
-                            "No suggested apps"
-                        })
+                        RichText::new(i18n::tr(ui_lang, "ctx-no-suggested-apps"))
                         .size(11.5)
                         .color(p.text_secondary),
                     );
@@ -8829,11 +8608,7 @@ fn render_item_context_menu(
                 if menu_btn(
                     ui,
                     p,
-                    if is_ru {
-                        "Выбрать программу..."
-                    } else {
-                        "Choose application..."
-                    },
+                    i18n::tr(ui_lang, "ctx-choose-app"),
                     None,
                     false,
                 ) {
@@ -8848,11 +8623,7 @@ fn render_item_context_menu(
         && menu_btn(
             ui,
             p,
-            if is_ru {
-                "Показать в папке"
-            } else {
-                "Reveal in folder"
-            },
+            i18n::tr(ui_lang, "ctx-reveal"),
             None,
             false,
         )
@@ -8870,11 +8641,7 @@ fn render_item_context_menu(
         && menu_btn(
             ui,
             p,
-            if is_ru {
-                "Открыть в новой вкладке"
-            } else {
-                "Open in new tab"
-            },
+            i18n::tr(ui_lang, "home-open-new-tab"),
             None,
             false,
         )
@@ -8888,15 +8655,9 @@ fn render_item_context_menu(
             ui,
             p,
             if is_pinned {
-                if is_ru {
-                    "Убрать из избранного"
-                } else {
-                    "Unpin from Favorites"
-                }
-            } else if is_ru {
-                "В избранное"
+                i18n::tr(ui_lang, "ctx-unpin-fav")
             } else {
-                "Pin to Favorites"
+                i18n::tr(ui_lang, "ctx-pin-fav")
             },
             None,
             false,
@@ -8909,15 +8670,9 @@ fn render_item_context_menu(
     menu_sep(ui, p);
 
     let copy_lbl = if selected_count > 1 {
-        if is_ru {
-            format!("Копировать ({selected_count})")
-        } else {
-            format!("Copy ({selected_count})")
-        }
-    } else if is_ru {
-        String::from("Копировать")
+        i18n::tf(ui_lang, "ctx-copy-n", &[("count", Arg::Int(selected_count as u64))])
     } else {
-        String::from("Copy")
+        String::from(i18n::tr(ui_lang, "common-copy"))
     };
     if menu_btn(ui, p, copy_lbl, Some(mod_copy), false) {
         action = Some(ItemContextAction::CopyOrCut {
@@ -8928,15 +8683,9 @@ fn render_item_context_menu(
     }
 
     let cut_lbl = if selected_count > 1 {
-        if is_ru {
-            format!("Вырезать ({selected_count})")
-        } else {
-            format!("Cut ({selected_count})")
-        }
-    } else if is_ru {
-        String::from("Вырезать")
+        i18n::tf(ui_lang, "ctx-cut-n", &[("count", Arg::Int(selected_count as u64))])
     } else {
-        String::from("Cut")
+        String::from(i18n::tr(ui_lang, "common-cut"))
     };
     if menu_btn(ui, p, cut_lbl, Some(mod_cut), false) {
         action = Some(ItemContextAction::CopyOrCut {
@@ -8949,7 +8698,7 @@ fn render_item_context_menu(
     if menu_btn(
         ui,
         p,
-        if is_ru { "Дублировать" } else { "Duplicate" },
+        i18n::tr(ui_lang, "common-duplicate"),
         None,
         false,
     ) {
@@ -8958,11 +8707,11 @@ fn render_item_context_menu(
     }
 
     if selected_count > 1 {
-        let batch_lbl = if is_ru {
-            format!("Пакетное переименование ({selected_count})")
-        } else {
-            format!("Batch rename ({selected_count})")
-        };
+        let batch_lbl = i18n::tf(
+            ui_lang,
+            "ctx-batch-rename-n",
+            &[("count", Arg::Int(selected_count as u64))],
+        );
         if menu_btn(ui, p, batch_lbl, Some("F2"), false) {
             action = Some(ItemContextAction::BatchRename(path.to_path_buf()));
             ui.close();
@@ -8970,7 +8719,7 @@ fn render_item_context_menu(
     } else if menu_btn(
         ui,
         p,
-        if is_ru { "Переименовать" } else { "Rename" },
+        i18n::tr(ui_lang, "common-rename"),
         Some("F2"),
         false,
     ) {
@@ -8982,15 +8731,13 @@ fn render_item_context_menu(
     }
 
     let zip_lbl = if selected_count > 1 {
-        if is_ru {
-            format!("Сжать в ZIP ({selected_count})")
-        } else {
-            format!("Compress to ZIP ({selected_count})")
-        }
-    } else if is_ru {
-        String::from("Сжать в ZIP")
+        i18n::tf(
+            ui_lang,
+            "ctx-compress-zip-n",
+            &[("count", Arg::Int(selected_count as u64))],
+        )
     } else {
-        String::from("Compress to ZIP")
+        String::from(i18n::tr(ui_lang, "ctx-compress-zip"))
     };
     if menu_btn(ui, p, zip_lbl, None, false) {
         action = Some(ItemContextAction::CompressZip(path.to_path_buf()));
@@ -8998,15 +8745,13 @@ fn render_item_context_menu(
     }
 
     let copy_path_lbl = if selected_count > 1 {
-        if is_ru {
-            format!("Копировать пути ({selected_count})")
-        } else {
-            format!("Copy paths ({selected_count})")
-        }
-    } else if is_ru {
-        String::from("Копировать путь")
+        i18n::tf(
+            ui_lang,
+            "ctx-copy-paths-n",
+            &[("count", Arg::Int(selected_count as u64))],
+        )
     } else {
-        String::from("Copy path")
+        String::from(i18n::tr(ui_lang, "ctx-copy-path"))
     };
     if menu_btn(ui, p, copy_path_lbl, None, false) {
         action = Some(ItemContextAction::CopyPaths(path.to_path_buf()));
@@ -9016,11 +8761,7 @@ fn render_item_context_menu(
     if menu_btn(
         ui,
         p,
-        if is_ru {
-            "Открыть в терминале"
-        } else {
-            "Open in terminal"
-        },
+        i18n::tr(ui_lang, "ctx-open-in-terminal"),
         None,
         false,
     ) {
@@ -9033,7 +8774,7 @@ fn render_item_context_menu(
     if menu_btn(
         ui,
         p,
-        if is_ru { "В корзину" } else { "Move to trash" },
+        i18n::tr(ui_lang, "ctx-move-to-trash"),
         Some("Del"),
         false,
     ) {
@@ -9047,11 +8788,7 @@ fn render_item_context_menu(
     if menu_btn(
         ui,
         p,
-        if is_ru {
-            "Удалить навсегда"
-        } else {
-            "Delete permanently"
-        },
+        i18n::tr(ui_lang, "ctx-delete-permanently"),
         Some("Shift+Del"),
         true,
     ) {
@@ -9067,7 +8804,7 @@ fn render_item_context_menu(
         if menu_btn(
             ui,
             p,
-            if is_ru { "Свойства" } else { "Properties" },
+            i18n::tr(ui_lang, "common-properties"),
             None,
             false,
         ) {

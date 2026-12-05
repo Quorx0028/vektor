@@ -1,12 +1,7 @@
+pub use crate::i18n::Language;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Language {
-    Ru,
-    En,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemeMode {
@@ -288,5 +283,17 @@ mod tests {
         };
         s.sanitize();
         assert!(!s.indexed_roots.is_empty());
+    }
+
+    #[test]
+    fn settings_language_migrates_legacy_and_multilingual_codes() {
+        let legacy_ru = AppSettings::from_json_str(r#"{"language":"Ru"}"#).unwrap();
+        assert_eq!(legacy_ru.language, Language::Ru);
+        let legacy_en = AppSettings::from_json_str(r#"{"language":"En"}"#).unwrap();
+        assert_eq!(legacy_en.language, Language::En);
+        let ja = AppSettings::from_json_str(r#"{"language":"ja"}"#).unwrap();
+        assert_eq!(ja.language, Language::Ja);
+        let fallback = AppSettings::from_json_str(r#"{"language":"unknown-99"}"#).unwrap();
+        assert_eq!(fallback.language, Language::En);
     }
 }
