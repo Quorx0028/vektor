@@ -17,7 +17,10 @@
 ### Как это работает (простыми словами)
 
 - **Мгновенный поиск по всему компьютеру.** Vektor один раз быстро сканирует ваши диски, запоминает список файлов и дальше автоматически следит за изменениями на диске. Запрос находит нужный файл среди сотен тысяч объектов буквально за доли секунды.
-- **Простой и понятный интерфейс.** Вкладки, две панели рядом (`Ctrl/Cmd + \`), избранные папки на главном экране, светлая/темная тема и выбор своего акцентного цвета в настройках. Кликните один раз по строке пути сверху — весь путь сразу выделится для копирования.
+- **Простой и понятный интерфейс.** Вкладки, две панели рядом (`Ctrl/Cmd + \`), избранные папки на главном экране, светлая/темная тема, выбор своего акцентного цвета и 25 языков интерфейса (включая русский, европейские и азиатские языки). Кликните один раз по строке пути сверху — весь путь сразу выделится для копирования.
+- **Боковая полка для перетаскивания (Drop Shelf).** Удобно, когда нужно собрать файлы из нескольких разных папок: полка открывается кнопкой на панели или сама выезжает с правого края при перетаскивании. Накидайте туда нужных файлов, а потом перетащите всей пачкой в целевую папку, вставьте в один клик или сразу упакуйте в `.zip`.
+- **Цветные папки.** Выделите одну или несколько папок и через контекстное меню задайте любой цвет из готовых пресетов или свой через палитру. Цвет виден в списке, плитках, поиске и избранном и сохраняется при переносе или переименовании.
+- **Миниатюры для фото и видео.** При желании можно включить в «Настройках» (по умолчанию выключены) — Vektor будет в фоне показывать превью картинок и видеороликов в списке, плитках и результатах поиска.
 - **Быстрый просмотр по `Пробелу`.** Можно сразу заглянуть внутрь файла, не открывая сторонние программы:
   - PDF — с переключением страниц «как книга», сплошной лентой или чистым текстом с зумом;
   - Документы и таблицы — Word, PowerPoint, RTF, Excel, ODS и CSV/TSV;
@@ -91,7 +94,10 @@ I started building Vektor out of everyday frustration with default OS file manag
 ### What It Does
 
 - **Instant search across your drives.** Vektor scans your disks once, remembers the index, and keeps it updated automatically in the background as files change. Finding a file among hundreds of thousands takes a fraction of a second.
-- **Clean workspace.** Tabs, side-by-side Split View (`Ctrl/Cmd + \`), pinned favorite folders on the Home screen, Light/Dark themes, and customizable accent colors. One click on the address bar selects the whole path so copying it takes a single `Ctrl/Cmd + C`.
+- **Clean workspace.** Tabs, side-by-side Split View (`Ctrl/Cmd + \`), pinned favorite folders on the Home screen, Light/Dark themes, customizable accent colors, and 25 interface languages. One click on the address bar selects the whole path so copying it takes a single `Ctrl/Cmd + C`.
+- **Side Drop Shelf.** No more juggling windows to gather files from four folders into a fifth: open the Drop Shelf from the toolbar or drag files to the right edge of the window to pop it out, collect items from anywhere, and then drag the whole batch into a destination or pack it straight into a `.zip`.
+- **Colored folders.** Right-click any folder (or selection of folders) to assign a preset color or pick a custom RGB color. Folder colors carry over cleanly across moves and renames and appear across list view, tiles, search, and favorites.
+- **Photo & video thumbnails (opt-in).** Disabled by default; enable in Settings to asynchronously render photo and video thumbnails across tiles, list view, and search.
 - **Quick Preview (`Space`).** Inspect files right inside Vektor without waiting for heavy apps:
   - **PDF:** read page-by-page like a book, scroll continuously, or switch to extracted text with zoom;
   - **Documents & spreadsheets:** Word, PowerPoint, RTF, Excel, ODS, and CSV/TSV tables;
