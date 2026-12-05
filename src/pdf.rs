@@ -725,6 +725,7 @@ mod platform {
     use super::PdfProbe;
     use crate::docs::DecodedThumb;
     use crate::fs_ops::ensure_absolute_for_exec;
+    #[cfg(target_os = "macos")]
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
@@ -911,6 +912,7 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
     use std::fs;
 
     #[cfg(target_os = "macos")]

@@ -16,23 +16,18 @@ permissions:
 
 jobs:
   create_release:
-    name: Prepare GitHub Release
+    name: Resolve Release Tag
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
     steps:
       - id: resolve
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF_NAME}"
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             TAG="${{ github.event.inputs.tag }}"
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release create "$TAG" --draft --repo "${{ github.repository }}" --title "Vektor $TAG" --generate-notes
-          fi
 
   build:
     name: Build (${{ matrix.target }})
@@ -159,13 +154,11 @@ jobs:
             Move-Item "dist\vektor-v$ver-windows-x86_64-setup.exe" "vektor-$tag-${{ matrix.artifact_name }}-setup.exe"
           }
 
-      - name: Upload release assets
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
-        run: |
-          TAG="${{ needs.create_release.outputs.tag }}"
-          gh release upload "$TAG" vektor-${TAG}-${{ matrix.artifact_name }}* --repo "${{ github.repository }}" --clobber
+      - name: Upload built release files to workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.artifact_name }}
+          path: vektor-${{ needs.create_release.outputs.tag }}-${{ matrix.artifact_name }}*
 
       - name: Generate update manifest fragment (Unix)
         if: runner.os != 'Windows'
@@ -224,6 +217,12 @@ jobs:
           path: manifest_fragments
           merge-multiple: true
 
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release_assets
+          merge-multiple: true
+
       - name: Build manifest.json
         env:
           TAG: ${{ needs.create_release.outputs.tag }}
@@ -245,10 +244,13 @@ jobs:
               json.dump({"version": ver, "tag": tag, "targets": targets}, f, indent=2)
           PY
 
-      - name: Upload manifest.json and publish release
+      - name: Publish GitHub release and manifest.json
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${{ needs.create_release.outputs.tag }}"
-          gh release upload "$TAG" manifest.json --repo "${{ github.repository }}" --clobber
-          gh release edit "$TAG" --draft=false --repo "${{ github.repository }}"
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" release_assets/* manifest.json --repo "${{ github.repository }}" --clobber
+          else
+            gh release create "$TAG" --repo "${{ github.repository }}" --title "Vektor $TAG" --generate-notes release_assets/* manifest.json
+          fi

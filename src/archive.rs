@@ -1072,63 +1072,9 @@ fn collect_source_tree(
 ) -> Result<(SourceTreeList, u64), String> {
     let mut entries = Vec::new();
     let mut total_bytes = 0u64;
+    let mut stack: Vec<(PathBuf, String, usize)> = Vec::new();
 
-    fn walk(
-        abs_path: &Path,
-        rel_name: String,
-        entries: &mut SourceTreeList,
-        total_bytes: &mut u64,
-        cancelled: Option<&AtomicBool>,
-        depth: usize,
-    ) -> Result<(), String> {
-        if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return Err(String::from("Cancelled"));
-        }
-        if depth > 256 {
-            return Ok(());
-        }
-        let meta = fs::symlink_metadata(abs_path)
-            .map_err(|e| format!("Cannot inspect {}: {e}", abs_path.display()))?;
-        if meta.file_type().is_symlink() {
-            return Ok(());
-        }
-        let fname = abs_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
-        if fname.starts_with(".vektor_zip_tmp_") {
-            return Ok(());
-        }
-        if meta.is_dir() {
-            let dir_rel = if rel_name.ends_with('/') {
-                rel_name
-            } else {
-                format!("{rel_name}/")
-            };
-            entries.push((abs_path.to_path_buf(), dir_rel.clone(), true, 0));
-            let rd = fs::read_dir(abs_path)
-                .map_err(|e| format!("Cannot read {}: {e}", abs_path.display()))?;
-            for item in rd.flatten() {
-                let child = item.path();
-                let child_name = item.file_name().to_string_lossy().into_owned();
-                walk(
-                    &child,
-                    format!("{dir_rel}{child_name}"),
-                    entries,
-                    total_bytes,
-                    cancelled,
-                    depth + 1,
-                )?;
-            }
-        } else if meta.is_file() {
-            let sz = meta.len();
-            *total_bytes = total_bytes.saturating_add(sz);
-            entries.push((abs_path.to_path_buf(), rel_name, false, sz));
-        }
-        Ok(())
-    }
-
-    for src in sources {
+    for src in sources.iter().rev() {
         let base_name = src
             .file_name()
             .and_then(|n| {
@@ -1144,7 +1090,51 @@ fn collect_source_tree(
                     })
                     .unwrap_or_else(|| String::from("item"))
             });
-        walk(src, base_name, &mut entries, &mut total_bytes, cancelled, 0)?;
+        stack.push((src.clone(), base_name, 0));
+    }
+
+    while let Some((abs_path, rel_name, depth)) = stack.pop() {
+        if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(String::from("Cancelled"));
+        }
+        if depth > 256 {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&abs_path)
+            .map_err(|e| format!("Cannot inspect {}: {e}", abs_path.display()))?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let fname = abs_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if fname.starts_with(".vektor_zip_tmp_") {
+            continue;
+        }
+        if meta.is_dir() {
+            let dir_rel = if rel_name.ends_with('/') {
+                rel_name
+            } else {
+                format!("{rel_name}/")
+            };
+            entries.push((abs_path.clone(), dir_rel.clone(), true, 0));
+            let rd = fs::read_dir(&abs_path)
+                .map_err(|e| format!("Cannot read {}: {e}", abs_path.display()))?;
+            let mut children: Vec<(PathBuf, String, usize)> = Vec::new();
+            for item in rd.flatten() {
+                let child = item.path();
+                let child_name = item.file_name().to_string_lossy().into_owned();
+                children.push((child, format!("{dir_rel}{child_name}"), depth + 1));
+            }
+            for child in children.into_iter().rev() {
+                stack.push(child);
+            }
+        } else if meta.is_file() {
+            let sz = meta.len();
+            total_bytes = total_bytes.saturating_add(sz);
+            entries.push((abs_path, rel_name, false, sz));
+        }
     }
 
     Ok((entries, total_bytes))
@@ -2227,27 +2217,31 @@ mod tests {
     #[test]
     fn tier4_deep_300_level_tree_compresses_without_stack_overflow() {
         let dir = TempDirGuard::new("deep_300");
-        let mut deep = dir.path().join("r");
-        for i in 0..300usize {
-            deep.push(format!("d{i}"));
-        }
-        if fs::create_dir_all(&deep).is_ok() {
-            let _ = fs::write(deep.join("leaf.txt"), b"ok");
-            // Source tree collector must cap depth cleanly at 256 without crashing
-            let (entries, _) = collect_source_tree(&[dir.path().join("r")], None).unwrap();
-            assert!(entries.len() <= 260);
-        }
-        // Iterative teardown inside Drop isn't needed for <300 levels on macOS/Linux, remove explicitly
-        let mut cur = dir.path().join("r");
+        let root = dir.path().join("r");
+        let mut cur = root.clone();
+        let mut leaf = None;
         for i in 0..300usize {
             let next = cur.join(format!("d{i}"));
-            if !next.exists() {
+            if fs::create_dir_all(&next).is_err() {
                 break;
             }
             cur = next;
         }
-        while cur >= dir.path().join("r") {
-            let _ = fs::remove_dir_all(&cur);
+        let leaf_file = cur.join("leaf.txt");
+        if fs::write(&leaf_file, b"ok").is_ok() {
+            leaf = Some(leaf_file);
+        }
+        let (entries, _) = collect_source_tree(std::slice::from_ref(&root), None).unwrap();
+        assert!(entries.len() <= 260);
+
+        if let Some(lf) = leaf {
+            let _ = fs::remove_file(lf);
+        }
+        while cur >= root {
+            let _ = fs::remove_dir(&cur);
+            if cur == root {
+                break;
+            }
             let Some(p) = cur.parent() else {
                 break;
             };

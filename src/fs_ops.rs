@@ -925,7 +925,6 @@ pub fn paste_items_with_progress(
                     bytes_done,
                     items_done,
                     cancelled,
-                    0,
                 ) {
                     cleanup_incomplete_target(&target);
                     return Err(e);
@@ -939,7 +938,6 @@ pub fn paste_items_with_progress(
                         bytes_done,
                         items_done,
                         cancelled,
-                        0,
                     ) {
                         cleanup_incomplete_target(&target);
                         return Err(e);
@@ -1013,99 +1011,96 @@ pub fn unique_target_path(dir: &Path, orig_name: &str) -> PathBuf {
 }
 
 fn copy_recursive_with_progress(
-    src: &Path,
-    dst: &Path,
+    root_src: &Path,
+    root_dst: &Path,
     bytes_done: Option<&std::sync::atomic::AtomicU64>,
     items_done: Option<&std::sync::atomic::AtomicUsize>,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
-    depth: usize,
 ) -> Result<(), String> {
     use std::io::{Read, Write};
     use std::sync::atomic::Ordering;
 
-    if depth > 512 {
-        return Err(String::from("Directory nesting exceeds safe copy depth limit"));
-    }
-    if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
-        return Err(String::from("Cancelled"));
-    }
+    let mut stack: Vec<(PathBuf, PathBuf, usize)> =
+        vec![(root_src.to_path_buf(), root_dst.to_path_buf(), 0)];
+    let mut buf = vec![0u8; 512 * 1024];
 
-    let meta = fs::symlink_metadata(src)
-        .map_err(|e| format!("Cannot read {}: {e}", src.display()))?;
-    if meta.file_type().is_symlink() {
-        #[cfg(unix)]
-        {
-            let target = fs::read_link(src)
-                .map_err(|e| format!("Cannot read symlink {}: {e}", src.display()))?;
-            std::os::unix::fs::symlink(target, dst)
-                .map_err(|e| format!("Cannot copy symlink {}: {e}", dst.display()))?;
+    while let Some((src, dst, depth)) = stack.pop() {
+        if depth > 512 {
+            return Err(String::from("Directory nesting exceeds safe copy depth limit"));
+        }
+        if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(String::from("Cancelled"));
+        }
+
+        let meta = fs::symlink_metadata(&src)
+            .map_err(|e| format!("Cannot read {}: {e}", src.display()))?;
+        if meta.file_type().is_symlink() {
+            #[cfg(unix)]
+            {
+                let target = fs::read_link(&src)
+                    .map_err(|e| format!("Cannot read symlink {}: {e}", src.display()))?;
+                std::os::unix::fs::symlink(target, &dst)
+                    .map_err(|e| format!("Cannot copy symlink {}: {e}", dst.display()))?;
+                if let Some(it) = items_done {
+                    it.fetch_add(1, Ordering::Relaxed);
+                }
+                continue;
+            }
+            #[cfg(not(unix))]
+            {
+                return Err(format!("Refusing to copy symlink directly: {}", src.display()));
+            }
+        }
+        if meta.is_dir() {
+            fs::create_dir_all(&dst)
+                .map_err(|e| format!("Cannot create dir {}: {e}", dst.display()))?;
             if let Some(it) = items_done {
                 it.fetch_add(1, Ordering::Relaxed);
             }
-            return Ok(());
-        }
-        #[cfg(not(unix))]
-        {
-            return Err(format!("Refusing to copy symlink directly: {}", src.display()));
-        }
-    }
-    if meta.is_dir() {
-        fs::create_dir_all(dst)
-            .map_err(|e| format!("Cannot create dir {}: {e}", dst.display()))?;
-        if let Some(it) = items_done {
-            it.fetch_add(1, Ordering::Relaxed);
-        }
-        let entries = fs::read_dir(src)
-            .map_err(|e| format!("Cannot read dir {}: {e}", src.display()))?;
-        for entry_res in entries {
-            let entry = entry_res
-                .map_err(|e| format!("Cannot read entry in {}: {e}", src.display()))?;
-            let child_src = entry.path();
-            let child_dst = dst.join(entry.file_name());
-            copy_recursive_with_progress(
-                &child_src,
-                &child_dst,
-                bytes_done,
-                items_done,
-                cancelled,
-                depth + 1,
-            )?;
-        }
-    } else if !meta.is_file() {
-        return Err(format!("Refusing to copy special/device file: {}", src.display()));
-    } else {
-        let mut reader = fs::File::open(src)
-            .map_err(|e| format!("Cannot open {}: {e}", src.display()))?;
-        let mut writer = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(dst)
-            .map_err(|e| format!("Cannot create {}: {e}", dst.display()))?;
-        let mut buf = vec![0u8; 512 * 1024];
-        loop {
-            if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                drop(writer);
-                let _ = fs::remove_file(dst);
-                return Err(String::from("Cancelled"));
+            let entries = fs::read_dir(&src)
+                .map_err(|e| format!("Cannot read dir {}: {e}", src.display()))?;
+            for entry_res in entries {
+                let entry = entry_res
+                    .map_err(|e| format!("Cannot read entry in {}: {e}", src.display()))?;
+                let child_src = entry.path();
+                let child_dst = dst.join(entry.file_name());
+                stack.push((child_src, child_dst, depth + 1));
             }
-            let n = reader
-                .read(&mut buf)
-                .map_err(|e| format!("Read error on {}: {e}", src.display()))?;
-            if n == 0 {
-                break;
+        } else if !meta.is_file() {
+            return Err(format!("Refusing to copy special/device file: {}", src.display()));
+        } else {
+            let mut reader = fs::File::open(&src)
+                .map_err(|e| format!("Cannot open {}: {e}", src.display()))?;
+            let mut writer = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dst)
+                .map_err(|e| format!("Cannot create {}: {e}", dst.display()))?;
+            loop {
+                if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    drop(writer);
+                    let _ = fs::remove_file(&dst);
+                    return Err(String::from("Cancelled"));
+                }
+                let n = reader
+                    .read(&mut buf)
+                    .map_err(|e| format!("Read error on {}: {e}", src.display()))?;
+                if n == 0 {
+                    break;
+                }
+                if let Err(e) = writer.write_all(&buf[..n]) {
+                    drop(writer);
+                    let _ = fs::remove_file(&dst);
+                    return Err(format!("Write error on {}: {e}", dst.display()));
+                }
+                if let Some(bd) = bytes_done {
+                    bd.fetch_add(n as u64, Ordering::Relaxed);
+                }
             }
-            if let Err(e) = writer.write_all(&buf[..n]) {
-                drop(writer);
-                let _ = fs::remove_file(dst);
-                return Err(format!("Write error on {}: {e}", dst.display()));
+            let _ = fs::set_permissions(&dst, meta.permissions());
+            if let Some(it) = items_done {
+                it.fetch_add(1, Ordering::Relaxed);
             }
-            if let Some(bd) = bytes_done {
-                bd.fetch_add(n as u64, Ordering::Relaxed);
-            }
-        }
-        let _ = fs::set_permissions(dst, meta.permissions());
-        if let Some(it) = items_done {
-            it.fetch_add(1, Ordering::Relaxed);
         }
     }
     Ok(())
@@ -1672,7 +1667,10 @@ mod tests {
         let (items, _) = estimate_workload(&[d_a.clone(), d_b.clone()], None);
         assert!(items < 20);
         let listed = read_directory(&d_a, true, SortField::Name, true, true).unwrap();
+        #[cfg(unix)]
         assert_eq!(listed.len(), 2);
+        #[cfg(not(unix))]
+        assert_eq!(listed.len(), 1);
         delete_permanently(&[d_a, d_b]).unwrap();
     }
 

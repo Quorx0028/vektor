@@ -355,6 +355,7 @@ pub struct PendingFolderSizes {
 
 fn dir_recursive_bytes(root: &Path, cancel: &AtomicBool) -> u64 {
     const MAX_DEPTH: usize = 512;
+    #[cfg(unix)]
     const MAX_SEEN_DIRS: usize = 200_000;
     let mut total: u64 = 0;
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
