@@ -1317,9 +1317,15 @@ pub(crate) fn extract_tar_gz_entry(
             .strip_prefix("./")
             .unwrap_or(&name)
             .trim_start_matches('/');
-        if is_regular && normalized == target_filename && !name.contains("..") {
+        if is_regular && normalized == target_filename && !name.contains("..") && !name.contains('\0') {
             if size > max_entry_bytes {
                 return Err(String::from("Update binary exceeds size limit"));
+            }
+            if fs::symlink_metadata(dest).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(String::from("Refusing to write update binary through symlink"));
+            }
+            if fs::symlink_metadata(dest).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(String::from("Refusing to write update binary through symlink"));
             }
             let mut out =
                 BufWriter::new(File::create(dest).map_err(|e| format!("Create dest error: {e}"))?);
@@ -1489,6 +1495,9 @@ pub(crate) fn extract_zip_entry(
             file.seek(SeekFrom::Start(data_offset))
                 .map_err(|e| format!("Zip data seek error: {e}"))?;
 
+            if fs::symlink_metadata(dest).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(String::from("Refusing to write update binary through symlink"));
+            }
             let mut out =
                 BufWriter::new(File::create(dest).map_err(|e| format!("Create dest error: {e}"))?);
             let mut crc = Crc32::new();
@@ -1924,5 +1933,237 @@ mod tests {
         extract_zip_entry(&zip_path, "vektor.exe", &out_path, 1024 * 1024).unwrap();
         assert_eq!(fs::read(&out_path).unwrap(), raw);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct TempDirGuard(PathBuf);
+    impl TempDirGuard {
+        fn new(tag: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!("vektor_upd_{tag}_{}_{n}", std::process::id()));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn validate_target_blocks_all_bypass_tricks() {
+        let base_url = "https://github.com/Quorx0028/vektor/releases/download/v0.2.6/app.zip";
+        let bad_cases = [
+            ("http://github.com/Quorx0028/vektor/releases/download/v0.2.6/app.zip", "a".repeat(64), 100),
+            ("https://github.com/Quorx0028/vektor/releases/download/v0.2.6/app.zip?x=1", "a".repeat(64), 100),
+            ("https://github.com/Quorx0028/vektor/releases/download/v0.2.6/app.zip#frag", "a".repeat(64), 100),
+            ("https://github.com/Quorx0028/vektor/releases/download/v0.2.6/a%2e%2e/app.zip", "a".repeat(64), 100),
+            ("https://github.com/Quorx0028/vektor/releases/download/v0.2.6/a%2fb.zip", "a".repeat(64), 100),
+            ("https://github.com/Quorx0028/vektor/releases/download/v0.2.6/app.zip\n", "a".repeat(64), 100),
+            (base_url, "z".repeat(64), 100),
+            (base_url, "a".repeat(63), 100),
+            (base_url, "a".repeat(64), (MAX_ARCHIVE_BYTES as u64) + 1),
+        ];
+        for (url, sha256, size) in bad_cases {
+            let t = UpdateTarget {
+                url: url.to_string(),
+                sha256,
+                size,
+            };
+            assert!(validate_target(&t).is_err(), "Should reject {url}");
+        }
+    }
+
+    #[test]
+    fn semver_rejects_downgrades_and_invalid_strings() {
+        assert!(!is_newer_version("0.2.6", "0.2.6"));
+        assert!(!is_newer_version("0.2.6", "0.2.5"));
+        assert!(!is_newer_version("0.2.6", "0.2.6-rc1"));
+        assert!(!is_newer_version("0.2.6", "not-a-version"));
+        assert!(!is_newer_version("0.2.6", "0.2"));
+        assert!(is_newer_version("0.2.6", "v0.2.10"));
+        assert!(is_newer_version("0.2.6", "0.2.6-1"));
+        assert!(is_newer_version("0.2.6-1", "0.2.6-2"));
+    }
+
+    #[test]
+    fn tar_gz_updater_rejects_traversal_symlinks_and_oversize() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+
+        let dir = TempDirGuard::new("tgz_sec");
+        let tgz = dir.path().join("evil.tar.gz");
+        {
+            let mut gz = GzEncoder::new(File::create(&tgz).unwrap(), Compression::default());
+            // Write a symlink entry named vektor (typeflag '2') followed by traversal regular file
+            let mut sym = [0u8; 512];
+            sym[..6].copy_from_slice(b"vektor");
+            sym[124..136].copy_from_slice(b"00000000000\0");
+            sym[156] = b'2';
+            gz.write_all(&sym).unwrap();
+            let mut trav = [0u8; 512];
+            trav[..9].copy_from_slice(b"../vektor");
+            trav[124..136].copy_from_slice(b"00000000002\0");
+            trav[156] = b'0';
+            gz.write_all(&trav).unwrap();
+            gz.write_all(b"hi").unwrap();
+            gz.write_all(&[0u8; 510]).unwrap();
+            gz.write_all(&[0u8; 1024]).unwrap();
+            gz.finish().unwrap();
+        }
+        let out = dir.path().join("vektor_out");
+        assert!(extract_tar_gz_entry(&tgz, "vektor", &out, 1024 * 1024).is_err());
+        assert!(!out.exists());
+
+        #[cfg(unix)]
+        {
+            let ok_tgz = dir.path().join("ok.tar.gz");
+            let mut gz = GzEncoder::new(File::create(&ok_tgz).unwrap(), Compression::default());
+            let mut hdr = [0u8; 512];
+            hdr[..6].copy_from_slice(b"vektor");
+            hdr[124..136].copy_from_slice(b"00000000002\0");
+            hdr[156] = b'0';
+            gz.write_all(&hdr).unwrap();
+            gz.write_all(b"ok").unwrap();
+            gz.write_all(&[0u8; 510]).unwrap();
+            gz.write_all(&[0u8; 1024]).unwrap();
+            gz.finish().unwrap();
+
+            let real_victim = dir.path().join("victim");
+            let sym_dest = dir.path().join("out_sym");
+            std::os::unix::fs::symlink(&real_victim, &sym_dest).unwrap();
+            assert!(extract_tar_gz_entry(&ok_tgz, "vektor", &sym_dest, 1024).is_err());
+            assert!(!real_victim.exists());
+        }
+    }
+
+    #[test]
+    fn tar_gz_updater_rejects_oversized_binary_and_nul_name() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+
+        let dir = TempDirGuard::new("tgz_cap");
+        let tgz = dir.path().join("big.tar.gz");
+        {
+            let mut gz = GzEncoder::new(File::create(&tgz).unwrap(), Compression::default());
+            let mut hdr = [0u8; 512];
+            hdr[..6].copy_from_slice(b"vektor");
+            hdr[124..136].copy_from_slice(b"00000020000\0"); // 8192 bytes octal
+            hdr[156] = b'0';
+            gz.write_all(&hdr).unwrap();
+            gz.write_all(&vec![0u8; 8192]).unwrap();
+            gz.write_all(&[0u8; 1024]).unwrap();
+            gz.finish().unwrap();
+        }
+        assert!(extract_tar_gz_entry(&tgz, "vektor", &dir.path().join("out"), 1024).is_err());
+    }
+
+    #[test]
+    fn zip_updater_rejects_crc_mismatch_oversize_and_symlink_dest() {
+        use flate2::Compression;
+        use flate2::write::DeflateEncoder;
+
+        let dir = TempDirGuard::new("zip_upd_sec");
+        let raw = b"VEKTOR_UPD_PAYLOAD";
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(raw).unwrap();
+        let comp = enc.finish().unwrap();
+        let mut crc = Crc32::new();
+        crc.update(raw);
+        let bad_crc = crc.finish() ^ 0x1234_5678;
+
+        let name = b"vektor.exe";
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04, 20, 0, 0, 0, 8, 0, 0, 0, 0, 0]);
+        buf.extend_from_slice(&bad_crc.to_le_bytes());
+        buf.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(name);
+        buf.extend_from_slice(&comp);
+        let cd_off = buf.len() as u32;
+        buf.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02, 20, 0, 20, 0, 0, 0, 8, 0, 0, 0, 0, 0]);
+        buf.extend_from_slice(&bad_crc.to_le_bytes());
+        buf.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(name);
+        let cd_sz = (buf.len() as u32) - cd_off;
+        buf.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 1, 0, 1, 0]);
+        buf.extend_from_slice(&cd_sz.to_le_bytes());
+        buf.extend_from_slice(&cd_off.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+
+        let zip_path = dir.path().join("bad.zip");
+        fs::write(&zip_path, &buf).unwrap();
+        let out = dir.path().join("vektor.exe");
+        assert!(extract_zip_entry(&zip_path, "vektor.exe", &out, 1024 * 1024).is_err());
+        assert!(!out.exists());
+        assert!(extract_zip_entry(&zip_path, "vektor.exe", &out, 4).is_err());
+    }
+
+    #[test]
+    fn staged_metadata_rejects_symlink_escape_and_downgrade() {
+        let dir = TempDirGuard::new("staged_sec");
+        let staged_dir = dir.path().join("staged");
+        fs::create_dir_all(&staged_dir).unwrap();
+        let outside = dir.path().join("outside_bin");
+        fs::write(&outside, b"evil").unwrap();
+
+        #[cfg(unix)]
+        {
+            let sym_payload = staged_dir.join("vektor");
+            std::os::unix::fs::symlink(&outside, &sym_payload).unwrap();
+            let meta = StagedUpdate {
+                version: String::from("99.0.0"),
+                sha256: "a".repeat(64),
+                payload_path: sym_payload,
+                is_app_bundle: false,
+            };
+            fs::write(staged_meta_path(dir.path()), serde_json::to_string(&meta).unwrap()).unwrap();
+            assert!(load_valid_staged(dir.path()).is_none());
+            // Rejecting symlink escape also scrubs the staged folder cleanly
+            assert!(!staged_dir.exists());
+        }
+
+        fs::create_dir_all(&staged_dir).unwrap();
+        let downgraded_payload = staged_dir.join("vektor_old");
+        fs::write(&downgraded_payload, b"old").unwrap();
+        let old_meta = StagedUpdate {
+            version: String::from("0.0.1"),
+            sha256: "a".repeat(64),
+            payload_path: downgraded_payload,
+            is_app_bundle: false,
+        };
+        fs::write(staged_meta_path(dir.path()), serde_json::to_string(&old_meta).unwrap()).unwrap();
+        assert!(load_valid_staged(dir.path()).is_none());
+    }
+
+    #[test]
+    fn sha256_file_and_split_https_edge_cases() {
+        let dir = TempDirGuard::new("sha_file");
+        let f = dir.path().join("abc.bin");
+        fs::write(&f, b"abc").unwrap();
+        assert_eq!(
+            sha256_file_hex(&f).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert!(sha256_file_hex(&dir.path().join("missing")).is_err());
+
+        assert!(split_https_url("https://").is_err());
+        assert!(split_https_url("https://host:99999/path").is_err());
+        assert_eq!(split_https_url("https://example.com").unwrap(), ("example.com", 443, "/"));
     }
 }

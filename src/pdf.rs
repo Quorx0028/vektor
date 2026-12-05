@@ -759,7 +759,7 @@ mod platform {
         }
         let abs_path = ensure_absolute_for_exec(path);
         let mut total_pages = 0usize;
-        if let Ok(out) = Command::new("pdfinfo").arg(&abs_path).output()
+        if let Ok(out) = Command::new("pdfinfo").arg("--").arg(&abs_path).output()
             && out.status.success()
         {
             let text = String::from_utf8_lossy(&out.stdout);

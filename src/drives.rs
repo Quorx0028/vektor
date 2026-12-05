@@ -190,3 +190,122 @@ pub fn format_bytes_localized(bytes: u64, is_ru: bool) -> String {
         format!("{bytes} {}", if is_ru { "Б" } else { "B" })
     }
 }
+
+const OS_DISK_SAFETY_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
+const RESERVE_ENFORCE_THRESHOLD_BYTES: u64 = 10 * 1024 * 1024;
+
+pub(crate) fn validate_disk_space_budget(
+    avail_bytes: u64,
+    required_bytes: u64,
+) -> Result<(), String> {
+    if required_bytes == 0 {
+        return Ok(());
+    }
+    if required_bytes > avail_bytes {
+        return Err(format!(
+            "Not enough free disk space: need {}, available {}",
+            format_bytes(required_bytes),
+            format_bytes(avail_bytes),
+        ));
+    }
+    if required_bytes > RESERVE_ENFORCE_THRESHOLD_BYTES
+        && avail_bytes.saturating_sub(required_bytes) < OS_DISK_SAFETY_RESERVE_BYTES
+    {
+        return Err(format!(
+            "Operation blocked to preserve 256 MB OS safety headroom (need {}, available {})",
+            format_bytes(required_bytes),
+            format_bytes(avail_bytes),
+        ));
+    }
+    Ok(())
+}
+
+/// Checks free space on the destination volume before starting large writes so the OS disk never hits 0 bytes.
+pub(crate) fn check_dest_disk_space(dest_dir: &Path, required_bytes: u64) -> Result<(), String> {
+    if required_bytes <= RESERVE_ENFORCE_THRESHOLD_BYTES {
+        return Ok(());
+    }
+    let mut probe = dest_dir;
+    while !probe.exists() {
+        let Some(parent) = probe.parent() else {
+            break;
+        };
+        probe = parent;
+    }
+    let canon = std::fs::canonicalize(probe).unwrap_or_else(|_| probe.to_path_buf());
+    let Ok(disks) = Disks::new_with_refreshed_list() else {
+        return Ok(());
+    };
+    let mut best_match: Option<(usize, u64)> = None;
+    for d in disks.iter() {
+        if d.total_space() == 0 {
+            continue;
+        }
+        let mp = d.mount_point();
+        let mp_canon = std::fs::canonicalize(mp).unwrap_or_else(|_| mp.to_path_buf());
+        if canon == mp_canon || canon.starts_with(&mp_canon) {
+            let depth = mp_canon.as_os_str().len();
+            if best_match.is_none_or(|(best_d, _)| depth > best_d) {
+                best_match = Some((depth, d.available_space()));
+            }
+        }
+    }
+    if let Some((_, avail)) = best_match {
+        validate_disk_space_budget(avail, required_bytes)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drive_info_handles_zero_and_saturated_space() {
+        let zero = DriveInfo {
+            name: String::from("zero"),
+            mount_point: PathBuf::from("/"),
+            fs_type: String::from("apfs"),
+            total_bytes: 0,
+            available_bytes: 500,
+            is_removable: false,
+        };
+        assert_eq!(zero.used_bytes(), 0);
+        assert_eq!(zero.used_fraction(), 0.0);
+
+        let weird = DriveInfo {
+            name: String::from("weird"),
+            mount_point: PathBuf::from("/mnt"),
+            fs_type: String::from("ext4"),
+            total_bytes: 100,
+            available_bytes: 200,
+            is_removable: true,
+        };
+        assert_eq!(weird.used_bytes(), 0);
+        assert_eq!(weird.used_fraction(), 0.0);
+    }
+
+    #[test]
+    fn format_bytes_localized_covers_all_units() {
+        assert_eq!(format_bytes_localized(0, false), "0 B");
+        assert_eq!(format_bytes_localized(512, true), "512 Б");
+        assert_eq!(format_bytes_localized(2048, false), "2.0 KB");
+        assert_eq!(format_bytes_localized(3 * 1024 * 1024, true), "3.0 МБ");
+        assert_eq!(format_bytes_localized(2 * 1024 * 1024 * 1024, false), "2.0 GB");
+        assert_eq!(format_bytes_localized(2 * 1024u64.pow(4), true), "2.00 ТБ");
+    }
+
+    #[test]
+    fn disk_space_budget_preserves_os_headroom_and_blocks_exhaustion() {
+        let gb = 1024u64 * 1024 * 1024;
+        assert!(validate_disk_space_budget(200 * gb, 150 * gb).is_ok());
+        // Must refuse leaving less than 256 MB OS safety reserve
+        assert!(validate_disk_space_budget(200 * gb, 200 * gb - 64 * 1024 * 1024).is_err());
+        assert!(validate_disk_space_budget(10 * gb, 15 * gb).is_err());
+        assert!(validate_disk_space_budget(0, 0).is_ok());
+
+        // Non-existent nested folder resolves closest existing mount cleanly
+        let nested = std::env::temp_dir().join("vektor_nonexistent_sub/a/b");
+        assert!(check_dest_disk_space(&nested, 1024).is_ok());
+    }
+}

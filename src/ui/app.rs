@@ -2756,7 +2756,12 @@ impl VektorApp {
                     return;
                 }
 
-                let Some(data) = self.preview.data.as_ref() else {
+                let meta_opt = self.preview.meta.clone();
+                let syntax_theme = crate::syntax::HighlightTheme::from_palette(
+                    p,
+                    matches!(self.settings.theme, ThemeMode::Dark),
+                );
+                let Some(ref data) = self.preview.data else {
                     ui.add_space(12.0);
                     ui.label(
                         RichText::new(if is_ru {
@@ -2768,9 +2773,15 @@ impl VektorApp {
                     );
                     return;
                 };
-                let meta_opt = self.preview.meta.clone();
 
-                match data {
+                ScrollArea::vertical()
+                    .id_salt((
+                        "preview_panel_scroll",
+                        meta_opt.as_ref().map(|m| m.path.as_path()),
+                    ))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        match data {
                     PreviewData::Image {
                         orig_width,
                         orig_height,
@@ -2815,6 +2826,17 @@ impl VektorApp {
                         encoding,
                         line_count,
                     } => {
+                        let ext_str = meta_opt
+                            .as_ref()
+                            .map(|m| m.extension.as_str())
+                            .unwrap_or("");
+                        let name_str = meta_opt
+                            .as_ref()
+                            .and_then(|m| m.path.file_name())
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("");
+                        let lang = crate::syntax::SyntaxLang::from_meta(ext_str, name_str);
+
                         let line_lbl = if *truncated {
                             format!("{}+", format_count(*line_count))
                         } else {
@@ -2853,21 +2875,120 @@ impl VektorApp {
                                 .color(p.text_secondary),
                             );
                         }
-                        ui.add_space(4.0);
-                        let text_h = (ui.available_height() - 62.0).max(80.0);
-                        ScrollArea::both()
-                            .max_height(text_h)
-                            .show(ui, |ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(text)
-                                            .monospace()
-                                            .size(11.5)
-                                            .color(p.text_primary),
+                        if lang.is_markdown() {
+                            ui.add_space(3.0);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .selectable_label(
+                                        !self.preview.md_raw_mode,
+                                        if is_ru { "Чтение" } else { "Rendered" },
                                     )
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                                );
+                                    .clicked()
+                                {
+                                    self.preview.md_raw_mode = false;
+                                    self.preview.find_match_idx = 0;
+                                    self.preview.find_scroll_request =
+                                        !self.preview.find_query.trim().is_empty();
+                                }
+                                if ui
+                                    .selectable_label(
+                                        self.preview.md_raw_mode,
+                                        if is_ru { "Исходник" } else { "Source" },
+                                    )
+                                    .clicked()
+                                {
+                                    self.preview.md_raw_mode = true;
+                                    self.preview.find_match_idx = 0;
+                                    self.preview.find_scroll_request =
+                                        !self.preview.find_query.trim().is_empty();
+                                }
                             });
+                        }
+
+                        ui.add_space(3.0);
+                        let is_rendered_md = lang.is_markdown() && !self.preview.md_raw_mode;
+                        let code_matches = if is_rendered_md
+                            || self.preview.find_query.trim().is_empty()
+                        {
+                            Vec::new()
+                        } else {
+                            crate::syntax::find_case_insensitive_ranges(
+                                text,
+                                self.preview.find_query.trim(),
+                            )
+                        };
+                        let total_matches = if is_rendered_md {
+                            crate::syntax::count_markdown_matches(
+                                text,
+                                self.preview.find_query.trim(),
+                            )
+                        } else {
+                            code_matches.len()
+                        };
+                        let active_match = render_preview_find_bar(
+                            ui,
+                            p,
+                            is_ru,
+                            total_matches,
+                            &mut self.preview.find_query,
+                            &mut self.preview.find_match_idx,
+                            &mut self.preview.find_scroll_request,
+                        );
+
+                        ui.add_space(4.0);
+                        let footer_reserve = if meta_opt.is_some() { 62.0 } else { 8.0 };
+                        let text_h = (ui.available_height() - footer_reserve).max(80.0);
+                        if is_rendered_md {
+                            let scroll_to_active = self.preview.find_scroll_request;
+                            self.preview.find_scroll_request = false;
+                            ScrollArea::vertical()
+                                .id_salt("md_rendered_scroll")
+                                .max_height(text_h)
+                                .show(ui, |ui| {
+                                    crate::syntax::render_markdown_ui(
+                                        ui,
+                                        p,
+                                        &syntax_theme,
+                                        text,
+                                        &self.preview.find_query,
+                                        active_match,
+                                        scroll_to_active,
+                                    );
+                                });
+                        } else {
+                            let job = crate::syntax::build_highlighted_layout_job(
+                                text,
+                                lang,
+                                &syntax_theme,
+                                11.5,
+                                true,
+                                &code_matches,
+                                active_match,
+                            );
+                            let scroll_frac = if self.preview.find_scroll_request {
+                                self.preview.find_scroll_request = false;
+                                active_match.and_then(|idx| code_matches.get(idx)).map(|&(off, _)| {
+                                    let lines = (*line_count).max(1);
+                                    let li = crate::syntax::line_index_for_offset(text, off);
+                                    (li as f32 / lines as f32).clamp(0.0, 1.0)
+                                })
+                            } else {
+                                None
+                            };
+                            ScrollArea::both()
+                                .id_salt("code_text_scroll")
+                                .max_height(text_h)
+                                .show(ui, |ui| {
+                                    let resp = ui.add(
+                                        egui::Label::new(job)
+                                            .selectable(true)
+                                            .wrap_mode(egui::TextWrapMode::Extend),
+                                    );
+                                    if let Some(frac) = scroll_frac {
+                                        scroll_to_label_fraction(ui, resp.rect, frac);
+                                    }
+                                });
+                        }
                         if let Some(ref meta) = meta_opt {
                             ui.add_space(6.0);
                             render_preview_path_footer(
@@ -2933,21 +3054,56 @@ impl VektorApp {
                         }
 
                         if !doc.text.is_empty() {
-                            ui.add_space(6.0);
+                            ui.add_space(4.0);
+                            let doc_matches = if self.preview.find_query.trim().is_empty() {
+                                Vec::new()
+                            } else {
+                                crate::syntax::find_case_insensitive_ranges(
+                                    &doc.text,
+                                    self.preview.find_query.trim(),
+                                )
+                            };
+                            let active_match = render_preview_find_bar(
+                                ui,
+                                p,
+                                is_ru,
+                                doc_matches.len(),
+                                &mut self.preview.find_query,
+                                &mut self.preview.find_match_idx,
+                                &mut self.preview.find_scroll_request,
+                            );
+                            let scroll_frac = if self.preview.find_scroll_request {
+                                self.preview.find_scroll_request = false;
+                                active_match.and_then(|idx| doc_matches.get(idx)).map(|&(off, _)| {
+                                    (off as f32 / doc.text.len().max(1) as f32).clamp(0.0, 1.0)
+                                })
+                            } else {
+                                None
+                            };
+                            let job = crate::syntax::build_highlighted_layout_job(
+                                &doc.text,
+                                crate::syntax::SyntaxLang::Plain,
+                                &syntax_theme,
+                                12.0,
+                                false,
+                                &doc_matches,
+                                active_match,
+                            );
+                            ui.add_space(4.0);
                             let footer_reserve = if meta_opt.is_some() { 62.0 } else { 8.0 };
                             let text_h = (ui.available_height() - footer_reserve).max(90.0);
                             ScrollArea::vertical()
                                 .id_salt("doc_text_scroll")
                                 .max_height(text_h)
                                 .show(ui, |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&doc.text)
-                                                .size(12.0)
-                                                .color(p.text_primary),
-                                        )
-                                        .wrap(),
+                                    let resp = ui.add(
+                                        egui::Label::new(job)
+                                            .selectable(true)
+                                            .wrap(),
                                     );
+                                    if let Some(frac) = scroll_frac {
+                                        scroll_to_label_fraction(ui, resp.rect, frac);
+                                    }
                                     if doc.truncated {
                                         ui.add_space(4.0);
                                         ui.label(
@@ -3278,61 +3434,145 @@ impl VektorApp {
                     PreviewData::Binary {
                         size_bytes,
                         kind_label,
+                        head_bytes,
                     } => {
-                        ui.add_space(10.0);
-                        let (icon_rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(46.0), Sense::hover());
-                        let ext = meta_opt
-                            .as_ref()
-                            .map(|m| m.extension.as_str())
-                            .unwrap_or("");
-                        paint_file_icon_cached(
-                            &mut self.os_icons,
-                            ui.painter(),
-                            icon_rect,
-                            p,
-                            kind_label,
-                            ext,
-                            false,
-                        );
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new(if is_ru {
-                                "Встроенный предпросмотр недоступен для этого формата"
+                        if !head_bytes.is_empty() {
+                            let summary = if let Some(ref meta) = meta_opt {
+                                format!(
+                                    "Hex ({} / {})  |  {}",
+                                    format_bytes_localized(head_bytes.len() as u64, is_ru),
+                                    format_bytes_localized(*size_bytes, is_ru),
+                                    format_timestamp(meta.modified_secs),
+                                )
                             } else {
-                                "Inline preview unavailable for this file format"
-                            })
-                            .size(11.5)
-                            .color(p.text_secondary),
-                        );
-                        ui.add_space(8.0);
-                        if let Some(ref meta) = meta_opt {
-                            render_preview_meta_card(
+                                format!(
+                                    "{kind_label}  |  Hex ({} / {})",
+                                    format_bytes_localized(head_bytes.len() as u64, is_ru),
+                                    format_bytes_localized(*size_bytes, is_ru),
+                                )
+                            };
+                            ui.label(RichText::new(summary).size(11.0).color(p.text_secondary));
+                            ui.add_space(3.0);
+
+                            let dump = crate::syntax::format_hex_dump(head_bytes);
+                            let hex_matches = if self.preview.find_query.trim().is_empty() {
+                                Vec::new()
+                            } else {
+                                crate::syntax::find_case_insensitive_ranges(
+                                    &dump,
+                                    self.preview.find_query.trim(),
+                                )
+                            };
+                            let active_match = render_preview_find_bar(
                                 ui,
                                 p,
                                 is_ru,
-                                meta,
-                                &[],
-                                &mut open_path_req,
-                                &mut copy_path_req,
+                                hex_matches.len(),
+                                &mut self.preview.find_query,
+                                &mut self.preview.find_match_idx,
+                                &mut self.preview.find_scroll_request,
                             );
+                            let scroll_frac = if self.preview.find_scroll_request {
+                                self.preview.find_scroll_request = false;
+                                active_match.and_then(|idx| hex_matches.get(idx)).map(|&(off, _)| {
+                                    let lines = dump.lines().count().max(1);
+                                    let li = crate::syntax::line_index_for_offset(&dump, off);
+                                    (li as f32 / lines as f32).clamp(0.0, 1.0)
+                                })
+                            } else {
+                                None
+                            };
+                            let job = crate::syntax::build_hex_layout_job(
+                                &dump,
+                                &syntax_theme,
+                                11.2,
+                                &hex_matches,
+                                active_match,
+                            );
+                            ui.add_space(4.0);
+                            let footer_reserve = if meta_opt.is_some() { 62.0 } else { 8.0 };
+                            let text_h = (ui.available_height() - footer_reserve).max(90.0);
+                            ScrollArea::both()
+                                .id_salt("binary_hex_scroll")
+                                .max_height(text_h)
+                                .show(ui, |ui| {
+                                    let resp = ui.add(
+                                        egui::Label::new(job)
+                                            .selectable(true)
+                                            .wrap_mode(egui::TextWrapMode::Extend),
+                                    );
+                                    if let Some(frac) = scroll_frac {
+                                        scroll_to_label_fraction(ui, resp.rect, frac);
+                                    }
+                                });
+                            if let Some(ref meta) = meta_opt {
+                                ui.add_space(6.0);
+                                render_preview_path_footer(
+                                    ui,
+                                    p,
+                                    is_ru,
+                                    &meta.path,
+                                    &mut open_path_req,
+                                    &mut copy_path_req,
+                                );
+                            }
                         } else {
+                            ui.add_space(10.0);
+                            let (icon_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(46.0), Sense::hover());
+                            let ext = meta_opt
+                                .as_ref()
+                                .map(|m| m.extension.as_str())
+                                .unwrap_or("");
+                            paint_file_icon_cached(
+                                &mut self.os_icons,
+                                ui.painter(),
+                                icon_rect,
+                                p,
+                                kind_label,
+                                ext,
+                                false,
+                            );
+                            ui.add_space(8.0);
                             ui.label(
-                                RichText::new(format!(
-                                    "{}: {kind_label} ({})",
-                                    if is_ru { "Тип" } else { "Kind" },
-                                    format_bytes_localized(*size_bytes, is_ru)
-                                ))
-                                .size(12.0)
+                                RichText::new(if is_ru {
+                                    "Встроенный предпросмотр недоступен для этого формата"
+                                } else {
+                                    "Inline preview unavailable for this file format"
+                                })
+                                .size(11.5)
                                 .color(p.text_secondary),
                             );
+                            ui.add_space(8.0);
+                            if let Some(ref meta) = meta_opt {
+                                render_preview_meta_card(
+                                    ui,
+                                    p,
+                                    is_ru,
+                                    meta,
+                                    &[],
+                                    &mut open_path_req,
+                                    &mut copy_path_req,
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}: {kind_label} ({})",
+                                        if is_ru { "Тип" } else { "Kind" },
+                                        format_bytes_localized(*size_bytes, is_ru)
+                                    ))
+                                    .size(12.0)
+                                    .color(p.text_secondary),
+                                );
+                            }
                         }
                     }
                     PreviewData::Error(err) => {
                         ui.add_space(12.0);
                         ui.label(RichText::new(err).color(p.danger).size(12.5));
                     }
-                }
+                        }
+                    });
             });
 
         if let Some(idx) = sheet_select_req {
@@ -7330,7 +7570,7 @@ fn render_preview_meta_card(
         .stroke(Stroke::new(1.0, p.border))
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            ui.set_min_width((ui.available_width() - 4.0).max(120.0));
+            ui.set_min_width((ui.available_width() - 8.0).max(120.0));
             egui::Grid::new("preview_meta_grid")
                 .num_columns(2)
                 .spacing(Vec2::new(10.0, 4.0))
@@ -7391,6 +7631,99 @@ fn render_preview_meta_card(
             ui.add_space(6.0);
             render_preview_actions(ui, is_ru, &meta.path, open_path_req, copy_path_req);
         });
+}
+
+fn render_preview_find_bar(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    is_ru: bool,
+    total_matches: usize,
+    find_query: &mut String,
+    find_match_idx: &mut usize,
+    find_scroll_request: &mut bool,
+) -> Option<usize> {
+    if total_matches > 0 && *find_match_idx >= total_matches {
+        *find_match_idx = total_matches - 1;
+    } else if total_matches == 0 {
+        *find_match_idx = 0;
+    }
+
+    ui.horizontal(|ui| {
+        let input_w = (ui.available_width() - 124.0).max(90.0);
+        let hint = if is_ru {
+            "Поиск в тексте..."
+        } else {
+            "Find in preview..."
+        };
+        let resp = ui.add(
+            egui::TextEdit::singleline(find_query)
+                .desired_width(input_w)
+                .hint_text(hint),
+        );
+        if resp.changed() {
+            *find_match_idx = 0;
+            *find_scroll_request = !find_query.trim().is_empty();
+        }
+        if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            if total_matches > 0 {
+                let shift = ui.input(|i| i.modifiers.shift);
+                *find_match_idx = if shift {
+                    (*find_match_idx + total_matches - 1) % total_matches
+                } else {
+                    (*find_match_idx + 1) % total_matches
+                };
+                *find_scroll_request = true;
+            }
+            resp.request_focus();
+        }
+
+        let has_query = !find_query.trim().is_empty();
+        let count_lbl = if !has_query {
+            String::new()
+        } else if total_matches > 0 {
+            format!("{}/{}", *find_match_idx + 1, total_matches)
+        } else {
+            String::from("0")
+        };
+        if !count_lbl.is_empty() {
+            ui.label(RichText::new(count_lbl).size(10.5).color(p.text_secondary));
+        }
+
+        if ui
+            .add_enabled(total_matches > 0, egui::Button::new("<").small())
+            .clicked()
+        {
+            *find_match_idx = (*find_match_idx + total_matches - 1) % total_matches;
+            *find_scroll_request = true;
+        }
+        if ui
+            .add_enabled(total_matches > 0, egui::Button::new(">").small())
+            .clicked()
+        {
+            *find_match_idx = (*find_match_idx + 1) % total_matches;
+            *find_scroll_request = true;
+        }
+        if !find_query.is_empty() && ui.add(egui::Button::new("x").small()).clicked() {
+            find_query.clear();
+            *find_match_idx = 0;
+            *find_scroll_request = false;
+        }
+    });
+
+    if !find_query.trim().is_empty() && total_matches > 0 {
+        Some((*find_match_idx).min(total_matches - 1))
+    } else {
+        None
+    }
+}
+
+fn scroll_to_label_fraction(ui: &mut egui::Ui, label_rect: egui::Rect, frac: f32) {
+    let target_y = label_rect.top() + label_rect.height() * frac.clamp(0.0, 1.0);
+    let target_rect = egui::Rect::from_center_size(
+        egui::pos2(label_rect.left() + 20.0, target_y),
+        Vec2::new(20.0, 24.0),
+    );
+    ui.scroll_to_rect(target_rect, Some(egui::Align::Center));
 }
 
 fn render_preview_path_footer(
@@ -7558,7 +7891,7 @@ fn render_media_preview_card(
         .stroke(Stroke::new(1.0, p.border))
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            ui.set_min_width((ui.available_width() - 2.0).max(120.0));
+            ui.set_min_width((ui.available_width() - 6.0).max(120.0));
 
             if let Some(ref note) = st.backend_note {
                 ui.label(RichText::new(note).size(11.0).color(p.text_secondary));
@@ -8857,5 +9190,16 @@ mod tests {
                 items[4].clone(),
             ])
         );
+    }
+
+    #[test]
+    fn truncate_text_preserves_utf8_boundaries_across_lengths() {
+        let s = "Привет мир 🌍 Привет";
+        for max_chars in 0..=25 {
+            let out = super::truncate_text(s, max_chars);
+            assert!(out.is_char_boundary(out.len()));
+        }
+        assert_eq!(super::truncate_text("abc", 3), "abc");
+        assert_eq!(super::truncate_text("", 5), "");
     }
 }

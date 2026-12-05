@@ -1667,6 +1667,14 @@ impl PdfCMap {
     }
 }
 
+fn floor_utf8_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
 fn parse_pdf_obj_id_before(raw: &[u8], stream_kw: usize) -> Option<u32> {
     let start = stream_kw.saturating_sub(420);
     let head = std::str::from_utf8(&raw[start..stream_kw]).ok()?;
@@ -1879,7 +1887,8 @@ fn map_pdf_fonts_to_cmaps(
             && let Ok(cmap_obj) = obj_s.parse::<u32>()
             && cmaps_by_obj.contains_key(&cmap_obj)
         {
-            let before = &text[tu_idx.saturating_sub(500)..tu_idx];
+            let win_start = floor_utf8_boundary(&text, tu_idx.saturating_sub(500));
+            let before = &text[win_start..tu_idx];
             if let Some(obj_pos) = before.rfind(" obj") {
                 let toks: Vec<&str> = before[..obj_pos].split_whitespace().collect();
                 if toks.len() >= 2
@@ -2445,5 +2454,112 @@ endstream\n";
         // Guard against column-ref integer overflow in malformed XLSX cells.
         assert_eq!(col_letters_to_index("AB12"), Some(27));
         assert!(col_letters_to_index("AAAAAAAAAAAAAAAAAAAAAAA1").is_some());
+    }
+
+    struct TempDirGuard(std::path::PathBuf);
+    impl TempDirGuard {
+        fn new(tag: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!("vektor_docs_{tag}_{}_{n}", std::process::id()));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn pdf_cmap_mapping_survives_invalid_utf8_near_tounicode() {
+        // Invalid UTF-8 bytes 498-502 bytes before `/ToUnicode` expand to multi-byte U+FFFD
+        // via `from_utf8_lossy` and previously triggered a mid-char slice panic.
+        let mut raw = vec![0xFFu8; 520];
+        raw.extend_from_slice(b" 1 0 obj << /Type /Font /ToUnicode 2 0 R >> endobj ");
+        let mut cmaps = HashMap::new();
+        cmaps.insert(2u32, PdfCMap::default());
+        let mapped = map_pdf_fonts_to_cmaps(&raw, &cmaps);
+        assert!(mapped.is_empty());
+    }
+
+    #[test]
+    fn pdf_bfrange_ignores_reversed_or_huge_ranges_without_hang() {
+        let mut cmap = PdfCMap::default();
+        parse_bfrange_block("<FFFF> <0000> <0041>\n<0000> <FFFFFFFF> <0041>", &mut cmap);
+        assert!(cmap.is_empty());
+    }
+
+    #[test]
+    fn zip_parser_handles_corrupt_and_oversized_cd_bounds() {
+        let dir = TempDirGuard::new("bad_zip");
+        let p = dir.path().join("corrupt.zip");
+        fs::write(&p, b"not a zip file").unwrap();
+        let cancel = AtomicBool::new(false);
+        assert!(load_zip_archive(&p, &cancel).is_none());
+        assert!(load_docx(&p, &cancel).is_none());
+        assert!(load_xlsx(&p, &cancel).is_none());
+    }
+
+    #[test]
+    fn rtf_extractor_handles_cp1251_hex_skips_and_cancellation() {
+        let cancel = AtomicBool::new(false);
+        let rtf = br"{\rtf1\ansi\ansicpg1251{\*\ignore should vanish}\'cf\'f0\'e8\'e2\'e5\'f2\par line2}";
+        let out = extract_rtf_text(rtf, &cancel).unwrap();
+        assert!(out.contains("Привет"));
+        assert!(out.contains("line2"));
+        assert!(!out.contains("should vanish"));
+
+        let aborted = AtomicBool::new(true);
+        assert!(extract_rtf_text(rtf, &aborted).is_none());
+    }
+
+    #[test]
+    fn csv_parser_handles_quotes_newlines_and_escapes() {
+        let cols = parse_csv_line("\"Alice, B.\",\"line \"\"1\"\"\",ok", ',');
+        assert_eq!(cols, vec!["Alice, B.", "line \"1\"", "ok"]);
+    }
+
+    #[test]
+    fn xlsx_worksheet_handles_malformed_xml_without_panic() {
+        let sheet = parse_xlsx_worksheet("Bad", b"<worksheet><sheetData><unclosed>", &[]);
+        assert_eq!(sheet.name, "Bad");
+        assert!(sheet.rows.is_empty());
+    }
+
+    #[test]
+    fn pdf_flate_stream_bomb_caps_decoded_bytes() {
+        use flate2::write::ZlibEncoder;
+        let mut enc = ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        std::io::Write::write_all(&mut enc, &vec![b' '; 4 * 1024 * 1024]).unwrap();
+        let z = enc.finish().unwrap();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"%PDF-1.4\n1 0 obj << /Filter /FlateDecode /Length 999 >> stream\n");
+        raw.extend_from_slice(&z);
+        raw.extend_from_slice(b"\nendstream\n");
+        let cancel = AtomicBool::new(false);
+        let out = extract_pdf_text(&raw, &cancel);
+        assert!(out.len() <= MAX_PDF_STREAM_BYTES);
+    }
+
+    #[test]
+    fn cap_preview_text_preserves_utf8_boundaries() {
+        let big = "Привет ".repeat(10_000);
+        let (capped, words, truncated) = cap_preview_text(big);
+        assert!(truncated);
+        assert!(words > 5_000);
+        assert!(capped.chars().count() <= MAX_PREVIEW_TEXT_CHARS + 4);
+    }
+
+    #[test]
+    fn decode_utf16be_hex_handles_odd_nibbles_and_surrogates() {
+        assert_eq!(decode_utf16be_hex("041F"), "\u{041F}");
+        assert_eq!(decode_utf16be_hex("ABC"), "");
+        assert!(!decode_utf16be_hex("D83DDE00").is_empty());
     }
 }

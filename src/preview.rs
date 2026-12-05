@@ -20,6 +20,7 @@ impl Drop for PreviewSlotGuard {
 }
 
 const MAX_TEXT_PREVIEW_BYTES: usize = 64 * 1024;
+const MAX_HEX_PREVIEW_BYTES: usize = 16 * 1024;
 const MAX_IMAGE_FILE_BYTES: u64 = 40 * 1024 * 1024;
 const MAX_PREVIEW_DIM: u32 = 900;
 
@@ -67,6 +68,7 @@ pub enum PreviewData {
     Binary {
         size_bytes: u64,
         kind_label: String,
+        head_bytes: Vec<u8>,
     },
     Error(String),
 }
@@ -97,6 +99,10 @@ pub struct PreviewManager {
     pub media: MediaController,
     pub pdf: PdfBookController,
     pub active_sheet: usize,
+    pub md_raw_mode: bool,
+    pub find_query: String,
+    pub find_match_idx: usize,
+    pub find_scroll_request: bool,
     pending: Option<PendingPreview>,
 }
 
@@ -120,6 +126,10 @@ impl PreviewManager {
             media: MediaController::new(),
             pdf: PdfBookController::new(),
             active_sheet: 0,
+            md_raw_mode: false,
+            find_query: String::new(),
+            find_match_idx: 0,
+            find_scroll_request: false,
             pending: None,
         }
     }
@@ -134,6 +144,10 @@ impl PreviewManager {
         self.texture = None;
         self.media_texture = None;
         self.active_sheet = 0;
+        self.md_raw_mode = false;
+        self.find_query.clear();
+        self.find_match_idx = 0;
+        self.find_scroll_request = false;
     }
 
     pub fn close(&mut self) {
@@ -156,6 +170,8 @@ impl PreviewManager {
         self.pdf.stop();
         self.media_texture = None;
         self.active_sheet = 0;
+        self.find_match_idx = 0;
+        self.find_scroll_request = false;
 
         self.generation += 1;
         let generation = self.generation;
@@ -384,6 +400,7 @@ pub fn load_preview(path: &Path, cancel: &AtomicBool) -> PreviewOutcome {
             data: PreviewData::Binary {
                 size_bytes,
                 kind_label: String::from("Special File"),
+                head_bytes: Vec::new(),
             },
         };
     }
@@ -395,6 +412,7 @@ pub fn load_preview(path: &Path, cancel: &AtomicBool) -> PreviewOutcome {
                 data: PreviewData::Binary {
                     size_bytes,
                     kind_label,
+                    head_bytes: Vec::new(),
                 },
             };
         }
@@ -460,11 +478,13 @@ pub fn load_preview(path: &Path, cancel: &AtomicBool) -> PreviewOutcome {
     }
 
     let _ = fs_ops::is_hidden_meta(&fallback_name, Some(&real_meta));
+    let head_bytes = read_binary_head(path, size_bytes, cancel);
     PreviewOutcome {
         meta,
         data: PreviewData::Binary {
             size_bytes,
             kind_label,
+            head_bytes,
         },
     }
 }
@@ -554,6 +574,24 @@ fn try_decode_image(path: &Path, cancel: &AtomicBool) -> Option<PreviewData> {
     })
 }
 
+fn read_binary_head(path: &Path, total_bytes: u64, cancel: &AtomicBool) -> Vec<u8> {
+    if total_bytes == 0 || cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    let Ok(f) = File::open(path) else {
+        return Vec::new();
+    };
+    let cap = (total_bytes as usize).min(MAX_HEX_PREVIEW_BYTES);
+    let mut buf = Vec::with_capacity(cap);
+    if f.take(MAX_HEX_PREVIEW_BYTES as u64).read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    buf
+}
+
 fn read_text_head(
     path: &Path,
     total_bytes: u64,
@@ -618,12 +656,20 @@ fn is_likely_text_ext(ext: &str, name: &str) -> bool {
     if name.starts_with('.') && ext.is_empty() {
         return true;
     }
+    let lower_name = name.to_ascii_lowercase();
+    if matches!(
+        lower_name.as_str(),
+        "dockerfile" | "makefile" | "cargo.lock" | "cargo.toml"
+    ) {
+        return true;
+    }
     matches!(
         ext,
-        "txt" | "md" | "log" | "json" | "toml" | "yaml" | "yml" | "xml" | "csv" | "ini" | "conf"
-            | "cfg" | "env" | "rs" | "c" | "cpp" | "h" | "hpp" | "s" | "asm" | "py" | "js"
-            | "ts" | "tsx" | "jsx" | "go" | "java" | "kt" | "swift" | "sh" | "zsh" | "bash"
-            | "html" | "css" | "scss" | "sql" | "lock" | "gitignore" | "reg" | "desktop"
+        "txt" | "md" | "markdown" | "log" | "json" | "toml" | "yaml" | "yml" | "xml" | "csv"
+            | "ini" | "conf" | "cfg" | "env" | "rs" | "c" | "cpp" | "h" | "hpp" | "s" | "asm"
+            | "py" | "js" | "ts" | "tsx" | "jsx" | "go" | "java" | "kt" | "swift" | "sh" | "zsh"
+            | "bash" | "html" | "css" | "scss" | "sql" | "lock" | "gitignore" | "reg"
+            | "desktop" | "cs" | "svg" | "plist"
     )
 }
 
@@ -663,8 +709,13 @@ mod tests {
         assert_eq!(bin_outcome.meta.extension, "bin");
         assert_eq!(bin_outcome.meta.size_bytes, 8);
         match bin_outcome.data {
-            PreviewData::Binary { size_bytes, .. } => {
+            PreviewData::Binary {
+                size_bytes,
+                head_bytes,
+                ..
+            } => {
                 assert_eq!(size_bytes, 8);
+                assert_eq!(head_bytes, b"\x7fELF\x00\x01\x02\x03");
             }
             other => panic!("Expected Binary preview, got {:?}", other),
         }
@@ -693,5 +744,76 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    struct TempDirGuard(PathBuf);
+    impl TempDirGuard {
+        fn new(tag: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!("vektor_prev_{tag}_{}_{n}", std::process::id()));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn preview_handles_missing_and_empty_files_safely() {
+        let dir = TempDirGuard::new("missing_empty");
+        let cancel = AtomicBool::new(false);
+        assert!(matches!(
+            load_preview(&dir.path().join("nope.txt"), &cancel).data,
+            PreviewData::Error(_)
+        ));
+        let empty = dir.path().join("empty.bin");
+        fs::write(&empty, []).unwrap();
+        match load_preview(&empty, &cancel).data {
+            PreviewData::Text { text, line_count, .. } => {
+                assert!(text.is_empty());
+                assert_eq!(line_count, 0);
+            }
+            other => panic!("Expected empty Text preview, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn preview_utf8_truncation_mid_multibyte_stays_valid_utf8() {
+        let dir = TempDirGuard::new("utf8_trunc");
+        let f = dir.path().join("ru.txt");
+        let mut raw = vec![b'a'; MAX_TEXT_PREVIEW_BYTES - 1];
+        // Straddle a 2-byte Cyrillic character across the 64KB boundary
+        raw.extend_from_slice("Привет мир".as_bytes());
+        fs::write(&f, &raw).unwrap();
+        let cancel = AtomicBool::new(false);
+        match load_preview(&f, &cancel).data {
+            PreviewData::Text {
+                text,
+                truncated,
+                encoding,
+                ..
+            } => {
+                assert!(truncated);
+                assert_eq!(encoding, "UTF-8");
+                assert_eq!(text.len(), MAX_TEXT_PREVIEW_BYTES - 1);
+            }
+            other => panic!("Expected truncated Text preview, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn preview_recognizes_markdown_and_code_extensions() {
+        assert!(is_likely_text_ext("markdown", "notes.markdown"));
+        assert!(is_likely_text_ext("rs", "lib.rs"));
+        assert!(is_likely_text_ext("", "Dockerfile"));
+        assert!(!is_likely_text_ext("exe", "prog.exe"));
     }
 }

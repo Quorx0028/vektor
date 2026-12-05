@@ -1,5 +1,6 @@
 use crate::settings::SortField;
 use chrono::{DateTime, Local};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -718,15 +719,22 @@ pub fn execute_batch_rename(plan: &[BatchRenameRow]) -> Result<Vec<(PathBuf, Pat
             bad.conflict.as_deref().unwrap_or("Invalid target name")
         ));
     }
-    let ops: Vec<(PathBuf, PathBuf)> = plan
-        .iter()
-        .filter(|r| r.changed)
-        .filter_map(|r| {
-            let valid = validate_single_name(&r.new_name).ok()?;
-            let parent = r.src.parent()?;
-            Some((r.src.clone(), parent.join(valid)))
-        })
-        .collect();
+    let mut seen_targets: HashSet<PathBuf> = HashSet::with_capacity(plan.len());
+    let mut ops: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for r in plan.iter().filter(|r| r.changed) {
+        if is_protected_system_path(&r.src) {
+            return Err(format!("Protected system path cannot be renamed: {}", r.src.display()));
+        }
+        let valid = validate_single_name(&r.new_name)?;
+        let Some(parent) = r.src.parent() else {
+            return Err(String::from("Cannot rename root item"));
+        };
+        let dst = parent.join(valid);
+        if !seen_targets.insert(dst.clone()) {
+            return Err(format!("Duplicate target name: {}", valid));
+        }
+        ops.push((r.src.clone(), dst));
+    }
     if ops.is_empty() {
         return Ok(Vec::new());
     }
@@ -866,6 +874,13 @@ pub fn paste_items_with_progress(
         return Err(format!("Destination is not a directory: {}", dest_dir.display()));
     }
     let dest_canon = fs::canonicalize(dest_dir).unwrap_or_else(|_| dest_dir.to_path_buf());
+    if clipboard.op == ClipboardOp::Copy {
+        let (_, est_bytes) = estimate_workload(&clipboard.paths, cancelled);
+        if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(String::from("Cancelled"));
+        }
+        crate::drives::check_dest_disk_space(dest_dir, est_bytes)?;
+    }
     let mut created = Vec::new();
     for src in &clipboard.paths {
         if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -983,7 +998,18 @@ pub fn unique_target_path(dir: &Path, orig_name: &str) -> PathBuf {
             return candidate;
         }
     }
-    dir.join(format!("{orig_name}_copy"))
+    let suffix = std::process::id();
+    for n in 0..10_000usize {
+        let candidate = if n == 0 {
+            dir.join(format!("{orig_name}_copy_{suffix}"))
+        } else {
+            dir.join(format!("{orig_name}_copy_{suffix}_{n}"))
+        };
+        if fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+    }
+    dir.join(format!("{orig_name}_copy_{suffix}_fallback"))
 }
 
 fn copy_recursive_with_progress(
@@ -1100,6 +1126,9 @@ pub fn estimate_workload(
         if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
             break;
         }
+        if crate::indexer::should_skip_path(&p) {
+            continue;
+        }
         let Ok(m) = fs::symlink_metadata(&p) else {
             continue;
         };
@@ -1155,6 +1184,7 @@ pub fn open_with_system(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         Command::new("xdg-open")
+            .arg("--")
             .arg(&abs_path)
             .spawn()
             .map_err(|e| format!("Failed to open {}: {e}", abs_path.display()))?;
@@ -1410,5 +1440,273 @@ mod tests {
         assert!(other.exists());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    struct TempDirGuard(PathBuf);
+    impl TempDirGuard {
+        fn new(tag: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!("vektor_fs_{tag}_{}_{n}", std::process::id()));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn validate_single_name_rejects_traversal_nul_and_empty() {
+        assert_eq!(validate_single_name("  hello.txt  ").unwrap(), "hello.txt");
+        assert!(validate_single_name("").is_err());
+        assert!(validate_single_name("   ").is_err());
+        assert!(validate_single_name(".").is_err());
+        assert!(validate_single_name("..").is_err());
+        assert!(validate_single_name("../evil").is_err());
+        assert!(validate_single_name("a/b").is_err());
+        assert!(validate_single_name("a\\b").is_err());
+        assert!(validate_single_name("a\0b").is_err());
+    }
+
+    #[test]
+    fn protected_system_paths_refuse_trash_delete_and_rename() {
+        #[cfg(unix)]
+        let root = PathBuf::from("/");
+        #[cfg(windows)]
+        let root = PathBuf::from("C:\\");
+
+        assert!(is_protected_system_path(&root));
+        if let Some(home) = dirs::home_dir() {
+            assert!(is_protected_system_path(&home));
+            assert!(rename_item(&home, "hacked_home").is_err());
+            assert!(move_to_trash(std::slice::from_ref(&home)).is_err());
+            assert!(delete_permanently(&[home]).is_err());
+        }
+        assert!(delete_permanently(std::slice::from_ref(&root)).is_err());
+        assert!(move_to_trash(&[root]).is_err());
+    }
+
+    #[test]
+    fn paste_blocks_self_and_subfolder_cycles_for_copy_and_cut() {
+        let dir = TempDirGuard::new("paste_cycle");
+        let a = create_folder(dir.path(), "a").unwrap();
+        let sub = create_folder(&a, "sub").unwrap();
+        let copy_clip = FileClipboard {
+            op: ClipboardOp::Copy,
+            paths: vec![a.clone()],
+        };
+        assert!(paste_items(&copy_clip, &a).is_err());
+        assert!(paste_items(&copy_clip, &sub).is_err());
+
+        let cut_clip = FileClipboard {
+            op: ClipboardOp::Cut,
+            paths: vec![a],
+        };
+        assert!(paste_items(&cut_clip, &sub).is_err());
+    }
+
+    #[test]
+    fn paste_cancel_cleans_up_incomplete_target() {
+        let dir = TempDirGuard::new("paste_cancel");
+        let src_dir = create_folder(dir.path(), "src").unwrap();
+        let dst_dir = create_folder(dir.path(), "dst").unwrap();
+        let f = create_empty_file(&src_dir, "big.bin").unwrap();
+        fs::write(&f, vec![0xAAu8; 4096]).unwrap();
+
+        let clip = FileClipboard {
+            op: ClipboardOp::Copy,
+            paths: vec![f],
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        assert!(paste_items_with_progress(&clip, &dst_dir, None, None, Some(&cancel)).is_err());
+        assert!(!dst_dir.join("big.bin").exists());
+    }
+
+    #[test]
+    fn execute_batch_rename_rejects_crafted_traversal_or_duplicates() {
+        let dir = TempDirGuard::new("br_fail");
+        let a = create_empty_file(dir.path(), "a.txt").unwrap();
+        let b = create_empty_file(dir.path(), "b.txt").unwrap();
+
+        let bad_traversal = vec![BatchRenameRow {
+            src: a.clone(),
+            old_name: String::from("a.txt"),
+            new_name: String::from("../escape.txt"),
+            conflict: None,
+            changed: true,
+        }];
+        assert!(execute_batch_rename(&bad_traversal).is_err());
+        assert!(a.exists());
+
+        let bad_dup = vec![
+            BatchRenameRow {
+                src: a,
+                old_name: String::from("a.txt"),
+                new_name: String::from("same.txt"),
+                conflict: None,
+                changed: true,
+            },
+            BatchRenameRow {
+                src: b,
+                old_name: String::from("b.txt"),
+                new_name: String::from("same.txt"),
+                conflict: None,
+                changed: true,
+            },
+        ];
+        assert!(execute_batch_rename(&bad_dup).is_err());
+    }
+
+    #[test]
+    fn create_folder_and_file_reject_duplicates_and_bad_names() {
+        let dir = TempDirGuard::new("create_chk");
+        create_folder(dir.path(), "fold").unwrap();
+        assert!(create_folder(dir.path(), "fold").is_err());
+        assert!(create_folder(dir.path(), "../bad").is_err());
+
+        create_empty_file(dir.path(), "doc.txt").unwrap();
+        assert!(create_empty_file(dir.path(), "doc.txt").is_err());
+        assert!(create_empty_file(dir.path(), "a/b.txt").is_err());
+    }
+
+    #[test]
+    fn duplicate_items_generates_non_colliding_names() {
+        let dir = TempDirGuard::new("dup_names");
+        let orig = create_empty_file(dir.path(), "note.txt").unwrap();
+        let c1 = duplicate_items(std::slice::from_ref(&orig)).unwrap();
+        let c2 = duplicate_items(&[orig]).unwrap();
+        assert_eq!(c1.len(), 1);
+        assert_eq!(c2.len(), 1);
+        assert_ne!(c1[0], c2[0]);
+        assert!(c1[0].exists() && c2[0].exists());
+    }
+
+    #[test]
+    fn copy_refuses_unix_fifo_special_file_without_hanging() {
+        #[cfg(unix)]
+        {
+            let dir = TempDirGuard::new("fifo_guard");
+            let fifo_path = dir.path().join("pipe.fifo");
+            let c_path = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+            let rc = unsafe { libc_mkfifo(c_path.as_ptr(), 0o600) };
+            if rc == 0 {
+                let dst = create_folder(dir.path(), "dst").unwrap();
+                let clip = FileClipboard {
+                    op: ClipboardOp::Copy,
+                    paths: vec![fifo_path],
+                };
+                assert!(paste_items(&clip, &dst).is_err());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    unsafe extern "C" {
+        #[link_name = "mkfifo"]
+        fn libc_mkfifo(path: *const std::ffi::c_char, mode: u16) -> std::ffi::c_int;
+    }
+
+    #[test]
+    fn format_timestamp_and_classify_kind_cover_edge_values() {
+        assert_eq!(format_timestamp(0), "-");
+        assert_eq!(format_timestamp(-5), "-");
+        assert!(!format_timestamp(1_700_000_000).is_empty());
+
+        let (k_rs, ext_rs) = classify_kind("main.RS", false);
+        assert_eq!(ext_rs, "rs");
+        assert_eq!(k_rs, "Code");
+        let (k_dir, _) = classify_kind("sub", true);
+        assert_eq!(k_dir, "Folder");
+    }
+
+    #[test]
+    fn paste_cut_across_unique_target_renames_cleanly() {
+        let dir = TempDirGuard::new("cut_move");
+        let a = create_folder(dir.path(), "a").unwrap();
+        let b = create_folder(dir.path(), "b").unwrap();
+        let f = create_empty_file(&a, "x.txt").unwrap();
+        fs::write(&f, b"data").unwrap();
+        let clip = FileClipboard {
+            op: ClipboardOp::Cut,
+            paths: vec![f.clone()],
+        };
+        let moved = paste_items(&clip, &b).unwrap();
+        assert_eq!(moved.len(), 1);
+        assert!(!f.exists());
+        assert_eq!(fs::read(&moved[0]).unwrap(), b"data");
+    }
+
+    #[test]
+    fn read_directory_sorts_by_size_and_excludes_hidden_when_disabled() {
+        let dir = TempDirGuard::new("sort_size");
+        let small = create_empty_file(dir.path(), "s.txt").unwrap();
+        let big = create_empty_file(dir.path(), "b.txt").unwrap();
+        create_empty_file(dir.path(), ".secret").unwrap();
+        fs::write(&small, b"1").unwrap();
+        fs::write(&big, b"123456").unwrap();
+
+        let entries = read_directory(dir.path(), false, SortField::Size, false, false).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["b.txt", "s.txt"]);
+    }
+
+    #[test]
+    fn tier3_mutual_symlink_cycles_survive_workload_read_and_delete() {
+        let dir = TempDirGuard::new("sym_cycle");
+        let d_a = create_folder(dir.path(), "a").unwrap();
+        let d_b = create_folder(dir.path(), "b").unwrap();
+        create_empty_file(&d_a, "f.txt").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&d_b, d_a.join("to_b")).unwrap();
+            std::os::unix::fs::symlink(&d_a, d_b.join("to_a")).unwrap();
+        }
+
+        let (items, _) = estimate_workload(&[d_a.clone(), d_b.clone()], None);
+        assert!(items < 20);
+        let listed = read_directory(&d_a, true, SortField::Name, true, true).unwrap();
+        assert_eq!(listed.len(), 2);
+        delete_permanently(&[d_a, d_b]).unwrap();
+    }
+
+    #[test]
+    fn tier4_excessive_520_nesting_depth_blocks_copy_without_stack_overflow() {
+        let dir = TempDirGuard::new("depth_520");
+        let src_root = create_folder(dir.path(), "deep_src").unwrap();
+        let mut cur = src_root.clone();
+        let mut created_depth = 0usize;
+        for i in 0..520usize {
+            cur.push(format!("x{i}"));
+            if fs::create_dir(&cur).is_err() {
+                cur.pop();
+                break;
+            }
+            created_depth += 1;
+        }
+        if created_depth >= 515 {
+            let dst_root = create_folder(dir.path(), "dst").unwrap();
+            let clip = FileClipboard {
+                op: ClipboardOp::Copy,
+                paths: std::slice::from_ref(&src_root).to_vec(),
+            };
+            assert!(paste_items(&clip, &dst_root).is_err());
+        }
+        while cur >= src_root {
+            let _ = fs::remove_dir(&cur);
+            if cur == src_root {
+                break;
+            }
+            let Some(p) = cur.parent() else {
+                break;
+            };
+            cur = p.to_path_buf();
+        }
     }
 }

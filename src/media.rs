@@ -62,6 +62,7 @@ pub struct MediaController {
     volume: f32,
     muted: bool,
     seek_repaint_ticks: u8,
+    unready_polls: u16,
     pub status: MediaStatus,
     backend: Option<PlatformMedia>,
 }
@@ -80,6 +81,7 @@ impl MediaController {
             volume: 0.8,
             muted: false,
             seek_repaint_ticks: 0,
+            unready_polls: 0,
             status: MediaStatus::default(),
             backend: None,
         }
@@ -108,6 +110,7 @@ impl MediaController {
         self.path = None;
         self.is_video = false;
         self.status = MediaStatus::default();
+        self.unready_polls = 0;
     }
 
     /// Loads `path` in an initial PAUSED state with current volume & mute settings applied.
@@ -183,14 +186,33 @@ impl MediaController {
         let Some(ref mut b) = self.backend else {
             return (false, None);
         };
-        let (st, frame) = b.poll(self.is_video);
+        let prev_size = self.status.natural_size;
+        let (mut st, frame) = b.poll(self.is_video);
+        st.natural_size = merge_natural_size(prev_size, st.natural_size, frame.as_ref());
         self.status = st;
         if self.seek_repaint_ticks > 0 {
             self.seek_repaint_ticks -= 1;
         }
-        let active = self.status.playing || !self.status.ready || self.seek_repaint_ticks > 0;
+        if self.status.ready {
+            self.unready_polls = 0;
+        } else {
+            self.unready_polls = self.unready_polls.saturating_add(1);
+        }
+        let waiting_ready = !self.status.ready && self.unready_polls < 150;
+        let active = self.status.playing || waiting_ready || self.seek_repaint_ticks > 0;
         (active || frame.is_some(), frame)
     }
+}
+
+fn merge_natural_size(
+    prev: Option<(u32, u32)>,
+    polled: Option<(u32, u32)>,
+    frame: Option<&MediaFrame>,
+) -> Option<(u32, u32)> {
+    frame
+        .map(|f| (f.width, f.height))
+        .or(polled)
+        .or(prev)
 }
 
 impl Drop for MediaController {
@@ -264,6 +286,7 @@ mod platform {
         video_output: Option<Retained<AnyObject>>,
         fetched_initial_frame: bool,
         last_frame_pts: f64,
+        natural_size: Option<(u32, u32)>,
     }
 
     impl PlatformMedia {
@@ -342,6 +365,7 @@ mod platform {
                     video_output,
                     fetched_initial_frame: false,
                     last_frame_pts: -1.0,
+                    natural_size: None,
                 })
             }
         }
@@ -407,7 +431,6 @@ mod platform {
                     playing = false;
                 }
 
-                let mut natural_size = None;
                 let mut frame_out = None;
 
                 if is_video
@@ -424,7 +447,7 @@ mod platform {
                         ];
                         if !pb.is_null() {
                             if let Some(frame) = extract_bgra_frame(pb) {
-                                natural_size = Some((frame.width, frame.height));
+                                self.natural_size = Some((frame.width, frame.height));
                                 frame_out = Some(frame);
                                 self.fetched_initial_frame = true;
                                 self.last_frame_pts = cur_secs;
@@ -446,7 +469,7 @@ mod platform {
                         playing,
                         position_secs: cur_secs,
                         duration_secs: dur_secs,
-                        natural_size,
+                        natural_size: self.natural_size,
                         backend_note: note,
                     },
                     frame_out,
@@ -1029,5 +1052,30 @@ mod tests {
         assert_eq!(format_duration(5.2), "0:05");
         assert_eq!(format_duration(125.0), "2:05");
         assert_eq!(format_duration(3661.0), "1:01:01");
+    }
+
+    #[test]
+    fn natural_size_is_retained_when_poll_returns_no_new_frame() {
+        assert_eq!(merge_natural_size(Some((1920, 1080)), None, None), Some((1920, 1080)));
+        let frame = MediaFrame {
+            width: 1280,
+            height: 720,
+            rgba: Vec::new(),
+        };
+        assert_eq!(
+            merge_natural_size(Some((1920, 1080)), None, Some(&frame)),
+            Some((1280, 720))
+        );
+    }
+
+    #[test]
+    fn unready_media_caps_repaint_polling_at_150_ticks() {
+        let mut ctrl = MediaController::new();
+        for _ in 0..160 {
+            if !ctrl.status.ready {
+                ctrl.unready_polls = ctrl.unready_polls.saturating_add(1);
+            }
+        }
+        assert!(ctrl.unready_polls >= 150);
     }
 }

@@ -199,13 +199,38 @@ pub fn set_private_file_perms(path: &std::path::Path) {
 
 impl AppSettings {
     pub fn load() -> Self {
+        use std::io::Read;
         let path = settings_path();
-        if let Ok(raw) = fs::read_to_string(&path)
-            && let Ok(parsed) = serde_json::from_str::<Self>(&raw)
-        {
-            return parsed;
+        if let Ok(file) = fs::File::open(&path) {
+            let mut raw = String::new();
+            if file.take(2 * 1024 * 1024).read_to_string(&mut raw).is_ok()
+                && let Some(parsed) = Self::from_json_str(&raw)
+            {
+                return parsed;
+            }
         }
         Self::default()
+    }
+
+    pub fn from_json_str(raw: &str) -> Option<Self> {
+        let mut parsed = serde_json::from_str::<Self>(raw).ok()?;
+        parsed.sanitize();
+        Some(parsed)
+    }
+
+    pub fn sanitize(&mut self) {
+        let mut seen_pins = std::collections::HashSet::new();
+        self.pinned_folders
+            .retain(|p| !p.as_os_str().is_empty() && seen_pins.insert(p.clone()));
+        self.pinned_folders.truncate(256);
+
+        let mut seen_roots = std::collections::HashSet::new();
+        self.indexed_roots
+            .retain(|p| !p.as_os_str().is_empty() && seen_roots.insert(p.clone()));
+        self.indexed_roots.truncate(128);
+        if self.indexed_roots.is_empty() {
+            self.indexed_roots = default_index_roots();
+        }
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -228,5 +253,40 @@ impl AppSettings {
         fs::write(&path, json).map_err(|e| format!("Failed to write settings: {e}"))?;
         set_private_file_perms(&path);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_from_json_rejects_corrupt_and_dedups_limits_paths() {
+        assert!(AppSettings::from_json_str("{not valid json").is_none());
+
+        let base = AppSettings {
+            pinned_folders: vec![
+                PathBuf::from(""),
+                PathBuf::from("/tmp/a"),
+                PathBuf::from("/tmp/a"),
+                PathBuf::from("/tmp/b"),
+            ],
+            indexed_roots: vec![PathBuf::from(""), PathBuf::from("/")],
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&base).unwrap();
+        let loaded = AppSettings::from_json_str(&json).unwrap();
+        assert_eq!(loaded.pinned_folders.len(), 2);
+        assert_eq!(loaded.indexed_roots, vec![PathBuf::from("/")]);
+    }
+
+    #[test]
+    fn settings_sanitize_restores_default_roots_when_empty() {
+        let mut s = AppSettings {
+            indexed_roots: Vec::new(),
+            ..AppSettings::default()
+        };
+        s.sanitize();
+        assert!(!s.indexed_roots.is_empty());
     }
 }

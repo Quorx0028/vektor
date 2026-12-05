@@ -11,8 +11,8 @@ use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 const CACHE_MAGIC: &[u8; 8] = b"VKTRIDX2";
-const FLAG_DIR: u8 = 1 << 0;
-const FLAG_HIDDEN: u8 = 1 << 1;
+pub(crate) const FLAG_DIR: u8 = 1 << 0;
+pub(crate) const FLAG_HIDDEN: u8 = 1 << 1;
 
 #[derive(Debug, Clone, Copy)]
 pub struct IndexedEntry {
@@ -191,7 +191,7 @@ impl FileIndex {
 
         let last_scan_ms = read_u64(&mut r)?;
         let parent_count = read_u32(&mut r)? as usize;
-        if parent_count > MAX_PARENTS {
+        if parent_count > MAX_PARENTS || (parent_count as u64).saturating_mul(4) > file_len {
             return Err(String::from("Corrupt index cache: parent count exceeds limit"));
         }
         let mut parents = Vec::with_capacity(parent_count.min(65_536));
@@ -397,7 +397,7 @@ pub fn should_skip_path(path: &Path) -> bool {
             "/private/var/vm",
         ];
         for p in SKIP_PREFIXES {
-            if s == *p || s.starts_with(&format!("{p}/")) {
+            if s == *p || (s.starts_with(p) && s.as_bytes().get(p.len()) == Some(&b'/')) {
                 return true;
             }
         }
@@ -406,7 +406,7 @@ pub fn should_skip_path(path: &Path) -> bool {
     {
         const SKIP_PREFIXES: &[&str] = &["/proc", "/sys", "/dev", "/run", "/snap"];
         for p in SKIP_PREFIXES {
-            if s == *p || s.starts_with(&format!("{p}/")) {
+            if s == *p || (s.starts_with(p) && s.as_bytes().get(p.len()) == Some(&b'/')) {
                 return true;
             }
         }
@@ -844,5 +844,116 @@ mod tests {
             .map(|e| idx.entry_name(e))
             .collect();
         assert_eq!(names, vec!["keep.txt"]);
+    }
+
+    struct TempDirGuard(PathBuf);
+    impl TempDirGuard {
+        fn new(tag: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!("vektor_idx_{tag}_{}_{n}", std::process::id()));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn corrupt_cache_rejects_bad_magic_and_parent_count_overflow() {
+        let dir = TempDirGuard::new("bad_hdr");
+        let tmp = dir.path().join("bad.bin");
+        fs::write(&tmp, b"WRONGMAG").unwrap();
+        assert!(FileIndex::load_from_disk(&tmp).is_err());
+
+        // Huge parent_count larger than file_len/4 must reject cleanly
+        let mut fake = Vec::new();
+        fake.extend_from_slice(CACHE_MAGIC);
+        fake.extend_from_slice(&0u64.to_le_bytes());
+        fake.extend_from_slice(&1000u32.to_le_bytes());
+        fs::write(&tmp, &fake).unwrap();
+        assert!(FileIndex::load_from_disk(&tmp).is_err());
+    }
+
+    #[test]
+    fn corrupt_cache_rejects_invalid_parent_id_and_non_utf8_name_slice() {
+        let dir = TempDirGuard::new("bad_entry");
+        let tmp = dir.path().join("bad_entry.bin");
+        let mut data = Vec::new();
+        data.extend_from_slice(CACHE_MAGIC);
+        data.extend_from_slice(&0u64.to_le_bytes());
+        data.extend_from_slice(&1u32.to_le_bytes()); // 1 parent
+        data.extend_from_slice(&4u32.to_le_bytes());
+        data.extend_from_slice(b"/tmp");
+        data.extend_from_slice(&4u64.to_le_bytes()); // arena_len = 4
+        data.extend_from_slice(&[0xFF, 0xFE, b'a', b'b']); // invalid UTF-8 in first 2 bytes
+        data.extend_from_slice(&1u32.to_le_bytes()); // 1 entry
+        data.extend_from_slice(&0u32.to_le_bytes()); // name_off
+        data.extend_from_slice(&2u16.to_le_bytes()); // name_len -> invalid utf8!
+        data.extend_from_slice(&0u32.to_le_bytes()); // parent_id
+        data.push(0u8);
+        data.extend_from_slice(&0u64.to_le_bytes());
+        data.extend_from_slice(&0i64.to_le_bytes());
+        fs::write(&tmp, &data).unwrap();
+        assert!(FileIndex::load_from_disk(&tmp).is_err());
+    }
+
+    #[test]
+    fn upsert_and_remove_maintain_index_consistency() {
+        let dir = TempDirGuard::new("mut_idx");
+        let file_p = dir.path().join("hello.txt");
+        fs::write(&file_p, b"12345").unwrap();
+        let mut idx = FileIndex::default();
+        idx.upsert_path(&file_p);
+        assert_eq!(idx.entries.len(), 1);
+        assert_eq!(idx.entries[0].size, 5);
+
+        let renamed_p = dir.path().join("world.txt");
+        fs::rename(&file_p, &renamed_p).unwrap();
+        idx.remove_path(&file_p);
+        idx.upsert_path(&renamed_p);
+        assert_eq!(idx.entry_name(&idx.entries[0]), "world.txt");
+    }
+
+    #[test]
+    fn build_index_parallel_skips_directory_symlink_cycles() {
+        let dir = TempDirGuard::new("idx_cycle");
+        let sub = dir.path().join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("ok.txt"), b"x").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path(), sub.join("loop_to_root")).unwrap();
+        }
+        let counter = std::sync::atomic::AtomicUsize::new(0);
+        let idx = build_index_parallel(&[dir.path().to_path_buf()], &counter);
+        let names: Vec<&str> = idx.entries.iter().map(|e| idx.entry_name(e)).collect();
+        assert!(names.contains(&"ok.txt"));
+        assert!(idx.entries.len() < 10);
+    }
+
+    #[test]
+    fn should_skip_path_checks_exact_segment_boundaries() {
+        #[cfg(target_os = "macos")]
+        {
+            assert!(should_skip_path(Path::new("/dev")));
+            assert!(should_skip_path(Path::new("/dev/null")));
+            assert!(should_skip_path(Path::new("/System/Volumes/Data")));
+            assert!(!should_skip_path(Path::new("/developer")));
+            assert!(!should_skip_path(Path::new("/Users/test/project")));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            assert!(should_skip_path(Path::new("/proc")));
+            assert!(should_skip_path(Path::new("/proc/1/fd")));
+            assert!(!should_skip_path(Path::new("/process_notes")));
+        }
     }
 }

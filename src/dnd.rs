@@ -1724,4 +1724,21 @@ mod tests {
             })]
         );
     }
+
+    #[test]
+    fn parse_file_uri_list_rejects_remote_and_handles_localhost_utf8() {
+        assert!(parse_file_uri_list("http://example.com/a\nfile://10.0.0.1/share/x").is_empty());
+        let ok = parse_file_uri_list("file://localhost/tmp/%D0%BF%D1%80%D0%B8%D0%B2%D0%B5%D1%82.txt\n");
+        assert_eq!(ok.len(), 1);
+        assert!(ok[0].to_string_lossy().contains("привет.txt"));
+    }
+
+    #[test]
+    fn split_command_tokens_handles_backslash_escapes_and_empty_quotes() {
+        assert!(split_command_tokens("   \t\n  ").is_empty());
+        assert_eq!(
+            split_command_tokens(r#"vim --arg="" foo\ bar"#),
+            vec!["vim", "--arg=", "foo bar"]
+        );
+    }
 }

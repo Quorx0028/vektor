@@ -476,4 +476,33 @@ mod tests {
             assert_eq!(dst_simd, dst_scalar, "mismatch at pixels={pixels}");
         }
     }
+
+    #[test]
+    fn find_ascii_ci_handles_empty_and_oversized_needles() {
+        assert_eq!(find_ascii_ci(b"hello", b""), Some(0));
+        assert_eq!(find_ascii_ci(b"", b""), Some(0));
+        assert_eq!(find_ascii_ci(b"hi", b"longer"), None);
+        assert_eq!(find_ascii_ci(b"abcXYZ", b"xyz"), Some(3));
+    }
+
+    #[test]
+    fn simd_scanners_handle_large_buffers_with_tail_offsets() {
+        let mut buf = vec![b'x'; 260];
+        assert!(!has_non_ascii(&buf));
+        assert!(!has_nul(&buf));
+        buf[259] = 0xE2;
+        assert!(has_non_ascii(&buf));
+        buf[259] = b'x';
+        buf[258] = 0;
+        assert!(has_nul(&buf));
+    }
+
+    #[test]
+    fn bgra_to_rgba_clamps_to_shorter_slice_and_unaligned_tail() {
+        let src = [10u8, 20, 30, 0, 40, 50, 60, 128, 70];
+        let mut dst = [0u8; 7]; // fits only 1 full pixel (4 bytes)
+        bgra_to_rgba_opaque(&src, &mut dst);
+        assert_eq!(&dst[..4], &[30, 20, 10, 255]);
+        assert_eq!(&dst[4..], &[0, 0, 0]);
+    }
 }

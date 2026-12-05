@@ -195,4 +195,12 @@ mod tests {
         assert_eq!(custom.accent, Color32::from_rgb(200, 90, 120));
         assert_ne!(custom.selected_bg, custom.window_bg);
     }
+
+    #[test]
+    fn custom_bright_accent_picks_dark_contrast_text_and_handles_extrema() {
+        let light_custom = Palette::from_mode(ThemeMode::Light, AccentPreset::Custom([255, 255, 255]));
+        assert_ne!(light_custom.accent_text, Color32::WHITE);
+        let black_custom = Palette::from_mode(ThemeMode::Dark, AccentPreset::Custom([0, 0, 0]));
+        assert_eq!(black_custom.accent_text, Color32::WHITE);
+    }
 }

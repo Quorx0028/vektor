@@ -1123,4 +1123,213 @@ mod tests {
         assert!(snip.as_deref().is_some_and(|s| s.contains("привет")));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    struct TempDirGuard(PathBuf);
+    impl TempDirGuard {
+        fn new(tag: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!("vektor_srch_{tag}_{}_{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn empty_and_whitespace_queries_return_zero_results() {
+        let mut idx = FileIndex::default();
+        let p = idx.intern_parent("/tmp/srch_empty");
+        idx.add_entry("file.txt", p, 0, 10, 0);
+        for raw in ["", "   ", "^"] {
+            let res = execute_search(
+                &idx,
+                &SearchQuery {
+                    raw: raw.to_string(),
+                    include_hidden: true,
+                    type_filter: SearchTypeFilter::All,
+                    scope_dir: None,
+                    max_results: 50,
+                    content_mode: false,
+                },
+            );
+            assert!(res.hits.is_empty(), "Expected empty for '{raw}'");
+        }
+    }
+
+    #[test]
+    fn glob_wildcards_handle_collapsed_stars_and_questions() {
+        let mut idx = FileIndex::default();
+        let p = idx.intern_parent("/tmp/srch_glob");
+        idx.add_entry("alpha_01.rs", p, 0, 10, 0);
+        idx.add_entry("alpha_123.rs", p, 0, 10, 0);
+        idx.add_entry("Привет_01.txt", p, 0, 10, 0);
+
+        let res = execute_search(
+            &idx,
+            &SearchQuery {
+                raw: String::from("***ALPHA_??.RS"),
+                include_hidden: true,
+                type_filter: SearchTypeFilter::All,
+                scope_dir: None,
+                max_results: 20,
+                content_mode: false,
+            },
+        );
+        assert_eq!(res.hits.len(), 1);
+        assert_eq!(res.hits[0].name, "alpha_01.rs");
+
+        let res_ru = execute_search(
+            &idx,
+            &SearchQuery {
+                raw: String::from("*привет_??.*"),
+                include_hidden: true,
+                type_filter: SearchTypeFilter::All,
+                scope_dir: None,
+                max_results: 20,
+                content_mode: false,
+            },
+        );
+        assert_eq!(res_ru.hits.len(), 1);
+    }
+
+    #[test]
+    fn type_hidden_and_size_filters_combine_accurately() {
+        let mut idx = FileIndex::default();
+        let p = idx.intern_parent("/tmp/srch_filt");
+        idx.add_entry("big.bin", p, 0, 5 * 1024 * 1024, 0);
+        idx.add_entry("small.rs", p, 0, 128, 0);
+        idx.add_entry(".env", p, crate::indexer::FLAG_HIDDEN, 64, 0);
+        idx.add_entry("docs", p, crate::indexer::FLAG_DIR, 0, 0);
+
+        let r_big = execute_search(
+            &idx,
+            &SearchQuery {
+                raw: String::from("size:>1mb"),
+                include_hidden: true,
+                type_filter: SearchTypeFilter::All,
+                scope_dir: None,
+                max_results: 20,
+                content_mode: false,
+            },
+        );
+        assert_eq!(r_big.hits.len(), 1);
+        assert_eq!(r_big.hits[0].name, "big.bin");
+
+        let r_dir = execute_search(
+            &idx,
+            &SearchQuery {
+                raw: String::from("is:dir doc"),
+                include_hidden: true,
+                type_filter: SearchTypeFilter::All,
+                scope_dir: None,
+                max_results: 20,
+                content_mode: false,
+            },
+        );
+        assert_eq!(r_dir.hits.len(), 1);
+        assert_eq!(r_dir.hits[0].name, "docs");
+
+        let r_no_hid = execute_search(
+            &idx,
+            &SearchQuery {
+                raw: String::from("env"),
+                include_hidden: false,
+                type_filter: SearchTypeFilter::All,
+                scope_dir: None,
+                max_results: 20,
+                content_mode: false,
+            },
+        );
+        assert!(r_no_hid.hits.is_empty());
+    }
+
+    #[test]
+    fn content_search_skips_binary_exts_and_nul_blobs() {
+        let dir = TempDirGuard::new("skip_bin");
+        let bin_ext = dir.path().join("archive.zip");
+        std::fs::write(&bin_ext, b"SECRET_NEEDLE inside zip bytes").unwrap();
+        let nul_txt = dir.path().join("blob.txt");
+        std::fs::write(&nul_txt, b"prefix\0SECRET_NEEDLE").unwrap();
+        let ok_txt = dir.path().join("plain.txt");
+        std::fs::write(&ok_txt, b"hello SECRET_NEEDLE world").unwrap();
+
+        assert!(find_content_snippet(&bin_ext, "SECRET_NEEDLE", false).is_none());
+        assert!(find_content_snippet(&nul_txt, "SECRET_NEEDLE", false).is_none());
+        assert!(find_content_snippet(&ok_txt, "SECRET_NEEDLE", false).is_some());
+    }
+
+    #[test]
+    fn cancellation_aborts_search_without_hanging() {
+        let mut idx = FileIndex::default();
+        let p = idx.intern_parent("/tmp/srch_cancel");
+        for i in 0..500 {
+            idx.add_entry(&format!("item_{i}.txt"), p, 0, 10, 0);
+        }
+        let cancel = AtomicBool::new(true);
+        let (res, cands) = execute_search_with_candidates(
+            &idx,
+            &SearchQuery {
+                raw: String::from("item"),
+                include_hidden: true,
+                type_filter: SearchTypeFilter::All,
+                scope_dir: None,
+                max_results: 100,
+                content_mode: false,
+            },
+            None,
+            Some(&cancel),
+        );
+        assert_eq!(res.total_matches, 0);
+        assert!(cands.is_empty());
+    }
+
+    #[test]
+    fn snippet_truncates_long_utf8_lines_on_char_boundaries() {
+        let long = format!("prefix {} suffix", "a".repeat(200));
+        let pos = long.find("suffix").unwrap();
+        let snip = extract_line_snippet(long.as_bytes(), pos);
+        assert!(snip.ends_with("..."));
+        assert!(snip.chars().count() <= 96);
+    }
+
+    #[test]
+    fn rank_ordering_prefers_exact_and_prefix_over_middle() {
+        let mut idx = FileIndex::default();
+        let p = idx.intern_parent("/tmp/srch_rank");
+        idx.add_entry("my_main_file.rs", p, 0, 10, 0);
+        idx.add_entry("main.rs", p, 0, 10, 0);
+        idx.add_entry("main", p, 0, 10, 0);
+
+        let res = execute_search(
+            &idx,
+            &SearchQuery {
+                raw: String::from("main"),
+                include_hidden: true,
+                type_filter: SearchTypeFilter::All,
+                scope_dir: None,
+                max_results: 10,
+                content_mode: false,
+            },
+        );
+        assert_eq!(res.hits[0].name, "main");
+        assert_eq!(res.hits[1].name, "main.rs");
+    }
+
+    #[test]
+    fn size_filter_parser_rejects_malformed_and_overflow_inputs() {
+        assert_eq!(parse_size_filter(""), None);
+        assert_eq!(parse_size_filter("abc"), None);
+        assert_eq!(parse_size_filter(">"), None);
+        assert_eq!(parse_size_filter(">999999999999999tb"), None);
+        assert_eq!(parse_size_filter("=42kb"), Some((CmpOp::Eq, 42 * 1024)));
+    }
 }

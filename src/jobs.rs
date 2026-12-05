@@ -355,10 +355,16 @@ pub struct PendingFolderSizes {
 
 fn dir_recursive_bytes(root: &Path, cancel: &AtomicBool) -> u64 {
     const MAX_DEPTH: usize = 512;
+    const MAX_SEEN_DIRS: usize = 200_000;
     let mut total: u64 = 0;
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    #[cfg(unix)]
+    let mut seen_dirs: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
     while let Some((cur, depth)) = stack.pop() {
-        if cancel.load(Ordering::Relaxed) || depth > MAX_DEPTH {
+        if cancel.load(Ordering::Relaxed)
+            || depth > MAX_DEPTH
+            || crate::indexer::should_skip_path(&cur)
+        {
             return total;
         }
         let Ok(rd) = std::fs::read_dir(&cur) else {
@@ -369,6 +375,9 @@ fn dir_recursive_bytes(root: &Path, cancel: &AtomicBool) -> u64 {
                 return total;
             }
             let p = entry.path();
+            if crate::indexer::should_skip_path(&p) {
+                continue;
+            }
             let Ok(meta) = std::fs::symlink_metadata(&p) else {
                 continue;
             };
@@ -376,6 +385,14 @@ fn dir_recursive_bytes(root: &Path, cancel: &AtomicBool) -> u64 {
                 continue;
             }
             if meta.is_dir() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if seen_dirs.len() < MAX_SEEN_DIRS && !seen_dirs.insert((meta.dev(), meta.ino()))
+                    {
+                        continue;
+                    }
+                }
                 stack.push((p, depth + 1));
             } else if meta.is_file() {
                 total = total.saturating_add(meta.len());
@@ -524,6 +541,52 @@ mod tests {
         assert_eq!(map.get(&base.join("folder_a")).copied(), Some(4096));
         assert_eq!(map.get(&base.join("folder_b")).copied(), Some(2500));
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn folder_size_scanner_ignores_symlink_cycles() {
+        let base = std::env::temp_dir().join(format!("vektor_fsize_sym_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let d1 = base.join("folder_a");
+        fs::create_dir_all(&d1).unwrap();
+        fs::write(d1.join("ok.bin"), vec![1u8; 512]).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&base, d1.join("loop")).unwrap();
+        }
+        let pending = spawn_calculate_folder_sizes(base.clone(), vec![d1.clone()]);
+        let start = std::time::Instant::now();
+        while !pending.done.load(Ordering::Acquire) && start.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(pending.done.load(Ordering::Acquire));
+        assert_eq!(pending.sizes.lock().unwrap().get(&d1).copied(), Some(512));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn copy_job_reports_error_on_missing_source() {
+        let base = std::env::temp_dir().join(format!("vektor_job_err_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let dst = base.join("dst");
+        fs::create_dir_all(&dst).unwrap();
+
+        let mut mgr = JobManager::new();
+        mgr.spawn_paste(
+            FileClipboard {
+                op: ClipboardOp::Copy,
+                paths: vec![base.join("does_not_exist.bin")],
+            },
+            dst,
+        );
+        let start = std::time::Instant::now();
+        while mgr.has_active() && start.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let finished = mgr.take_completed();
+        assert_eq!(finished.len(), 1);
+        assert!(finished[0].error.lock().unwrap().is_some());
         let _ = fs::remove_dir_all(&base);
     }
 }
