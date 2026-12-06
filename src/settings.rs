@@ -21,6 +21,9 @@ pub enum ThemeMode {
     Dark,
 }
 
+pub const DEFAULT_GRADIENT_FROM: [u8; 3] = [56, 189, 248];
+pub const DEFAULT_GRADIENT_TO: [u8; 3] = [168, 85, 247];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum AccentPreset {
     #[default]
@@ -29,6 +32,17 @@ pub enum AccentPreset {
     Violet,
     Amber,
     Custom([u8; 3]),
+    Rgb,
+    Gradient {
+        from: [u8; 3],
+        to: [u8; 3],
+    },
+}
+
+impl AccentPreset {
+    pub fn is_animated(self) -> bool {
+        matches!(self, Self::Rgb)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,6 +124,7 @@ pub struct AppSettings {
     pub folder_colors: HashMap<PathBuf, [u8; 3]>,
     pub indexed_roots: Vec<PathBuf>,
     pub auto_update: AutoUpdateMode,
+    pub include_dev_updates: bool,
     pub last_update_check_secs: u64,
 }
 
@@ -138,6 +153,7 @@ impl Default for AppSettings {
             folder_colors: HashMap::new(),
             indexed_roots: default_index_roots(),
             auto_update: AutoUpdateMode::Auto,
+            include_dev_updates: false,
             last_update_check_secs: 0,
         }
     }
@@ -201,6 +217,36 @@ pub fn ensure_private_dir(path: &std::path::Path) -> std::io::Result<()> {
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
     }
     Ok(())
+}
+
+/// Creates a unique `0o700` temporary subdirectory inside `app_data_dir()/tmp` without
+/// deleting/recreating existing paths on shared `/tmp` (avoids symlink/TOCTOU races).
+pub fn create_private_temp_subdir(prefix: &str) -> std::io::Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let base = app_data_dir().join("tmp");
+    ensure_private_dir(&base)?;
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!("{prefix}_{pid}_{seq}"));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "Exhausted private temporary directory names",
+    ))
 }
 
 pub fn set_private_file_perms(path: &std::path::Path) {
@@ -450,5 +496,73 @@ mod tests {
         assert_eq!(s.folder_color(&moved_a), Some([70, 80, 90]));
         assert_eq!(s.folder_color(&dir_b), Some([10, 20, 30]));
         assert_eq!(s.folder_color(&dir_b.join("Sub")), Some([40, 50, 60]));
+    }
+
+    #[test]
+    fn create_private_temp_subdir_creates_unique_dirs_and_respects_mode() {
+        let d1 = create_private_temp_subdir("vektor_test_priv").unwrap();
+        let d2 = create_private_temp_subdir("vektor_test_priv").unwrap();
+        assert_ne!(d1, d2);
+        assert!(d1.is_dir());
+        assert!(d2.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&d1).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        let _ = fs::remove_dir_all(&d1);
+        let _ = fs::remove_dir_all(&d2);
+    }
+
+    #[test]
+    fn settings_sanitize_clamps_rgb_and_preserves_pinned_roots() {
+        let mut s = AppSettings {
+            tile_icon_size: 999,
+            tile_name_chars: 1,
+            pinned_folders: vec![PathBuf::from("/tmp/x"), PathBuf::from("/tmp/x")],
+            ..AppSettings::default()
+        };
+        s.sanitize();
+        assert_eq!(s.tile_icon_size, 72);
+        assert_eq!(s.tile_name_chars, 12);
+        assert_eq!(s.pinned_folders, vec![PathBuf::from("/tmp/x")]);
+    }
+
+    #[test]
+    fn relocate_paths_handles_empty_and_pinned_folders() {
+        let mut s = AppSettings::default();
+        assert!(!s.relocate_paths(&[]));
+
+        let a = PathBuf::from("/tmp/pin_old");
+        let b = PathBuf::from("/tmp/pin_new");
+        s.pinned_folders.push(a.clone());
+        s.pinned_folders.push(a.join("child"));
+        assert!(s.relocate_paths(&[(a.clone(), b.clone())]));
+        assert_eq!(s.pinned_folders[0], b);
+        assert_eq!(s.pinned_folders[1], b.join("child"));
+    }
+
+    #[test]
+    fn accent_preset_gradient_and_rgb_roundtrip_json() {
+        let mut s = AppSettings {
+            accent: AccentPreset::Gradient {
+                from: [12, 34, 56],
+                to: [200, 100, 50],
+            },
+            include_dev_updates: true,
+            ..AppSettings::default()
+        };
+        let raw = serde_json::to_string(&s).unwrap();
+        let dec = AppSettings::from_json_str(&raw).unwrap();
+        assert_eq!(dec.accent, s.accent);
+        assert!(dec.include_dev_updates);
+
+        s.accent = AccentPreset::Rgb;
+        let raw_rgb = serde_json::to_string(&s).unwrap();
+        assert_eq!(
+            AppSettings::from_json_str(&raw_rgb).unwrap().accent,
+            AccentPreset::Rgb
+        );
     }
 }

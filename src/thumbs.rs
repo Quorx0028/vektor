@@ -192,18 +192,12 @@ impl ThumbCache {
             }
             self.in_flight.remove(&item.key);
             let tex = item.thumb.and_then(|decoded| {
-                let expected_len = (decoded.width as usize)
-                    .checked_mul(decoded.height as usize)?
-                    .checked_mul(4)?;
-                if decoded.width == 0 || decoded.height == 0 || decoded.rgba.len() != expected_len
-                {
-                    return None;
-                }
-                self.tex_seq = self.tex_seq.wrapping_add(1);
-                let color_image = egui::ColorImage::from_rgba_unmultiplied(
-                    [decoded.width as usize, decoded.height as usize],
+                let color_image = crate::preview::rgba_to_color_image(
+                    decoded.width,
+                    decoded.height,
                     &decoded.rgba,
-                );
+                )?;
+                self.tex_seq = self.tex_seq.wrapping_add(1);
                 let handle = ctx.load_texture(
                     format!("thumb:{}:{}", self.generation, self.tex_seq),
                     color_image,
@@ -379,6 +373,12 @@ fn downscale_decoded_thumb(thumb: DecodedThumb, max_dim: u32) -> Option<DecodedT
     if thumb.width == 0 || thumb.height == 0 {
         return None;
     }
+    let expected_len = (thumb.width as usize)
+        .checked_mul(thumb.height as usize)?
+        .checked_mul(4)?;
+    if thumb.rgba.len() != expected_len {
+        return None;
+    }
     if thumb.width <= max_dim && thumb.height <= max_dim {
         return Some(thumb);
     }
@@ -447,29 +447,22 @@ fn decode_linux_video_thumb(
     cancel: &AtomicBool,
 ) -> Option<DecodedThumb> {
     use std::process::{Command, Stdio};
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::Duration;
 
     if cancel.load(Ordering::Acquire) {
         return None;
     }
 
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = std::env::temp_dir().join(format!(
-        "vektor_thumb_{}_{}.png",
-        std::process::id(),
-        nonce
-    ));
+    let tmp_dir = crate::settings::create_private_temp_subdir("vektor_vthumb").ok()?;
+    let tmp = tmp_dir.join("thumb.png");
 
     struct TempCleanup(PathBuf);
     impl Drop for TempCleanup {
         fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
-    let _cleanup = TempCleanup(tmp.clone());
+    let _cleanup = TempCleanup(tmp_dir);
 
     let size_arg = max_dim.to_string();
     let mut cmd_thumb = Command::new("ffmpegthumbnailer");
@@ -853,5 +846,66 @@ mod tests {
             modified_secs: 1,
             size_bytes: 0,
         }));
+    }
+
+    #[test]
+    fn ext_classification_covers_photo_video_and_non_media() {
+        assert_eq!(normalize_ext("  .JPeG "), "jpeg");
+        assert!(is_photo_thumb_ext("webp"));
+        assert!(!is_photo_thumb_ext("mp4"));
+        assert!(is_thumb_candidate_ext("MP4"));
+        assert!(!is_thumb_candidate_ext("txt"));
+    }
+
+    #[test]
+    fn downscale_decoded_thumb_preserves_small_and_shrinks_large() {
+        let small = DecodedThumb {
+            width: 64,
+            height: 32,
+            rgba: vec![255u8; 64 * 32 * 4],
+        };
+        let kept = downscale_decoded_thumb(small, 128).unwrap();
+        assert_eq!((kept.width, kept.height), (64, 32));
+
+        let big = DecodedThumb {
+            width: 400,
+            height: 200,
+            rgba: vec![128u8; 400 * 200 * 4],
+        };
+        let shrunk = downscale_decoded_thumb(big, 100).unwrap();
+        assert!(shrunk.width <= 100 && shrunk.height <= 100);
+        assert_eq!(shrunk.rgba.len(), (shrunk.width * shrunk.height * 4) as usize);
+    }
+
+    #[test]
+    fn thumb_cache_poll_ignores_mismatched_rgba_buffers_without_panicking() {
+        let ctx = egui::Context::default();
+        let mut cache = ThumbCache::new();
+        let bad_key = ThumbKey {
+            path: PathBuf::from("/tmp/bad_thumb.png"),
+            modified_secs: 1,
+            size_bytes: 1,
+        };
+        cache.shared.0.lock().unwrap().ready.push(ReadyThumb {
+            key: bad_key.clone(),
+            generation: cache.generation,
+            thumb: Some(DecodedThumb {
+                width: 4,
+                height: 4,
+                rgba: vec![0u8; 7],
+            }),
+        });
+        assert!(!cache.poll(&ctx));
+        assert!(matches!(cache.entries.get(&bad_key), Some(None)));
+    }
+
+    #[test]
+    fn decode_media_thumb_rejects_oversized_rgba_dimension_mismatch() {
+        let malformed = DecodedThumb {
+            width: 10,
+            height: 10,
+            rgba: vec![1, 2, 3],
+        };
+        assert!(downscale_decoded_thumb(malformed, 100).is_none());
     }
 }

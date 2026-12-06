@@ -333,4 +333,30 @@ mod tests {
         let nested = std::env::temp_dir().join("vektor_nonexistent_sub/a/b");
         assert!(check_dest_disk_space(&nested, 1024).is_ok());
     }
+
+    #[test]
+    fn format_bytes_lang_covers_units_and_languages() {
+        use crate::i18n::Language;
+        assert_eq!(format_bytes_lang(512, Language::En), "512 B");
+        assert_eq!(format_bytes_lang(512, Language::Ru), "512 Б");
+        assert!(format_bytes_lang(2048, Language::En).contains("KB"));
+        assert!(format_bytes_lang(3 * 1024 * 1024, Language::En).contains("MB"));
+        assert!(format_bytes_lang(5 * 1024 * 1024 * 1024, Language::De).contains("GB"));
+    }
+
+    #[test]
+    fn disk_space_budget_rejects_overflow_near_u64_max() {
+        let mb = 1024u64 * 1024;
+        assert!(validate_disk_space_budget(500 * mb, u64::MAX).is_err());
+        assert!(validate_disk_space_budget(512 * mb, 256 * mb).is_ok());
+        assert!(validate_disk_space_budget(512 * mb, 256 * mb + 1).is_err());
+    }
+
+    #[test]
+    fn localized_folder_name_falls_back_to_dir_name_for_custom_paths() {
+        use crate::i18n::Language;
+        let p = Path::new("/tmp/CustomWorkspace");
+        assert_eq!(localized_folder_name_lang(p, Language::Ja), "CustomWorkspace");
+        assert_eq!(localized_folder_name(p, true), "CustomWorkspace");
+    }
 }

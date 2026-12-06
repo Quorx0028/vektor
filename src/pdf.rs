@@ -189,7 +189,9 @@ impl PdfBookController {
         if self.total_pages == 0 {
             return;
         }
-        let target = (self.current_page as isize + delta).clamp(0, (self.total_pages - 1) as isize);
+        let target = (self.current_page as isize)
+            .saturating_add(delta)
+            .clamp(0, (self.total_pages - 1) as isize);
         self.go_to_page(target as usize);
     }
 
@@ -216,7 +218,9 @@ impl PdfBookController {
     }
 
     pub fn set_zoom(&mut self, next_zoom: f32) {
-        self.zoom = next_zoom.clamp(0.55, 2.5);
+        if next_zoom.is_finite() {
+            self.zoom = next_zoom.clamp(0.55, 2.5);
+        }
     }
 
     pub fn request_with_neighbors(&mut self, center_page: usize) {
@@ -297,11 +301,10 @@ impl PdfBookController {
                 continue;
             }
             self.in_flight.remove(&page.page_idx);
-            if let Some(thumb) = page.thumb {
-                let img = egui::ColorImage::from_rgba_unmultiplied(
-                    [thumb.width as usize, thumb.height as usize],
-                    &thumb.rgba,
-                );
+            if let Some(thumb) = page.thumb
+                && let Some(img) =
+                    crate::preview::rgba_to_color_image(thumb.width, thumb.height, &thumb.rgba)
+            {
                 let handle = ctx.load_texture(
                     format!("pdf_{}_{}", self.generation, page.page_idx),
                     img,
@@ -729,11 +732,10 @@ mod platform {
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
     use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     static LINUX_PDFTOPPM_OK: OnceLock<bool> = OnceLock::new();
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
     fn has_pdftoppm() -> bool {
         *LINUX_PDFTOPPM_OK.get_or_init(|| {
@@ -796,16 +798,7 @@ mod platform {
 
         pub fn render_page(&self, page_zero_based: usize, max_edge_px: u32) -> Option<DecodedThumb> {
             let page_num = page_zero_based + 1;
-            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let priv_tmp = crate::settings::app_data_dir().join("tmp");
-            let tmp_base = if crate::settings::ensure_private_dir(&priv_tmp).is_ok() {
-                priv_tmp
-            } else {
-                std::env::temp_dir()
-            };
-            let tmp_dir = tmp_base.join(format!("vektor_pdf_{}_{seq}", std::process::id()));
-            let _ = fs::remove_dir_all(&tmp_dir);
-            fs::create_dir_all(&tmp_dir).ok()?;
+            let tmp_dir = crate::settings::create_private_temp_subdir("vektor_pdf").ok()?;
             let out_prefix = tmp_dir.join("page");
             let png_path = tmp_dir.join("page.png");
             let scale_arg = max_edge_px.clamp(240, 1920).to_string();
@@ -1008,5 +1001,69 @@ mod tests {
         assert!(!ctrl.poll(&ctx));
         assert!(ctrl.is_page_failed(0));
         ctrl.stop();
+    }
+
+    #[test]
+    fn set_zoom_ignores_nan_and_infinity_and_clamps_range() {
+        let mut ctrl = PdfBookController::new();
+        ctrl.set_zoom(1.5);
+        assert_eq!(ctrl.zoom, 1.5);
+
+        ctrl.set_zoom(f32::NAN);
+        assert_eq!(ctrl.zoom, 1.5);
+        ctrl.set_zoom(f32::INFINITY);
+        assert_eq!(ctrl.zoom, 1.5);
+
+        ctrl.set_zoom(10.0);
+        assert_eq!(ctrl.zoom, 2.5);
+        ctrl.set_zoom(0.1);
+        assert_eq!(ctrl.zoom, 0.55);
+    }
+
+    #[test]
+    fn step_page_saturates_extreme_deltas_within_bounds() {
+        let mut ctrl = PdfBookController::new();
+        ctrl.total_pages = 5;
+        ctrl.current_page = 2;
+        ctrl.step_page(isize::MAX);
+        assert_eq!(ctrl.current_page, 4);
+        ctrl.step_page(isize::MIN);
+        assert_eq!(ctrl.current_page, 0);
+    }
+
+    #[test]
+    fn commit_page_jump_resets_invalid_input_and_clamps_overflow() {
+        let mut ctrl = PdfBookController::new();
+        ctrl.total_pages = 10;
+        ctrl.current_page = 3;
+        ctrl.page_jump_input = String::from("0");
+        ctrl.commit_page_jump();
+        assert_eq!(ctrl.current_page, 3);
+        assert_eq!(ctrl.page_jump_input, "4");
+
+        ctrl.page_jump_input = String::from("999");
+        ctrl.commit_page_jump();
+        assert_eq!(ctrl.current_page, 9);
+        assert_eq!(ctrl.page_jump_input, "10");
+    }
+
+    #[test]
+    fn sync_scroll_page_updates_indicator_without_scroll_jump() {
+        let mut ctrl = PdfBookController::new();
+        ctrl.total_pages = 8;
+        ctrl.reset_page_scroll = false;
+        ctrl.pending_scroll_to_page = None;
+        ctrl.sync_scroll_page(5);
+        assert_eq!(ctrl.current_page, 5);
+        assert_eq!(ctrl.page_jump_input, "6");
+        assert!(!ctrl.reset_page_scroll);
+        assert!(ctrl.pending_scroll_to_page.is_none());
+    }
+
+    #[test]
+    fn load_pdf_book_returns_none_for_missing_file() {
+        let cancel = AtomicBool::new(false);
+        let p = Path::new("/tmp/vektor_nonexistent_book_999.pdf");
+        assert!(load_pdf_book(p, 100, &cancel).is_none());
     }
 }

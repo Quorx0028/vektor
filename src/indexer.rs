@@ -50,7 +50,9 @@ impl FileIndex {
         if let Some(&id) = self.parent_lookup.get(parent_str) {
             return id;
         }
-        let id = self.parents.len() as u32;
+        let Ok(id) = u32::try_from(self.parents.len()) else {
+            return u32::MAX;
+        };
         let owned: Box<str> = parent_str.into();
         self.parents.push(owned.clone());
         self.parent_lookup.insert(owned, id);
@@ -123,20 +125,31 @@ impl FileIndex {
                 .map_err(|e| format!("Cache mkdir error: {e}"))?;
         }
         let tmp_path = path.with_extension("tmp");
-        let file = File::create(&tmp_path).map_err(|e| format!("Cache create error: {e}"))?;
-        set_private_file_perms(&tmp_path);
+        let _ = fs::remove_file(&tmp_path);
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("Cache create error: {e}"))?;
         let mut w = BufWriter::with_capacity(256 * 1024, file);
 
         w.write_all(CACHE_MAGIC).map_err(|e| e.to_string())?;
         w.write_all(&self.last_scan_ms.to_le_bytes())
             .map_err(|e| e.to_string())?;
 
-        let parent_count = self.parents.len() as u32;
+        let parent_count = u32::try_from(self.parents.len())
+            .map_err(|_| String::from("Index parent count exceeds u32 limit"))?;
         w.write_all(&parent_count.to_le_bytes())
             .map_err(|e| e.to_string())?;
         for p in &self.parents {
             let bytes = p.as_bytes();
-            let len = bytes.len() as u32;
+            let len = u32::try_from(bytes.len())
+                .map_err(|_| String::from("Index parent path exceeds u32 limit"))?;
             w.write_all(&len.to_le_bytes()).map_err(|e| e.to_string())?;
             w.write_all(bytes).map_err(|e| e.to_string())?;
         }
@@ -146,7 +159,8 @@ impl FileIndex {
             .map_err(|e| e.to_string())?;
         w.write_all(&self.name_arena).map_err(|e| e.to_string())?;
 
-        let entry_count = self.entries.len() as u32;
+        let entry_count = u32::try_from(self.entries.len())
+            .map_err(|_| String::from("Index entry count exceeds u32 limit"))?;
         w.write_all(&entry_count.to_le_bytes())
             .map_err(|e| e.to_string())?;
         for e in &self.entries {
@@ -264,7 +278,9 @@ impl FileIndex {
         })
     }
 
-    pub fn upsert_path(&mut self, path: &Path) {
+    pub fn upsert_path(&mut self, raw_path: &Path) {
+        let norm_buf = crate::fs_ops::strip_windows_verbatim(raw_path);
+        let path = norm_buf.as_path();
         if should_skip_path(path) {
             return;
         }
@@ -293,10 +309,12 @@ impl FileIndex {
         let modified_secs = system_time_to_secs(meta.modified().ok());
 
         let existing_idx = self.entries.iter().position(|e| {
+            let start = e.name_off as usize;
+            let end = start.saturating_add(usize::from(e.name_len));
             e.parent_id == parent_id
                 && self
                     .name_arena
-                    .get(e.name_off as usize..e.name_off as usize + usize::from(e.name_len))
+                    .get(start..end)
                     .and_then(|b| std::str::from_utf8(b).ok())
                     == Some(name.as_str())
         });
@@ -309,7 +327,9 @@ impl FileIndex {
         }
     }
 
-    pub fn remove_path(&mut self, path: &Path) {
+    pub fn remove_path(&mut self, raw_path: &Path) {
+        let norm_buf = crate::fs_ops::strip_windows_verbatim(raw_path);
+        let path = norm_buf.as_path();
         let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else {
             return;
         };
@@ -323,8 +343,10 @@ impl FileIndex {
                 if e.parent_id != pid {
                     return true;
                 }
+                let start = e.name_off as usize;
+                let end = start.saturating_add(usize::from(e.name_len));
                 let s = arena
-                    .get(e.name_off as usize..e.name_off as usize + usize::from(e.name_len))
+                    .get(start..end)
                     .and_then(|b| std::str::from_utf8(b).ok())
                     .unwrap_or("");
                 s != name
@@ -1056,5 +1078,86 @@ mod tests {
         assert!(!batch.overflow);
         assert!(batch.dirs.contains(&file_p));
         assert!(batch.dirs.contains(&PathBuf::from("/tmp/vektor_watch_test/sub")));
+    }
+
+    #[test]
+    fn file_index_roundtrip_preserves_parents_flags_and_metadata() {
+        let dir = TempDirGuard::new("roundtrip");
+        let cache = dir.path().join("idx.bin");
+
+        let mut idx = FileIndex::default();
+        let p0 = idx.intern_parent("/tmp/alpha");
+        let p1 = idx.intern_parent("/tmp/beta");
+        assert_eq!(idx.intern_parent("/tmp/alpha"), p0);
+        idx.add_entry("sub", p0, FLAG_DIR | FLAG_HIDDEN, 0, 123);
+        idx.add_entry("note.txt", p1, 0, 4096, 456);
+        idx.save_to_disk(&cache).unwrap();
+
+        let loaded = FileIndex::load_from_disk(&cache).unwrap();
+        assert_eq!(loaded.parents.len(), 2);
+        assert_eq!(loaded.entries.len(), 2);
+        assert!(loaded.entries[0].is_dir());
+        assert!(loaded.entries[0].is_hidden());
+        assert_eq!(loaded.entry_name(&loaded.entries[1]), "note.txt");
+        assert_eq!(loaded.entries[1].size, 4096);
+        assert_eq!(loaded.entries[1].modified_secs, 456);
+    }
+
+    #[test]
+    fn file_index_upsert_and_remove_update_entries_in_place() {
+        let dir = TempDirGuard::new("upsert_rm");
+        let f = dir.path().join("live.txt");
+        fs::write(&f, b"hello").unwrap();
+
+        let mut idx = FileIndex::default();
+        idx.upsert_path(&f);
+        assert_eq!(idx.entries.len(), 1);
+        assert_eq!(idx.entries[0].size, 5);
+
+        fs::write(&f, b"hello world!").unwrap();
+        idx.upsert_path(&f);
+        assert_eq!(idx.entries.len(), 1);
+        assert_eq!(idx.entries[0].size, 12);
+
+        idx.remove_path(&f);
+        assert!(idx.entries.is_empty());
+    }
+
+    #[test]
+    fn add_entry_truncates_extremely_long_multibyte_name_on_char_boundary() {
+        let mut idx = FileIndex::default();
+        let p = idx.intern_parent("/tmp/long_name");
+        let long_ru = "Ж".repeat(40_000);
+        idx.add_entry(&long_ru, p, 0, 1, 0);
+        assert_eq!(idx.entries.len(), 1);
+        let stored = idx.entry_name(&idx.entries[0]);
+        assert!(stored.len() <= u16::MAX as usize);
+        assert!(stored.chars().all(|c| c == 'Ж'));
+    }
+
+    #[test]
+    fn build_index_parallel_indexes_directory_tree() {
+        let dir = TempDirGuard::new("par_scan");
+        fs::write(dir.path().join("root.rs"), b"fn main(){}").unwrap();
+        fs::create_dir_all(dir.path().join("nested")).unwrap();
+        fs::write(dir.path().join("nested").join("child.md"), b"# hi").unwrap();
+
+        let counter = AtomicUsize::new(0);
+        let idx = build_index_parallel(&[dir.path().to_path_buf()], &counter);
+        assert!(counter.load(Ordering::Relaxed) >= 3);
+        let names: Vec<&str> = idx.entries.iter().map(|e| idx.entry_name(e)).collect();
+        assert!(names.contains(&"root.rs"));
+        assert!(names.contains(&"nested"));
+        assert!(names.contains(&"child.md"));
+    }
+
+    #[test]
+    fn dirty_dir_batch_overflows_after_cap() {
+        let sink = WatcherNotifySink::default();
+        let paths: Vec<PathBuf> = (0..5000)
+            .map(|i| PathBuf::from(format!("/tmp/many/f_{i}.txt")))
+            .collect();
+        sink.record_paths(&paths);
+        assert!(sink.dirty_dirs.lock().unwrap().overflow);
     }
 }

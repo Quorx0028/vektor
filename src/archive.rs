@@ -10,6 +10,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 const MAX_BROWSE_ENTRIES: usize = 60_000;
+const MAX_EXTRACT_ENTRIES: usize = 500_000;
 const MAX_SINGLE_PREVIEW_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_EXTRACT_ENTRY_BYTES: u64 = 256 * 1024 * 1024 * 1024;
 const MAX_TOTAL_EXTRACT_BYTES: u64 = 2 * 1024 * 1024 * 1024 * 1024;
@@ -168,6 +169,7 @@ struct RawArchiveRecord {
 struct ZipCdEntry {
     clean_path: String,
     method: u16,
+    encrypted: bool,
     crc32: u32,
     compressed_size: u64,
     uncompressed_size: u64,
@@ -201,7 +203,11 @@ fn dos_datetime_to_secs(dos_time: u16, dos_date: u16) -> i64 {
         .unwrap_or(0)
 }
 
-fn parse_zip_cd(file: &mut File) -> Result<Vec<ZipCdEntry>, String> {
+fn parse_zip_cd(
+    file: &mut File,
+    max_entries: usize,
+    reject_on_limit: bool,
+) -> Result<Vec<ZipCdEntry>, String> {
     let file_len = file
         .seek(SeekFrom::End(0))
         .map_err(|e| format!("Failed to seek ZIP: {e}"))?;
@@ -264,10 +270,19 @@ fn parse_zip_cd(file: &mut File) -> Result<Vec<ZipCdEntry>, String> {
 
     let mut out = Vec::new();
     let mut pos = 0usize;
-    while pos + 46 <= cd.len() && out.len() < MAX_BROWSE_ENTRIES {
+    while pos + 46 <= cd.len() {
+        if out.len() >= max_entries {
+            if reject_on_limit {
+                return Err(format!("ZIP archive exceeds {max_entries} entry safety limit"));
+            }
+            break;
+        }
         if cd[pos..pos + 4] != [0x50, 0x4b, 0x01, 0x02] {
             break;
         }
+        let made_by_os = cd[pos + 5];
+        let gp_flags = read_u16_le(&cd[pos + 8..pos + 10]);
+        let encrypted = (gp_flags & 0x0001) != 0;
         let method = read_u16_le(&cd[pos + 10..pos + 12]);
         let dos_time = read_u16_le(&cd[pos + 12..pos + 14]);
         let dos_date = read_u16_le(&cd[pos + 14..pos + 16]);
@@ -277,11 +292,16 @@ fn parse_zip_cd(file: &mut File) -> Result<Vec<ZipCdEntry>, String> {
         let name_len = read_u16_le(&cd[pos + 28..pos + 30]) as usize;
         let extra_len = read_u16_le(&cd[pos + 30..pos + 32]) as usize;
         let comment_len = read_u16_le(&cd[pos + 32..pos + 34]) as usize;
+        let ext_attr = read_u32_le(&cd[pos + 38..pos + 42]);
         let mut local_off = u64::from(read_u32_le(&cd[pos + 42..pos + 46]));
 
         let rec_end = pos + 46 + name_len + extra_len + comment_len;
         if rec_end > cd.len() {
             break;
+        }
+        if matches!(made_by_os, 3 | 19) && ((ext_attr >> 16) & 0o170000) == 0o120000 {
+            pos = rec_end;
+            continue;
         }
 
         // Handle Zip64 extra field (0x0001) when 32-bit fields hold sentinel values.
@@ -316,6 +336,7 @@ fn parse_zip_cd(file: &mut File) -> Result<Vec<ZipCdEntry>, String> {
             out.push(ZipCdEntry {
                 clean_path,
                 method,
+                encrypted,
                 crc32,
                 compressed_size: comp_sz,
                 uncompressed_size: uncomp_sz,
@@ -338,6 +359,9 @@ fn parse_tar_size(field: &[u8]) -> u64 {
         }
         let mut val = u64::from(field[0] & 0x7F);
         for &b in &field[1..] {
+            if val > (u64::MAX >> 8) {
+                return u64::MAX;
+            }
             val = (val << 8) | u64::from(b);
         }
         return val;
@@ -518,7 +542,7 @@ fn collect_records(archive_path: &Path) -> Result<(ArchiveKind, Vec<RawArchiveRe
         ArchiveKind::Zip => {
             let mut file =
                 File::open(archive_path).map_err(|e| format!("Cannot open archive: {e}"))?;
-            let entries = parse_zip_cd(&mut file)?;
+            let entries = parse_zip_cd(&mut file, MAX_BROWSE_ENTRIES, false)?;
             let records = entries
                 .into_iter()
                 .map(|e| RawArchiveRecord {
@@ -718,7 +742,7 @@ pub fn extract_single_to_path(
     match kind {
         ArchiveKind::Zip => {
             let mut file = File::open(archive_path).map_err(|e| format!("Open error: {e}"))?;
-            let entries = parse_zip_cd(&mut file)?;
+            let entries = parse_zip_cd(&mut file, MAX_EXTRACT_ENTRIES, true)?;
             let entry = entries
                 .into_iter()
                 .find(|e| !e.is_dir && e.clean_path == target_clean)
@@ -791,6 +815,9 @@ fn copy_zip_entry_to_file(
     bytes_done: Option<&AtomicU64>,
     cancelled: Option<&AtomicBool>,
 ) -> Result<(), String> {
+    if entry.encrypted {
+        return Err(format!("Encrypted ZIP entries are not supported: {}", entry.clean_path));
+    }
     if entry.uncompressed_size > max_bytes {
         return Err(format!("{} exceeds maximum allowed extracted size", entry.clean_path));
     }
@@ -912,7 +939,7 @@ pub fn extract_archive_with_progress(
         ArchiveKind::Zip => {
             let mut file =
                 File::open(archive_path).map_err(|e| format!("Cannot open archive: {e}"))?;
-            let entries = parse_zip_cd(&mut file)?;
+            let entries = parse_zip_cd(&mut file, MAX_EXTRACT_ENTRIES, true)?;
             let total_b: u64 = entries
                 .iter()
                 .filter(|e| !e.is_dir)
@@ -1193,13 +1220,17 @@ pub fn compress_to_zip_with_progress(
     }
 
     let parent = dest_zip.parent().unwrap_or_else(|| Path::new("."));
+    crate::drives::check_dest_disk_space(parent, total_b)?;
+    if fs::symlink_metadata(dest_zip).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!("Refusing to overwrite symlink: {}", dest_zip.display()));
+    }
     let tmp_name = format!(
-        ".{}.tmp_{}",
+        ".vektor_zip_tmp_{}_{}",
+        std::process::id(),
         dest_zip
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| String::from("archive.zip")),
-        std::process::id()
     );
     let tmp_path = parent.join(tmp_name);
 
@@ -1216,9 +1247,8 @@ pub fn compress_to_zip_with_progress(
                 return Err(String::from("Cancelled"));
             }
             let local_off = offset;
-            let name_bytes = arch_name.as_bytes();
-            let name_len = name_bytes.len().min(u16::MAX as usize) as u16;
-            let name_slice = &name_bytes[..name_len as usize];
+            let name_len = utf8_floor_len(arch_name, u16::MAX as usize) as u16;
+            let name_slice = &arch_name.as_bytes()[..name_len as usize];
 
             if *is_dir {
                 let flags: u16 = 0x0800;
@@ -1428,6 +1458,14 @@ pub fn compress_to_zip_with_progress(
     Ok(())
 }
 
+fn utf8_floor_len(s: &str, max_bytes: usize) -> usize {
+    let mut len = s.len().min(max_bytes);
+    while len > 0 && !s.is_char_boundary(len) {
+        len -= 1;
+    }
+    len
+}
+
 fn write_zip_cd_and_eocd<W: Write>(
     w: &mut W,
     cd_entries: &[ZipWriteEntryMeta],
@@ -1438,7 +1476,7 @@ fn write_zip_cd_and_eocd<W: Write>(
 
     for ce in cd_entries {
         let nb = ce.archive_name.as_bytes();
-        let nlen = nb.len().min(u16::MAX as usize) as u16;
+        let nlen = utf8_floor_len(&ce.archive_name, u16::MAX as usize) as u16;
         let ext_attr: u32 = if ce.is_dir { 0x10 } else { 0x20 };
 
         let mut z64_body = [0u8; 24];
@@ -2298,5 +2336,131 @@ mod tests {
         extract_archive_with_progress(&zip_path, &ext, None, None, None, None, None).unwrap();
         assert_eq!(fs::read(ext.join("report.txt")).unwrap(), b"first");
         assert_eq!(fs::read(ext.join("report (1).txt")).unwrap(), b"second");
+    }
+
+    #[test]
+    fn parse_tar_size_base256_saturates_on_overflow_without_wrapping() {
+        let mut exact_max = [0xFFu8; 12];
+        exact_max[0] = 0x80;
+        assert_eq!(parse_tar_size(&exact_max), u64::MAX);
+
+        // Non-zero bytes in upper 3 bytes (>= 2^64) must saturate, not shift to 0
+        let mut overflow = [0u8; 12];
+        overflow[0] = 0x80;
+        overflow[3] = 0x01;
+        assert_eq!(parse_tar_size(&overflow), u64::MAX);
+    }
+
+    #[test]
+    fn detect_archive_kind_and_default_extract_subdir() {
+        assert_eq!(detect_archive_kind(Path::new("a.ZIP")), Some(ArchiveKind::Zip));
+        assert_eq!(detect_archive_kind(Path::new("a.tar.gz")), Some(ArchiveKind::TarGz));
+        assert_eq!(detect_archive_kind(Path::new("a.tgz")), Some(ArchiveKind::TarGz));
+        assert_eq!(detect_archive_kind(Path::new("a.tar")), Some(ArchiveKind::Tar));
+        assert_eq!(detect_archive_kind(Path::new("a.txt")), None);
+
+        let sub = default_extract_subdir(Path::new("/tmp/release.tar.gz"));
+        assert_eq!(sub, PathBuf::from("/tmp/release"));
+    }
+
+    #[test]
+    fn utf8_floor_len_never_splits_multibyte_codepoints() {
+        let s = "abПривет";
+        assert_eq!(utf8_floor_len(s, 3), 2); // 'П' takes bytes [2..4]
+        assert_eq!(utf8_floor_len(s, 4), 4);
+        assert_eq!(utf8_floor_len(s, 100), s.len());
+    }
+
+    #[test]
+    fn list_archive_dir_rejects_oversized_entry_limit_when_configured() {
+        let dir = TempDirGuard::new("cd_limit");
+        let f1 = dir.path().join("a.txt");
+        let f2 = dir.path().join("b.txt");
+        fs::write(&f1, b"1").unwrap();
+        fs::write(&f2, b"2").unwrap();
+        let zpath = dir.path().join("two.zip");
+        compress_to_zip_with_progress(&[f1, f2], &zpath, None, None, None, None, None).unwrap();
+
+        let mut f = File::open(&zpath).unwrap();
+        assert!(parse_zip_cd(&mut f, 1, true).is_err());
+        assert_eq!(parse_zip_cd(&mut f, 1, false).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn extract_rejects_encrypted_zip_entries_cleanly() {
+        let dir = TempDirGuard::new("enc_zip");
+        let mut raw = craft_deflate_zip(b"secret.txt", b"data", 4, 0);
+        // Set bit 0 (encrypted) in both local header (offset 6) and CD entry flags
+        raw[6] |= 0x01;
+        let cd_pos = raw.windows(4).position(|w| w == [0x50, 0x4b, 0x01, 0x02]).unwrap();
+        raw[cd_pos + 8] |= 0x01;
+
+        let zpath = dir.path().join("enc.zip");
+        fs::write(&zpath, &raw).unwrap();
+        let out = dir.path().join("out");
+        let res = extract_archive_with_progress(&zpath, &out, None, None, None, None, None);
+        assert!(res.is_err());
+        assert!(!out.join("secret.txt").exists());
+    }
+
+    #[test]
+    fn parse_zip_cd_skips_unix_symlink_entries() {
+        let dir = TempDirGuard::new("zip_sym");
+        let mut raw = craft_deflate_zip(b"link.txt", b"/etc/passwd", 11, 0);
+        let cd_pos = raw.windows(4).position(|w| w == [0x50, 0x4b, 0x01, 0x02]).unwrap();
+        raw[cd_pos + 5] = 3; // made_by_os = Unix
+        let mode_bytes = (0o120777u32 << 16).to_le_bytes();
+        raw[cd_pos + 38..cd_pos + 42].copy_from_slice(&mode_bytes);
+
+        let zpath = dir.path().join("sym.zip");
+        fs::write(&zpath, &raw).unwrap();
+        let mut f = File::open(&zpath).unwrap();
+        let entries = parse_zip_cd(&mut f, 100, true).unwrap();
+        assert!(entries.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compress_to_zip_refuses_symlink_destination() {
+        let dir = TempDirGuard::new("zip_dst_sym");
+        let src = dir.path().join("src.txt");
+        let real_target = dir.path().join("protected.bin");
+        let sym_dest = dir.path().join("out.zip");
+        fs::write(&src, b"payload").unwrap();
+        fs::write(&real_target, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&real_target, &sym_dest).unwrap();
+
+        let res = compress_to_zip_with_progress(&[src], &sym_dest, None, None, None, None, None);
+        assert!(res.is_err());
+        assert_eq!(fs::read(&real_target).unwrap(), b"untouched");
+    }
+
+    #[test]
+    fn list_archive_dir_supports_tar_gz_root_and_subdir() {
+        let dir = TempDirGuard::new("targz_list");
+        let tgz = dir.path().join("pack.tar.gz");
+        {
+            let f = File::create(&tgz).unwrap();
+            let mut gz = flate2::write::GzEncoder::new(f, Compression::default());
+            let payload = b"hello tar";
+            let mut hdr = make_raw_tar_header("sub/readme.txt", b'0', payload.len() as u64);
+            let csum: u32 = hdr.iter().enumerate().map(|(i, &b)| if (148..156).contains(&i) { 32 } else { b as u32 }).sum();
+            let csum_s = format!("{csum:06o}\0 ");
+            hdr[148..156].copy_from_slice(csum_s.as_bytes());
+            gz.write_all(&hdr).unwrap();
+            let mut padded = [0u8; 512];
+            padded[..payload.len()].copy_from_slice(payload);
+            gz.write_all(&padded).unwrap();
+            gz.write_all(&[0u8; 1024]).unwrap();
+            gz.finish().unwrap();
+        }
+        let root_items = list_archive_dir(&tgz, "", SortField::Name, true, true).unwrap();
+        assert_eq!(root_items.len(), 1);
+        assert!(root_items[0].is_dir);
+        assert_eq!(root_items[0].name, "sub");
+
+        let sub_items = list_archive_dir(&tgz, "sub", SortField::Name, true, true).unwrap();
+        assert_eq!(sub_items.len(), 1);
+        assert_eq!(sub_items[0].name, "readme.txt");
     }
 }

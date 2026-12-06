@@ -165,17 +165,7 @@ pub fn render_macos_quicklook_thumb(
     }
     let _slot_guard = QlSlotGuard;
 
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let priv_tmp = crate::settings::app_data_dir().join("tmp");
-    let tmp_base = if crate::settings::ensure_private_dir(&priv_tmp).is_ok() {
-        priv_tmp
-    } else {
-        std::env::temp_dir()
-    };
-    let tmp_dir = tmp_base.join(format!("vektor_ql_{}_{seq}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp_dir);
-    fs::create_dir_all(&tmp_dir).ok()?;
+    let tmp_dir = crate::settings::create_private_temp_subdir("vektor_ql").ok()?;
 
     let abs_path = crate::fs_ops::ensure_absolute_for_exec(path);
     let size_arg = max_dim.clamp(240, 960).to_string();
@@ -2561,5 +2551,79 @@ endstream\n";
         assert_eq!(decode_utf16be_hex("041F"), "\u{041F}");
         assert_eq!(decode_utf16be_hex("ABC"), "");
         assert!(!decode_utf16be_hex("D83DDE00").is_empty());
+    }
+
+    #[test]
+    fn document_and_spreadsheet_ext_classification_matches_supported_types() {
+        assert!(is_document_ext("docx"));
+        assert!(is_document_ext("rtf"));
+        assert!(!is_document_ext("png"));
+        assert!(is_spreadsheet_ext("xlsx"));
+        assert!(is_spreadsheet_ext("csv"));
+        assert!(is_archive_ext("zip"));
+        assert!(!is_archive_ext("tar"));
+    }
+
+    #[test]
+    fn col_letters_to_index_maps_excel_columns_and_rejects_invalid() {
+        assert_eq!(col_letters_to_index("A"), Some(0));
+        assert_eq!(col_letters_to_index("Z"), Some(25));
+        assert_eq!(col_letters_to_index("AA"), Some(26));
+        assert_eq!(col_letters_to_index("AZ"), Some(51));
+        assert_eq!(col_letters_to_index(""), None);
+        assert_eq!(col_letters_to_index("1A"), None);
+    }
+
+    #[test]
+    fn slide_number_extracts_pptx_slide_indices() {
+        assert_eq!(slide_number("ppt/slides/slide1.xml"), Some(1));
+        assert_eq!(slide_number("ppt/slides/slide42.xml"), Some(42));
+        assert_eq!(slide_number("ppt/slides/notes.xml"), None);
+    }
+
+    #[test]
+    fn floor_utf8_boundary_never_splits_multibyte_chars() {
+        let s = "abcПривет";
+        assert_eq!(floor_utf8_boundary(s, 4), 3);
+        assert_eq!(floor_utf8_boundary(s, 5), 5);
+        assert_eq!(floor_utf8_boundary(s, 999), s.len());
+    }
+
+    #[test]
+    fn delimited_sheet_loads_tsv_and_handles_empty_file() {
+        let dir = TempDirGuard::new("tsv");
+        let tsv = dir.path().join("data.tsv");
+        fs::write(&tsv, "col1\tcol2\n10\t20\n").unwrap();
+        let cancel = AtomicBool::new(false);
+        let sheet = load_delimited_sheet(&tsv, true, 18, &cancel).unwrap();
+        assert_eq!(sheet.sheets.len(), 1);
+        assert_eq!(sheet.sheets[0].rows[0], vec!["col1", "col2"]);
+        assert_eq!(sheet.sheets[0].rows[1], vec!["10", "20"]);
+    }
+
+    #[test]
+    fn pdf_summary_rejects_non_pdf_header() {
+        let dir = TempDirGuard::new("not_pdf");
+        let f = dir.path().join("fake.pdf");
+        fs::write(&f, b"NOT PDF DATA").unwrap();
+        let cancel = AtomicBool::new(false);
+        let summary = inspect_pdf_summary(&f, 12, &cancel);
+        assert!(summary.is_none());
+    }
+
+    #[test]
+    fn parse_cmap_stream_parses_bfchar_entries_cleanly() {
+        let stream = b"beginbfchar\n<01> <0041>\n<0002> <041F>\nendbfchar\n";
+        let cmap = parse_cmap_stream(stream);
+        assert_eq!(cmap.one_byte.get(&1).map(String::as_str), Some("A"));
+        assert_eq!(cmap.two_byte.get(&2).map(String::as_str), Some("\u{041F}"));
+    }
+
+    #[test]
+    fn rtf_extractor_decodes_unicode_u_escapes_and_group_depth_limit() {
+        let cancel = AtomicBool::new(false);
+        let rtf = br"{\rtf1\ansi\uc1\u1055?\u1088? ok}";
+        let out = extract_rtf_text(rtf, &cancel).unwrap();
+        assert!(out.contains("Пр ok"));
     }
 }

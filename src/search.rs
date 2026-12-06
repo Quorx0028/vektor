@@ -552,12 +552,12 @@ fn find_content_snippet(path: &Path, needle: &str, require_ext: bool) -> Option<
         }
     }
 
-    let meta = std::fs::symlink_metadata(path).ok()?;
+    let mut file = crate::fs_ops::open_regular_file_no_block(path, false).ok()?;
+    let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_CONTENT_SCAN_BYTES {
         return None;
     }
 
-    let mut file = std::fs::File::open(path).ok()?;
     let mut head = [0u8; 4096];
     let n = file.read(&mut head).ok()?;
     if n == 0 || asm::has_nul(&head[..n]) {
@@ -645,7 +645,8 @@ pub fn execute_search_with_candidates(
         query.scope_dir.as_ref().map(|scope| {
             #[cfg(target_os = "windows")]
             {
-                let scope_norm = scope.to_string_lossy().to_ascii_lowercase();
+                let scope_clean = crate::fs_ops::strip_windows_verbatim(scope);
+                let scope_norm = scope_clean.to_string_lossy().to_ascii_lowercase();
                 let scope_trim = scope_norm.trim_end_matches(['\\', '/']);
                 let scope_prefix = if scope_trim.is_empty() {
                     scope_norm.clone()
@@ -1331,5 +1332,117 @@ mod tests {
         assert_eq!(parse_size_filter(">"), None);
         assert_eq!(parse_size_filter(">999999999999999tb"), None);
         assert_eq!(parse_size_filter("=42kb"), Some((CmpOp::Eq, 42 * 1024)));
+    }
+
+    #[test]
+    fn glob_match_ascii_and_unicode_patterns() {
+        assert!(glob_match_ascii_ci(b"*.rs", b"MAIN.RS"));
+        assert!(glob_match_ascii_ci(b"a?c*z", b"abCdefZ"));
+        assert!(!glob_match_ascii_ci(b"a?c", b"ac"));
+
+        let pat: Vec<char> = "*отчёт?.pdf".chars().collect();
+        let text: Vec<char> = "2026_отчёт1.pdf".chars().collect();
+        assert!(glob_match(&pat, &text));
+    }
+
+    #[test]
+    fn tokenize_search_query_handles_quotes_and_whitespace() {
+        let tokens = tokenize_search_query(r#"  "my file.txt" ext:rs   size:>1kb  "#);
+        assert_eq!(tokens, vec!["my file.txt", "ext:rs", "size:>1kb"]);
+    }
+
+    #[test]
+    fn modified_filter_parses_today_relative_and_rejects_garbage() {
+        let now = 1_700_000_000i64;
+        assert!(parse_modified_filter("today", now).is_some());
+        assert!(parse_modified_filter("7d", now).is_some());
+        assert!(parse_modified_filter("12h", now).is_some());
+        assert_eq!(parse_modified_filter("0d", now), Some((Some(now), None)));
+        assert_eq!(parse_modified_filter("never", now), None);
+        assert_eq!(parse_modified_filter("abc", now), None);
+    }
+
+    #[test]
+    fn execute_search_filters_by_ext_type_and_size() {
+        let mut idx = FileIndex::default();
+        let p = idx.intern_parent("/tmp/srch_filters");
+        idx.add_entry("docs", p, crate::indexer::FLAG_DIR, 0, 100);
+        idx.add_entry("small.rs", p, 0, 100, 100);
+        idx.add_entry("big.rs", p, 0, 50_000, 100);
+        idx.add_entry("big.txt", p, 0, 50_000, 100);
+
+        let res = execute_search(
+            &idx,
+            &SearchQuery {
+                raw: String::from("ext:rs size:>1kb"),
+                include_hidden: true,
+                type_filter: SearchTypeFilter::FilesOnly,
+                scope_dir: None,
+                max_results: 20,
+                content_mode: false,
+            },
+        );
+        assert_eq!(res.total_matches, 1);
+        assert_eq!(res.hits[0].name, "big.rs");
+    }
+
+    #[test]
+    fn incremental_candidate_refinement_preserves_matching_subset() {
+        let mut idx = FileIndex::default();
+        let p = idx.intern_parent("/tmp/srch_inc");
+        idx.add_entry("alpha_one.txt", p, 0, 10, 0);
+        idx.add_entry("alpha_two.txt", p, 0, 10, 0);
+        idx.add_entry("beta_one.txt", p, 0, 10, 0);
+
+        let (r1, cands) = execute_search_with_candidates(
+            &idx,
+            &SearchQuery {
+                raw: String::from("alpha"),
+                include_hidden: true,
+                type_filter: SearchTypeFilter::All,
+                scope_dir: None,
+                max_results: 50,
+                content_mode: false,
+            },
+            None,
+            None,
+        );
+        assert_eq!(r1.total_matches, 2);
+
+        let (r2, _) = execute_search_with_candidates(
+            &idx,
+            &SearchQuery {
+                raw: String::from("alpha_two"),
+                include_hidden: true,
+                type_filter: SearchTypeFilter::All,
+                scope_dir: None,
+                max_results: 50,
+                content_mode: false,
+            },
+            Some(&cands),
+            None,
+        );
+        assert_eq!(r2.total_matches, 1);
+        assert_eq!(r2.hits[0].name, "alpha_two.txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_content_snippet_skips_fifo_and_symlinks_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = TempDirGuard::new("fifo_snip");
+        let fifo = dir.path().join("pipe.txt");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert!(find_content_snippet(&fifo, "hello", true).is_none());
+
+        let target = dir.path().join("real.txt");
+        std::fs::write(&target, b"hello secret").unwrap();
+        let link = dir.path().join("sym.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(find_content_snippet(&link, "hello", true).is_none());
+        assert!(find_content_snippet(&target, "hello", true).is_some());
     }
 }

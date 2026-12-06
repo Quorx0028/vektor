@@ -16,12 +16,15 @@ use crate::pdf::{PdfBookData, PdfViewMode};
 use crate::preview::{PreviewData, PreviewManager, PreviewMeta};
 use crate::search::{self, SearchQuery, SearchResponse, SearchTypeFilter};
 use crate::settings::{
-    AccentPreset, AppSettings, AutoUpdateMode, Language, RowDensity, SearchScope, SortField,
-    StartView, ThemeMode, ViewMode,
+    AccentPreset, AppSettings, AutoUpdateMode, DEFAULT_GRADIENT_FROM, DEFAULT_GRADIENT_TO,
+    Language, RowDensity, SearchScope, SortField, StartView, ThemeMode, ViewMode,
 };
 use crate::thumbs::ThumbCache;
 use crate::ui::icons;
-use crate::ui::theme::{Palette, apply_theme, resolve_accent_color};
+use crate::ui::theme::{
+    Palette, apply_theme, paint_accent_alpha_fill, paint_accent_fill, paint_horizontal_gradient,
+    resolve_accent_color,
+};
 use crate::updater::{CURRENT_VERSION, UpdateManager, UpdateStatus};
 use egui::{
     Align, Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, Key, Layout,
@@ -439,6 +442,7 @@ pub struct VektorApp {
     last_dir_auto_refresh: Instant,
     popup_open_on_entry: bool,
     settings_tab: SettingsTab,
+    editing_gradient_end: bool,
     #[cfg(target_os = "macos")]
     full_disk_access: FullDiskAccessState,
 }
@@ -530,7 +534,11 @@ impl VektorApp {
         };
 
         let updater = UpdateManager::new();
-        updater.maybe_schedule_startup_check(settings.auto_update, settings.last_update_check_secs);
+        updater.maybe_schedule_startup_check(
+            settings.auto_update,
+            settings.last_update_check_secs,
+            settings.include_dev_updates,
+        );
         let update_status = updater.status();
         let initial_os_clip = dnd::get_clipboard_files();
 
@@ -587,6 +595,7 @@ impl VektorApp {
             last_dir_auto_refresh: Instant::now(),
             popup_open_on_entry: false,
             settings_tab: SettingsTab::Appearance,
+            editing_gradient_end: false,
             #[cfg(target_os = "macos")]
             full_disk_access: detect_macos_full_disk_access(),
         }
@@ -1063,26 +1072,52 @@ impl VektorApp {
         };
         let mut restored_paths = Vec::with_capacity(batch.len());
         let mut undone_reversed = Vec::with_capacity(batch.len());
-        let mut err_msg = None;
-        for (current_path, original_path) in batch.into_iter().rev() {
+        if batch.len() == 1 {
+            let (current_path, original_path) = batch.into_iter().next().unwrap();
             match fs_ops::undo_rename(&current_path, &original_path) {
                 Ok(restored) => {
                     undone_reversed.push((current_path, original_path));
                     restored_paths.push(restored);
                 }
                 Err(e) => {
-                    err_msg = Some(e);
-                    break;
+                    self.set_notice(e, true);
+                    return;
                 }
             }
-        }
-        if let Some(e) = err_msg {
-            // Roll back partial undo on conflict so undo stack stays consistent.
-            for (prev_cur, prev_orig) in undone_reversed.into_iter().rev() {
-                let _ = fs_ops::undo_rename(&prev_orig, &prev_cur);
+        } else {
+            let undo_plan: Vec<fs_ops::BatchRenameRow> = batch
+                .iter()
+                .map(|(current_path, original_path)| {
+                    let old_name = current_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let new_name = original_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let changed = old_name != new_name;
+                    fs_ops::BatchRenameRow {
+                        src: current_path.clone(),
+                        old_name,
+                        new_name,
+                        conflict: None,
+                        changed,
+                    }
+                })
+                .collect();
+            match fs_ops::execute_batch_rename(&undo_plan) {
+                Ok(done) => {
+                    for (restored, prev_cur) in done {
+                        undone_reversed.push((prev_cur, restored.clone()));
+                        restored_paths.push(restored);
+                    }
+                }
+                Err(e) => {
+                    self.set_notice(e, true);
+                    return;
+                }
             }
-            self.set_notice(e, true);
-            return;
         }
         self.apply_relocated_paths(&undone_reversed);
         self.refresh_all_folder_tabs();
@@ -4695,8 +4730,12 @@ impl VektorApp {
                 hdr_rect.min,
                 Vec2::new(hdr_rect.width(), if is_active { 2.0 } else { 1.0 }),
             );
-            ui.painter()
-                .rect_filled(top_strip, CornerRadius::ZERO, bar_col);
+            if is_active {
+                paint_accent_fill(ui.painter(), top_strip, CornerRadius::ZERO, p);
+            } else {
+                ui.painter()
+                    .rect_filled(top_strip, CornerRadius::ZERO, bar_col);
+            }
             if frame_resp.response.interact(Sense::click()).clicked() {
                 activate_only = true;
             }
@@ -4797,13 +4836,12 @@ impl VektorApp {
                         .rect_filled(bar_rect, CornerRadius::same(3), p.drive_bar_bg);
                     let mut fill = bar_rect;
                     fill.set_width(bar_rect.width() * d.used_fraction());
-                    let fill_col = if d.used_fraction() > 0.9 {
-                        p.drive_bar_warn
+                    if d.used_fraction() > 0.9 {
+                        ui.painter()
+                            .rect_filled(fill, CornerRadius::same(3), p.drive_bar_warn);
                     } else {
-                        p.drive_bar_fill
-                    };
-                    ui.painter()
-                        .rect_filled(fill, CornerRadius::same(3), fill_col);
+                        paint_accent_fill(ui.painter(), fill, CornerRadius::same(3), p);
+                    }
 
                     let avail_s = format_bytes_lang(d.available_bytes, ui_lang);
                     let total_s = format_bytes_lang(d.total_bytes, ui_lang);
@@ -7062,6 +7100,19 @@ impl VektorApp {
                                                                     [c.r(), c.g(), c.b()]
                                                                 }
                                                             };
+                                                            let (grad_from, grad_to) = match self
+                                                                .settings
+                                                                .accent
+                                                            {
+                                                                AccentPreset::Gradient {
+                                                                    from,
+                                                                    to,
+                                                                } => (from, to),
+                                                                _ => (
+                                                                    DEFAULT_GRADIENT_FROM,
+                                                                    DEFAULT_GRADIENT_TO,
+                                                                ),
+                                                            };
                                                             ui.horizontal_wrapped(|ui| {
                                                                 ui.spacing_mut().item_spacing =
                                                                     Vec2::new(6.0, 6.0);
@@ -7131,6 +7182,97 @@ impl VektorApp {
                                                                         );
                                                                     changed = true;
                                                                 }
+
+                                                                if settings_accent_btn_with_swatch(
+                                                                    ui,
+                                                                    p,
+                                                                    self.settings.accent
+                                                                        == AccentPreset::Rgb,
+                                                                    i18n::tr(
+                                                                        ui_lang,
+                                                                        "settings-accent-rgb",
+                                                                    ),
+                                                                    |painter, sr| {
+                                                                        let cols = [
+                                                                            Color32::from_rgb(244, 63, 94),
+                                                                            Color32::from_rgb(245, 158, 11),
+                                                                            Color32::from_rgb(34, 197, 94),
+                                                                            Color32::from_rgb(56, 189, 248),
+                                                                            Color32::from_rgb(99, 102, 241),
+                                                                            Color32::from_rgb(217, 70, 239),
+                                                                        ];
+                                                                        let c = sr.center();
+                                                                        let r = 6.2_f32;
+                                                                        for (i, &col) in cols.iter().enumerate() {
+                                                                            let a0 = (i as f32) * std::f32::consts::TAU / 6.0;
+                                                                            let a1 = ((i + 1) as f32) * std::f32::consts::TAU / 6.0;
+                                                                            painter.add(egui::Shape::convex_polygon(
+                                                                                vec![
+                                                                                    c,
+                                                                                    egui::Pos2::new(c.x + r * a0.cos(), c.y + r * a0.sin()),
+                                                                                    egui::Pos2::new(c.x + r * a1.cos(), c.y + r * a1.sin()),
+                                                                                ],
+                                                                                col,
+                                                                                Stroke::NONE,
+                                                                            ));
+                                                                        }
+                                                                    },
+                                                                )
+                                                                .clicked()
+                                                                {
+                                                                    self.settings.accent =
+                                                                        AccentPreset::Rgb;
+                                                                    changed = true;
+                                                                }
+
+                                                                let is_gradient = matches!(
+                                                                    self.settings.accent,
+                                                                    AccentPreset::Gradient { .. }
+                                                                );
+                                                                if settings_accent_btn_with_swatch(
+                                                                    ui,
+                                                                    p,
+                                                                    is_gradient,
+                                                                    i18n::tr(
+                                                                        ui_lang,
+                                                                        "settings-accent-gradient",
+                                                                    ),
+                                                                    |painter, sr| {
+                                                                        let sw_r = egui::Rect::from_center_size(
+                                                                            sr.center(),
+                                                                            Vec2::new(13.0, 10.0),
+                                                                        );
+                                                                        paint_horizontal_gradient(
+                                                                            painter,
+                                                                            sw_r,
+                                                                            Color32::from_rgb(
+                                                                                grad_from[0],
+                                                                                grad_from[1],
+                                                                                grad_from[2],
+                                                                            ),
+                                                                            Color32::from_rgb(
+                                                                                grad_to[0],
+                                                                                grad_to[1],
+                                                                                grad_to[2],
+                                                                            ),
+                                                                        );
+                                                                        painter.rect_stroke(
+                                                                            sw_r,
+                                                                            CornerRadius::same(2),
+                                                                            Stroke::new(0.8, p.border),
+                                                                            egui::StrokeKind::Inside,
+                                                                        );
+                                                                    },
+                                                                )
+                                                                .clicked()
+                                                                {
+                                                                    self.settings.accent =
+                                                                        AccentPreset::Gradient {
+                                                                            from: grad_from,
+                                                                            to: grad_to,
+                                                                        };
+                                                                    changed = true;
+                                                                }
                                                             });
 
                                                             if matches!(
@@ -7152,6 +7294,124 @@ impl VektorApp {
                                                                         AccentPreset::Custom(
                                                                             custom_rgb,
                                                                         );
+                                                                }
+                                                                if pick_committed {
+                                                                    changed = true;
+                                                                }
+                                                            } else if let AccentPreset::Gradient {
+                                                                mut from,
+                                                                mut to,
+                                                            } = self.settings.accent
+                                                            {
+                                                                ui.separator();
+                                                                let prev_w = ui.available_width();
+                                                                let (prev_rect, _) = ui.allocate_exact_size(
+                                                                    Vec2::new(prev_w, 12.0),
+                                                                    Sense::hover(),
+                                                                );
+                                                                paint_horizontal_gradient(
+                                                                    ui.painter(),
+                                                                    prev_rect,
+                                                                    Color32::from_rgb(from[0], from[1], from[2]),
+                                                                    Color32::from_rgb(to[0], to[1], to[2]),
+                                                                );
+                                                                ui.painter().rect_stroke(
+                                                                    prev_rect,
+                                                                    CornerRadius::same(4),
+                                                                    Stroke::new(1.0, p.border),
+                                                                    egui::StrokeKind::Inside,
+                                                                );
+
+                                                                const GRADIENT_PRESETS: [([u8; 3], [u8; 3]); 4] = [
+                                                                    ([56, 189, 248], [168, 85, 247]),
+                                                                    ([34, 197, 94], [20, 184, 166]),
+                                                                    ([244, 63, 94], [245, 158, 11]),
+                                                                    ([168, 85, 247], [236, 72, 153]),
+                                                                ];
+                                                                ui.horizontal_wrapped(|ui| {
+                                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                                    if settings_accent_btn(
+                                                                        ui,
+                                                                        p,
+                                                                        !self.editing_gradient_end,
+                                                                        Color32::from_rgb(from[0], from[1], from[2]),
+                                                                        i18n::tr(
+                                                                            ui_lang,
+                                                                            "settings-gradient-start",
+                                                                        ),
+                                                                    )
+                                                                    .clicked()
+                                                                    {
+                                                                        self.editing_gradient_end = false;
+                                                                    }
+                                                                    if ui.button("<->").clicked() {
+                                                                        std::mem::swap(&mut from, &mut to);
+                                                                        self.settings.accent = AccentPreset::Gradient { from, to };
+                                                                        changed = true;
+                                                                    }
+                                                                    if settings_accent_btn(
+                                                                        ui,
+                                                                        p,
+                                                                        self.editing_gradient_end,
+                                                                        Color32::from_rgb(to[0], to[1], to[2]),
+                                                                        i18n::tr(
+                                                                            ui_lang,
+                                                                            "settings-gradient-end",
+                                                                        ),
+                                                                    )
+                                                                    .clicked()
+                                                                    {
+                                                                        self.editing_gradient_end = true;
+                                                                    }
+
+                                                                    ui.separator();
+                                                                    for (gf, gt) in GRADIENT_PRESETS {
+                                                                        let (gr, gresp) = ui.allocate_exact_size(
+                                                                            Vec2::new(26.0, 18.0),
+                                                                            Sense::click(),
+                                                                        );
+                                                                        paint_horizontal_gradient(
+                                                                            ui.painter(),
+                                                                            gr,
+                                                                            Color32::from_rgb(gf[0], gf[1], gf[2]),
+                                                                            Color32::from_rgb(gt[0], gt[1], gt[2]),
+                                                                        );
+                                                                        let is_cur = from == gf && to == gt;
+                                                                        ui.painter().rect_stroke(
+                                                                            gr,
+                                                                            CornerRadius::same(4),
+                                                                            Stroke::new(
+                                                                                if is_cur || gresp.hovered() { 1.5 } else { 1.0 },
+                                                                                if is_cur { p.text_primary } else { p.border },
+                                                                            ),
+                                                                            egui::StrokeKind::Inside,
+                                                                        );
+                                                                        if gresp.clicked() {
+                                                                            from = gf;
+                                                                            to = gt;
+                                                                            self.settings.accent = AccentPreset::Gradient { from, to };
+                                                                            changed = true;
+                                                                        }
+                                                                    }
+                                                                });
+
+                                                                let (target_rgb, salt) = if self.editing_gradient_end {
+                                                                    (&mut to, "settings_gradient_picker_1")
+                                                                } else {
+                                                                    (&mut from, "settings_gradient_picker_0")
+                                                                };
+                                                                let (pick_changed, pick_committed) =
+                                                                    render_color_picker_panel(
+                                                                        ui,
+                                                                        p,
+                                                                        salt,
+                                                                        target_rgb,
+                                                                        Vec2::new(192.0, 86.0),
+                                                                        true,
+                                                                    );
+                                                                if pick_changed || pick_committed {
+                                                                    self.settings.accent =
+                                                                        AccentPreset::Gradient { from, to };
                                                                 }
                                                                 if pick_committed {
                                                                     changed = true;
@@ -7766,6 +8026,8 @@ impl VektorApp {
                                                                 self.updater.check_now(
                                                                     self.settings.auto_update
                                                                         == AutoUpdateMode::Auto,
+                                                                    self.settings
+                                                                        .include_dev_updates,
                                                                 );
                                                             }
 
@@ -7920,6 +8182,65 @@ impl VektorApp {
                                                             });
                                                         },
                                                     );
+
+                                                    settings_card(ui, p, None, |ui| {
+                                                        if settings_toggle_row(
+                                                            ui,
+                                                            p,
+                                                            i18n::tr(
+                                                                ui_lang,
+                                                                "settings-update-dev-channel",
+                                                            ),
+                                                            &mut self.settings.include_dev_updates,
+                                                        ) {
+                                                            changed = true;
+                                                            self.updater.check_now(
+                                                                self.settings.auto_update
+                                                                    == AutoUpdateMode::Auto,
+                                                                self.settings.include_dev_updates,
+                                                            );
+                                                        }
+
+                                                        let warn_bg = if self
+                                                            .settings
+                                                            .include_dev_updates
+                                                        {
+                                                            Color32::from_rgba_unmultiplied(
+                                                                p.drive_bar_warn.r(),
+                                                                p.drive_bar_warn.g(),
+                                                                p.drive_bar_warn.b(),
+                                                                28,
+                                                            )
+                                                        } else {
+                                                            p.window_bg
+                                                        };
+                                                        let warn_stroke = if self
+                                                            .settings
+                                                            .include_dev_updates
+                                                        {
+                                                            Stroke::new(1.0, p.drive_bar_warn)
+                                                        } else {
+                                                            Stroke::new(1.0, p.border)
+                                                        };
+                                                        egui::Frame::new()
+                                                            .fill(warn_bg)
+                                                            .corner_radius(CornerRadius::same(5))
+                                                            .stroke(warn_stroke)
+                                                            .inner_margin(egui::Margin::symmetric(
+                                                                10, 7,
+                                                            ))
+                                                            .show(ui, |ui| {
+                                                                ui.set_width(ui.available_width());
+                                                                ui.label(
+                                                                    RichText::new(i18n::tr(
+                                                                        ui_lang,
+                                                                        "settings-update-dev-warning",
+                                                                    ))
+                                                                    .size(11.5)
+                                                                    .color(p.drive_bar_warn),
+                                                                );
+                                                            });
+                                                    });
                                                 }
                                             }
                                         });
@@ -8141,11 +8462,15 @@ impl VektorApp {
                 self.job_mgr.spawn_extract(archive, dest_dir);
             }
             ItemContextAction::ExtractArchiveEntry { archive, inner } => {
+                let Some(clean_inner) = archive::sanitize_rel_path(&inner) else {
+                    self.set_notice("Invalid archive entry path", true);
+                    return;
+                };
                 let dest_dir = archive
                     .parent()
                     .map(Path::to_path_buf)
                     .unwrap_or_else(|| self.archive_temp_dir.clone());
-                let file_name = inner
+                let file_name = clean_inner
                     .rsplit('/')
                     .next()
                     .filter(|s| !s.is_empty())
@@ -8154,7 +8479,7 @@ impl VektorApp {
                 if std::fs::symlink_metadata(&target).is_ok() {
                     target = fs_ops::unique_target_path(&dest_dir, file_name);
                 }
-                match archive::extract_single_to_path(&archive, &inner, &target) {
+                match archive::extract_single_to_path(&archive, &clean_inner, &target) {
                     Ok(()) => {
                         self.refresh_all_folder_tabs();
                         let arc_name = target.file_name().unwrap_or_default().to_string_lossy();
@@ -10906,22 +11231,21 @@ fn settings_nav_item(
 ) -> bool {
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
-    let bg = if active {
-        p.selected_bg
-    } else if resp.hovered() {
-        p.card_hover
-    } else {
-        Color32::TRANSPARENT
-    };
-    if bg != Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
-    }
     if active {
+        if p.accent_secondary != p.accent {
+            paint_accent_alpha_fill(ui.painter(), rect, CornerRadius::same(5), p, 48);
+        } else {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(5), p.selected_bg);
+        }
         let bar = egui::Rect::from_min_size(
             egui::Pos2::new(rect.left() + 1.0, rect.top() + 6.0),
             Vec2::new(3.0, rect.height() - 12.0),
         );
         ui.painter().rect_filled(bar, CornerRadius::same(2), p.accent);
+    } else if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(5), p.card_hover);
     }
 
     let icon_col = if active { p.accent } else { p.text_secondary };
@@ -11018,34 +11342,21 @@ fn settings_toggle_row(
         p.text_primary,
     );
 
-    let (track_fill, track_stroke, knob_col, knob_x) = if *value {
-        (
-            p.accent,
-            Stroke::NONE,
-            p.accent_text,
-            switch_rect.right() - switch_h * 0.5,
-        )
+    let switch_corner = CornerRadius::same((switch_h * 0.5) as u8);
+    let (knob_col, knob_x) = if *value {
+        paint_accent_fill(ui.painter(), switch_rect, switch_corner, p);
+        (p.accent_text, switch_rect.right() - switch_h * 0.5)
     } else {
-        (
-            p.drive_bar_bg,
-            Stroke::new(1.0, p.border),
-            p.text_secondary,
-            switch_rect.left() + switch_h * 0.5,
-        )
-    };
-    ui.painter().rect_filled(
-        switch_rect,
-        CornerRadius::same((switch_h * 0.5) as u8),
-        track_fill,
-    );
-    if track_stroke != Stroke::NONE {
+        ui.painter()
+            .rect_filled(switch_rect, switch_corner, p.drive_bar_bg);
         ui.painter().rect_stroke(
             switch_rect,
-            CornerRadius::same((switch_h * 0.5) as u8),
-            track_stroke,
+            switch_corner,
+            Stroke::new(1.0, p.border),
             egui::StrokeKind::Inside,
         );
-    }
+        (p.text_secondary, switch_rect.left() + switch_h * 0.5)
+    };
     ui.painter().circle_filled(
         egui::Pos2::new(knob_x, switch_rect.center().y),
         switch_h * 0.5 - 3.0,
@@ -11091,6 +11402,18 @@ fn settings_accent_btn(
     swatch: Color32,
     label: &str,
 ) -> egui::Response {
+    settings_accent_btn_with_swatch(ui, p, active, label, |painter, sw_rect| {
+        painter.circle_filled(sw_rect.center(), 6.0, swatch);
+    })
+}
+
+fn settings_accent_btn_with_swatch(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    active: bool,
+    label: &str,
+    draw_swatch: impl FnOnce(&egui::Painter, egui::Rect),
+) -> egui::Response {
     let font = egui::FontId::proportional(12.0);
     let galley = ui
         .painter()
@@ -11114,11 +11437,11 @@ fn settings_accent_btn(
         ),
         egui::StrokeKind::Inside,
     );
-    ui.painter().circle_filled(
+    let sw_rect = egui::Rect::from_center_size(
         egui::Pos2::new(rect.left() + 13.0, rect.center().y),
-        6.0,
-        swatch,
+        Vec2::splat(14.0),
     );
+    draw_swatch(ui.painter(), sw_rect);
     ui.painter().galley(
         egui::Pos2::new(
             rect.left() + 24.0,
@@ -11188,6 +11511,9 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
 
 fn parse_hex_rgb(input: &str) -> Option<[u8; 3]> {
     let s = input.trim().trim_start_matches('#');
+    if !s.is_ascii() {
+        return None;
+    }
     match s.len() {
         6 => {
             let r = u8::from_str_radix(&s[0..2], 16).ok()?;
@@ -11556,8 +11882,7 @@ fn styled_checkbox(ui: &mut egui::Ui, p: &Palette, checked: &mut bool, label: &s
             Vec2::splat(box_sz),
         );
         if *checked {
-            ui.painter()
-                .rect_filled(box_rect, CornerRadius::same(4), p.accent);
+            paint_accent_fill(ui.painter(), box_rect, CornerRadius::same(4), p);
             let c = box_rect.center();
             let s = box_sz;
             ui.painter().add(egui::Shape::line(
@@ -11621,24 +11946,28 @@ fn toolbar_chip(
 
     if ui.is_rect_visible(rect) {
         let hovered = resp.hovered();
-        let bg = if active {
-            p.selected_bg
+        if active {
+            if p.accent_secondary != p.accent {
+                paint_accent_alpha_fill(ui.painter(), rect, CornerRadius::same(4), p, 52);
+            } else {
+                ui.painter()
+                    .rect_filled(rect, CornerRadius::same(4), p.selected_bg);
+            }
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(4),
+                Stroke::new(1.0, p.accent),
+                egui::StrokeKind::Inside,
+            );
         } else if hovered {
-            p.card_hover
-        } else {
-            Color32::TRANSPARENT
-        };
-        let stroke = if active {
-            Stroke::new(1.0, p.accent)
-        } else if hovered {
-            Stroke::new(1.0, p.border)
-        } else {
-            Stroke::NONE
-        };
-        ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
-        if stroke != Stroke::NONE {
             ui.painter()
-                .rect_stroke(rect, CornerRadius::same(4), stroke, egui::StrokeKind::Inside);
+                .rect_filled(rect, CornerRadius::same(4), p.card_hover);
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(4),
+                Stroke::new(1.0, p.border),
+                egui::StrokeKind::Inside,
+            );
         }
         let icon_rect = egui::Rect::from_center_size(
             egui::Pos2::new(rect.left() + pad_x + icon_sz * 0.5, rect.center().y),
@@ -11960,5 +12289,234 @@ mod tests {
         assert_eq!(large.name_max_lines, 3);
         assert!(large.card_size.x > medium.card_size.x);
         assert!(large.card_size.y > medium.card_size.y);
+    }
+
+    #[test]
+    fn parse_hex_rgb_rejects_non_ascii_3_or_6_byte_strings_without_panic() {
+        use super::parse_hex_rgb;
+
+        assert_eq!(parse_hex_rgb("яx"), None); // 3 UTF-8 bytes
+        assert_eq!(parse_hex_rgb("при"), None); // 6 UTF-8 bytes
+        assert_eq!(parse_hex_rgb("#яx"), None);
+        assert_eq!(parse_hex_rgb("юникод"), None);
+        assert_eq!(parse_hex_rgb("  #1a2B3c "), Some([0x1a, 0x2b, 0x3c]));
+    }
+
+    #[test]
+    fn expand_tilde_expands_home_and_keeps_literal_paths() {
+        use super::expand_tilde;
+
+        if let Some(home) = dirs::home_dir() {
+            assert_eq!(expand_tilde("~"), home);
+            assert_eq!(expand_tilde("~/Downloads"), home.join("Downloads"));
+        }
+        assert_eq!(expand_tilde("~user/file"), PathBuf::from("~user/file"));
+        assert_eq!(expand_tilde("/tmp/plain"), PathBuf::from("/tmp/plain"));
+    }
+
+    #[test]
+    fn truncate_text_respects_unicode_char_boundaries() {
+        use super::truncate_text;
+
+        assert_eq!(truncate_text("Привет", 3), "Привет");
+        assert_eq!(truncate_text("ПриветМир", 6), "При...");
+        assert_eq!(truncate_text("abc", 10), "abc");
+    }
+
+    #[test]
+    fn format_count_inserts_space_thousands_separators() {
+        use super::format_count;
+
+        assert_eq!(format_count(0), "0");
+        assert_eq!(format_count(999), "999");
+        assert_eq!(format_count(1_000), "1 000");
+        assert_eq!(format_count(1_234_567), "1 234 567");
+    }
+
+    #[test]
+    fn archive_virtual_key_formats_distinct_archive_and_inner_paths() {
+        use super::archive_virtual_key;
+
+        let p = std::path::Path::new("/tmp/a.zip");
+        let k1 = archive_virtual_key(p, "dir/a.txt");
+        let k2 = archive_virtual_key(p, "dir/b.txt");
+        assert_ne!(k1, k2);
+        assert!(k1.to_string_lossy().contains("vektor-arc://"));
+    }
+
+    #[test]
+    fn merge_shelf_paths_dedups_and_enforces_cap() {
+        let mut shelf = Vec::new();
+        let added = merge_shelf_paths(
+            &mut shelf,
+            &[
+                PathBuf::from(""),
+                PathBuf::from("/tmp/x"),
+                PathBuf::from("/tmp/x"),
+                PathBuf::from("/tmp/y"),
+            ],
+        );
+        assert_eq!(added, 2);
+        assert_eq!(shelf.len(), 2);
+
+        let extra: Vec<PathBuf> = (0..600)
+            .map(|i| PathBuf::from(format!("/tmp/cap_{i}")))
+            .collect();
+        merge_shelf_paths(&mut shelf, &extra);
+        assert_eq!(shelf.len(), super::MAX_SHELF_ITEMS);
+    }
+
+    #[test]
+    fn relocate_shelf_paths_rewrites_renamed_dir_and_children() {
+        use super::relocate_shelf_paths;
+
+        let mut shelf = vec![
+            PathBuf::from("/tmp/old_dir"),
+            PathBuf::from("/tmp/old_dir/sub/file.txt"),
+            PathBuf::from("/tmp/other.txt"),
+        ];
+        relocate_shelf_paths(
+            &mut shelf,
+            &[(PathBuf::from("/tmp/old_dir"), PathBuf::from("/tmp/new_dir"))],
+        );
+        assert_eq!(shelf[0], PathBuf::from("/tmp/new_dir"));
+        assert_eq!(shelf[1], PathBuf::from("/tmp/new_dir/sub/file.txt"));
+        assert_eq!(shelf[2], PathBuf::from("/tmp/other.txt"));
+    }
+
+    #[test]
+    fn pane_state_caps_history_at_128_and_clears_selection() {
+        use super::{Location, PaneState};
+
+        let settings = crate::settings::AppSettings::default();
+        let mut pane = PaneState::new(Location::Home);
+        pane.selected.insert(PathBuf::from("/tmp/sel"));
+        for i in 0..160 {
+            pane.navigate_to(Location::Folder(PathBuf::from(format!("/tmp/d_{i}"))), &settings);
+        }
+        assert_eq!(pane.history.len(), 128);
+        assert_eq!(pane.history_idx, 127);
+        assert!(pane.selected.is_empty());
+    }
+
+    #[test]
+    fn pane_state_navigating_after_back_truncates_forward_stack() {
+        use super::{Location, PaneState};
+
+        let settings = crate::settings::AppSettings::default();
+        let mut pane = PaneState::new(Location::Home);
+        let d1 = std::env::temp_dir();
+        let d2 = PathBuf::from("/");
+        pane.navigate_to(Location::Folder(d1), &settings);
+        pane.navigate_to(Location::Folder(d2.clone()), &settings);
+        assert!(pane.go_back(&settings));
+        pane.navigate_to(Location::Archive {
+            archive: PathBuf::from("/tmp/x.zip"),
+            inner: String::new(),
+        }, &settings);
+        assert!(!pane.go_forward(&settings));
+        assert_ne!(pane.location, Location::Folder(d2));
+    }
+
+    #[test]
+    fn apply_click_selection_single_and_ctrl_toggle_behavior() {
+        let items = vec![
+            PathBuf::from("/a"),
+            PathBuf::from("/b"),
+            PathBuf::from("/c"),
+        ];
+        let mut sel = HashSet::new();
+        let mut anchor = None;
+
+        apply_click_selection(&items, &mut sel, &mut anchor, &items[1], false, false);
+        assert_eq!(sel.len(), 1);
+        assert!(sel.contains(&items[1]));
+
+        apply_click_selection(&items, &mut sel, &mut anchor, &items[0], true, false);
+        assert_eq!(sel.len(), 2);
+
+        apply_click_selection(&items, &mut sel, &mut anchor, &items[1], true, false);
+        assert_eq!(sel.len(), 1);
+        assert!(!sel.contains(&items[1]));
+    }
+
+    #[test]
+    fn apply_click_selection_shift_with_ctrl_unions_range_with_existing() {
+        let items = vec![
+            PathBuf::from("/0"),
+            PathBuf::from("/1"),
+            PathBuf::from("/2"),
+            PathBuf::from("/3"),
+        ];
+        let mut sel = HashSet::new();
+        sel.insert(items[0].clone());
+        let mut anchor = Some(items[1].clone());
+
+        apply_click_selection(&items, &mut sel, &mut anchor, &items[3], true, true);
+        assert!(sel.contains(&items[0]));
+        assert!(sel.contains(&items[1]));
+        assert!(sel.contains(&items[2]));
+        assert!(sel.contains(&items[3]));
+    }
+
+    #[test]
+    fn compute_tile_metrics_clamps_out_of_range_inputs() {
+        use super::compute_tile_metrics;
+
+        let tiny = compute_tile_metrics(4, 1);
+        let floor = compute_tile_metrics(24, 10);
+        assert_eq!(tiny.icon_size, floor.icon_size);
+        assert_eq!(tiny.card_size, floor.card_size);
+
+        let huge = compute_tile_metrics(500, 999);
+        let ceil = compute_tile_metrics(72, 64);
+        assert_eq!(huge.icon_size, ceil.icon_size);
+        assert_eq!(huge.card_size, ceil.card_size);
+    }
+
+    #[test]
+    fn dir_items_match_detects_size_and_mtime_diffs() {
+        use super::dir_items_match;
+        use crate::fs_ops::FileItem;
+
+        let mk = |size, modified_secs| FileItem {
+            name: String::from("a.txt"),
+            path: PathBuf::from("/tmp/a.txt"),
+            is_dir: false,
+            is_hidden: false,
+            is_symlink: false,
+            size,
+            modified_secs,
+            kind_label: String::from("TXT"),
+            extension: String::from("txt"),
+        };
+        assert!(dir_items_match(&[mk(10, 5)], &[mk(10, 5)]));
+        assert!(!dir_items_match(&[mk(10, 5)], &[mk(11, 5)]));
+        assert!(!dir_items_match(&[mk(10, 5)], &[mk(10, 6)]));
+    }
+
+    #[test]
+    fn shelf_zip_target_increments_when_shelf_zip_exists() {
+        let base = std::env::temp_dir().join(format!("vektor_shzip_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let first = base.join("Shelf.zip");
+        std::fs::write(&first, b"existing").unwrap();
+
+        let next = shelf_zip_target(Some(&base), &[PathBuf::from("/tmp/item")]).unwrap();
+        assert_ne!(next, first);
+        assert_eq!(next.parent(), Some(base.as_path()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remove_shelf_paths_removes_only_matching_entries() {
+        let mut shelf = vec![
+            PathBuf::from("/tmp/1"),
+            PathBuf::from("/tmp/2"),
+            PathBuf::from("/tmp/3"),
+        ];
+        remove_shelf_paths(&mut shelf, &[PathBuf::from("/tmp/2")]);
+        assert_eq!(shelf, vec![PathBuf::from("/tmp/1"), PathBuf::from("/tmp/3")]);
     }
 }

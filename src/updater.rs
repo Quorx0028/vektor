@@ -12,9 +12,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const MANIFEST_URL: &str =
     "https://github.com/Quorx0028/vektor/releases/latest/download/manifest.json";
+const RELEASES_API_URL: &str =
+    "https://api.github.com/repos/Quorx0028/vektor/releases?per_page=10";
 const ALLOWED_URL_PREFIX: &str = "https://github.com/Quorx0028/vektor/releases/download/";
 const CHECK_INTERVAL_SECS: u64 = 6 * 3600;
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+const MAX_RELEASES_JSON_BYTES: usize = 512 * 1024;
 const MAX_ARCHIVE_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -110,7 +113,12 @@ impl UpdateManager {
         }
     }
 
-    pub fn maybe_schedule_startup_check(&self, mode: AutoUpdateMode, last_check_secs: u64) {
+    pub fn maybe_schedule_startup_check(
+        &self,
+        mode: AutoUpdateMode,
+        last_check_secs: u64,
+        include_dev: bool,
+    ) {
         if mode == AutoUpdateMode::Disabled {
             return;
         }
@@ -118,11 +126,11 @@ impl UpdateManager {
         if last_check_secs > 0 && now.saturating_sub(last_check_secs) < CHECK_INTERVAL_SECS {
             return;
         }
-        self.spawn_check(mode == AutoUpdateMode::Auto, true);
+        self.spawn_check(mode == AutoUpdateMode::Auto, true, include_dev);
     }
 
-    pub fn check_now(&self, auto_download: bool) {
-        self.spawn_check(auto_download, false);
+    pub fn check_now(&self, auto_download: bool, include_dev: bool) {
+        self.spawn_check(auto_download, false, include_dev);
     }
 
     pub fn download_available(&self) {
@@ -220,7 +228,7 @@ impl UpdateManager {
         res.map(|()| true)
     }
 
-    fn spawn_check(&self, auto_download: bool, initial_delay: bool) {
+    fn spawn_check(&self, auto_download: bool, initial_delay: bool, include_dev: bool) {
         {
             let Ok(mut guard) = self.shared.lock() else {
                 return;
@@ -240,7 +248,7 @@ impl UpdateManager {
             if initial_delay {
                 thread::sleep(Duration::from_secs(3));
             }
-            let manifest_res = fetch_manifest(MANIFEST_URL);
+            let manifest_res = fetch_manifest_for_channel(include_dev);
             let now = unix_now_secs();
             match manifest_res {
                 Err(err) => {
@@ -262,7 +270,7 @@ impl UpdateManager {
                         guard.checked_secs_to_persist = Some(now);
                     }
                     let clean_ver = manifest.version.trim_start_matches(['v', 'V']).to_string();
-                    if !is_newer_version(CURRENT_VERSION, &clean_ver) {
+                    if !is_newer_for_channel(CURRENT_VERSION, &clean_ver, include_dev) {
                         let _ = clear_staged(&updates_dir);
                         if let Ok(mut guard) = shared.lock() {
                             guard.in_flight = false;
@@ -408,14 +416,39 @@ pub fn parse_version(raw: &str) -> Option<(u64, u64, u64, u64)> {
     Some((major, minor, patch, extra))
 }
 
-pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
-    let (maj, min, pat, _) = parse_version(raw)?;
-    Some((maj, min, pat))
+fn prerelease_rank(suffix: &str) -> u64 {
+    let lower = suffix.trim().to_ascii_lowercase();
+    let band = if lower.starts_with("alpha") {
+        100_000
+    } else if lower.starts_with("beta") {
+        200_000
+    } else if lower.starts_with("dev") {
+        300_000
+    } else if lower.starts_with("rc") {
+        400_000
+    } else {
+        50_000
+    };
+    let tail_digits: String = lower
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let num = tail_digits.parse::<u64>().unwrap_or(0).min(99_999);
+    band + num
 }
 
-fn parse_comparable_current(raw: &str) -> Option<(u64, u64, u64, i64)> {
+type VersionKey = (u64, u64, u64, u8, u64);
+
+fn parse_version_key(raw: &str, allow_prerelease: bool) -> Option<VersionKey> {
     if let Some((maj, min, pat, rev)) = parse_version(raw) {
-        return Some((maj, min, pat, rev.min(i64::MAX as u64) as i64));
+        return Some((maj, min, pat, 2, rev));
+    }
+    if !allow_prerelease {
+        return None;
     }
     let trimmed = raw.trim().trim_start_matches(['v', 'V']);
     let without_meta = trimmed.split('+').next()?;
@@ -427,31 +460,45 @@ fn parse_comparable_current(raw: &str) -> Option<(u64, u64, u64, i64)> {
     if rev != 0 {
         return None;
     }
-    // Pre-release current builds (e.g. 0.2.9-dev) rank strictly below final 0.2.9.
-    Some((maj, min, pat, -1))
+    Some((maj, min, pat, 1, prerelease_rank(suffix)))
 }
 
-pub fn is_newer_version(current: &str, candidate: &str) -> bool {
-    match (parse_comparable_current(current), parse_version(candidate)) {
-        (Some(cur), Some((maj, min, pat, rev))) => {
-            (maj, min, pat, rev.min(i64::MAX as u64) as i64) > cur
-        }
+pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    let (maj, min, pat, _) = parse_version(raw)?;
+    Some((maj, min, pat))
+}
+
+pub fn is_newer_for_channel(current: &str, candidate: &str, allow_dev: bool) -> bool {
+    match (
+        parse_version_key(current, true),
+        parse_version_key(candidate, allow_dev),
+    ) {
+        (Some(cur), Some(cand)) => cand > cur,
         _ => false,
     }
 }
 
-pub fn validate_target(target: &UpdateTarget) -> Result<(), String> {
-    let lower = target.url.to_ascii_lowercase();
-    if !target.url.starts_with(ALLOWED_URL_PREFIX)
-        || target.url.chars().any(|c| c.is_control() || c.is_whitespace())
-        || target.url.contains(['?', '#', '\\'])
-        || target.url.contains("..")
+pub fn is_newer_version(current: &str, candidate: &str) -> bool {
+    is_newer_for_channel(current, candidate, false)
+}
+
+fn validate_download_url(url: &str, kind: &str) -> Result<(), String> {
+    let lower = url.to_ascii_lowercase();
+    if !url.starts_with(ALLOWED_URL_PREFIX)
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+        || url.contains(['?', '#', '\\'])
+        || url.contains("..")
         || lower.contains("%2e")
         || lower.contains("%2f")
         || lower.contains("%5c")
     {
-        return Err(String::from("Untrusted update download URL"));
+        return Err(format!("Untrusted update {kind} URL"));
     }
+    Ok(())
+}
+
+pub fn validate_target(target: &UpdateTarget) -> Result<(), String> {
+    validate_download_url(&target.url, "download")?;
     if target.sha256.len() != 64 || !target.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(String::from("Invalid update checksum in manifest"));
     }
@@ -481,7 +528,7 @@ fn load_valid_staged(updates_dir: &Path) -> Option<StagedUpdate> {
     let payload_meta = fs::symlink_metadata(&staged.payload_path).ok()?;
     if payload_meta.file_type().is_symlink()
         || !payload_canon.starts_with(&staged_root)
-        || !is_newer_version(CURRENT_VERSION, &staged.version)
+        || !is_newer_for_channel(CURRENT_VERSION, &staged.version, true)
         || !staged.payload_path.exists()
     {
         let _ = clear_staged(updates_dir);
@@ -497,6 +544,68 @@ fn clear_staged(updates_dir: &Path) -> std::io::Result<()> {
         fs::remove_dir_all(staged_dir)?;
     }
     Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+struct GhReleaseAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhReleaseEntry {
+    tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    assets: Vec<GhReleaseAsset>,
+}
+
+fn select_best_manifest_url_from_releases(
+    json_bytes: &[u8],
+    current_version: &str,
+    allow_dev: bool,
+) -> Option<String> {
+    let releases: Vec<GhReleaseEntry> = serde_json::from_slice(json_bytes).ok()?;
+    let mut best: Option<(VersionKey, String)> = None;
+
+    for rel in releases {
+        if rel.draft || (!allow_dev && rel.prerelease) {
+            continue;
+        }
+        if !is_newer_for_channel(current_version, &rel.tag_name, allow_dev) {
+            continue;
+        }
+        let Some(ver_key) = parse_version_key(&rel.tag_name, allow_dev) else {
+            continue;
+        };
+        let Some(asset) = rel.assets.iter().find(|a| a.name == "manifest.json") else {
+            continue;
+        };
+        if validate_download_url(&asset.browser_download_url, "manifest").is_err() {
+            continue;
+        }
+        let replace = best
+            .as_ref()
+            .is_none_or(|(best_key, _)| ver_key > *best_key);
+        if replace {
+            best = Some((ver_key, asset.browser_download_url.clone()));
+        }
+    }
+    best.map(|(_, url)| url)
+}
+
+fn fetch_manifest_for_channel(include_dev: bool) -> Result<UpdateManifest, String> {
+    if include_dev
+        && let Ok(bytes) = http_get_bytes(RELEASES_API_URL, MAX_RELEASES_JSON_BYTES)
+        && let Some(url) = select_best_manifest_url_from_releases(&bytes, CURRENT_VERSION, true)
+        && let Ok(manifest) = fetch_manifest(&url)
+    {
+        return Ok(manifest);
+    }
+    fetch_manifest(MANIFEST_URL)
 }
 
 fn fetch_manifest(url: &str) -> Result<UpdateManifest, String> {
@@ -780,6 +889,7 @@ fn install_staged_payload(
     let mut new_name = file_name.to_os_string();
     new_name.push(".new");
     let sibling_new = parent.join(new_name);
+    let _ = fs::remove_file(&sibling_new);
 
     fs::copy(&staged.payload_path, &sibling_new)
         .map_err(|e| format!("Failed to stage executable in {}: {e}", parent.display()))?;
@@ -1263,8 +1373,11 @@ fn split_https_url(url: &str) -> Result<(&str, u16, &str), String> {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
-    if authority.is_empty() {
-        return Err(String::from("Missing URL host"));
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.chars().any(char::is_whitespace)
+    {
+        return Err(String::from("Invalid URL host"));
     }
     if let Some((host, port_str)) = authority.rsplit_once(':')
         && !host.is_empty()
@@ -1340,9 +1453,6 @@ pub(crate) fn extract_tar_gz_entry(
         if is_regular && normalized == target_filename && !name.contains("..") && !name.contains('\0') {
             if size > max_entry_bytes {
                 return Err(String::from("Update binary exceeds size limit"));
-            }
-            if fs::symlink_metadata(dest).is_ok_and(|m| m.file_type().is_symlink()) {
-                return Err(String::from("Refusing to write update binary through symlink"));
             }
             if fs::symlink_metadata(dest).is_ok_and(|m| m.file_type().is_symlink()) {
                 return Err(String::from("Refusing to write update binary through symlink"));
@@ -2012,6 +2122,44 @@ mod tests {
         assert!(is_newer_version("0.2.6", "v0.2.10"));
         assert!(is_newer_version("0.2.6", "0.2.6-1"));
         assert!(is_newer_version("0.2.6-1", "0.2.6-2"));
+
+        // Dev / pre-release channel comparisons
+        assert!(!is_newer_for_channel("0.2.8", "0.2.9-dev", false));
+        assert!(is_newer_for_channel("0.2.8", "0.2.9-dev", true));
+        assert!(is_newer_for_channel("0.2.9-dev", "0.2.9-dev2", true));
+        assert!(is_newer_for_channel("0.2.9-dev", "0.2.9", true));
+        assert!(!is_newer_for_channel("0.2.9", "0.2.9-dev", true));
+
+        let api_sample = br#"[
+          {
+            "tag_name": "v0.2.9-dev",
+            "draft": false,
+            "prerelease": true,
+            "assets": [
+              {"name": "manifest.json", "browser_download_url": "https://github.com/Quorx0028/vektor/releases/download/v0.2.9-dev/manifest.json"}
+            ]
+          },
+          {
+            "tag_name": "v0.2.8",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+              {"name": "manifest.json", "browser_download_url": "https://github.com/Quorx0028/vektor/releases/download/v0.2.8/manifest.json"}
+            ]
+          }
+        ]"#;
+        assert_eq!(
+            select_best_manifest_url_from_releases(api_sample, "0.2.7", false).as_deref(),
+            Some("https://github.com/Quorx0028/vektor/releases/download/v0.2.8/manifest.json")
+        );
+        assert_eq!(
+            select_best_manifest_url_from_releases(api_sample, "0.2.8", false),
+            None
+        );
+        assert_eq!(
+            select_best_manifest_url_from_releases(api_sample, "0.2.8", true).as_deref(),
+            Some("https://github.com/Quorx0028/vektor/releases/download/v0.2.9-dev/manifest.json")
+        );
     }
 
     #[test]
@@ -2188,5 +2336,79 @@ mod tests {
         assert!(split_https_url("https://").is_err());
         assert!(split_https_url("https://host:99999/path").is_err());
         assert_eq!(split_https_url("https://example.com").unwrap(), ("example.com", 443, "/"));
+    }
+
+    #[test]
+    fn channel_aware_version_comparison_gates_dev_builds() {
+        assert!(!is_newer_for_channel("0.2.8", "0.2.9-dev", false));
+        assert!(is_newer_for_channel("0.2.8", "0.2.9-dev", true));
+        assert!(is_newer_for_channel("0.2.9-dev", "0.2.9", false));
+        assert!(!is_newer_for_channel("0.2.9", "0.2.9-dev", true));
+    }
+
+    #[test]
+    fn prerelease_rank_orders_dev_alpha_beta_rc_before_stable() {
+        let alpha = parse_version_key("0.3.0-alpha.1", true).unwrap();
+        let beta = parse_version_key("0.3.0-beta.2", true).unwrap();
+        let dev = parse_version_key("0.3.0-dev", true).unwrap();
+        let rc = parse_version_key("0.3.0-rc.1", true).unwrap();
+        let stable = parse_version_key("0.3.0", true).unwrap();
+        assert!(alpha < beta);
+        assert!(beta < dev);
+        assert!(dev < rc);
+        assert!(rc < stable);
+        assert!(parse_version_key("0.3.0-rc.1", false).is_none());
+    }
+
+    #[test]
+    fn validate_target_rejects_untrusted_urls_and_bad_sha256() {
+        let bad_scheme = UpdateTarget {
+            url: format!("{ALLOWED_URL_PREFIX}v1/app.zip").replace("https://", "http://"),
+            sha256: "a".repeat(64),
+            size: 100,
+        };
+        assert!(validate_target(&bad_scheme).is_err());
+
+        let bad_hash = UpdateTarget {
+            url: format!("{ALLOWED_URL_PREFIX}v1/app.zip"),
+            sha256: String::from("not_a_sha256"),
+            size: 100,
+        };
+        assert!(validate_target(&bad_hash).is_err());
+
+        let ok = UpdateTarget {
+            url: format!("{ALLOWED_URL_PREFIX}v1/app.zip"),
+            sha256: "0123456789abcdef".repeat(4),
+            size: 100,
+        };
+        assert!(validate_target(&ok).is_ok());
+    }
+
+    #[test]
+    fn sha256_bytes_hex_matches_known_nist_vectors() {
+        assert_eq!(
+            sha256_bytes_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_bytes_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn parse_tar_octal_rejects_non_octal_and_parses_padded_digits() {
+        assert_eq!(parse_tar_octal(b"0000644\0").unwrap(), 0o644);
+        assert!(parse_tar_octal(b"0089").is_err());
+        assert_eq!(parse_tar_octal(b"   \0").unwrap(), 0);
+    }
+
+    #[test]
+    fn split_https_url_handles_custom_port_query_and_rejects_userinfo() {
+        assert!(split_https_url("https://user@example.com/a").is_err());
+        assert_eq!(
+            split_https_url("https://api.github.com:8443/repos/a?x=1").unwrap(),
+            ("api.github.com", 8443, "/repos/a?x=1")
+        );
     }
 }

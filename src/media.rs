@@ -152,7 +152,10 @@ impl MediaController {
     }
 
     pub fn seek(&mut self, secs: f64) {
-        let clamped = if self.status.duration_secs > 0.0 {
+        if !secs.is_finite() {
+            return;
+        }
+        let clamped = if self.status.duration_secs > 0.0 && self.status.duration_secs.is_finite() {
             secs.clamp(0.0, self.status.duration_secs)
         } else {
             secs.max(0.0)
@@ -211,8 +214,9 @@ fn merge_natural_size(
 ) -> Option<(u32, u32)> {
     frame
         .map(|f| (f.width, f.height))
-        .or(polled)
-        .or(prev)
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .or_else(|| polled.filter(|&(w, h)| w > 0 && h > 0))
+        .or_else(|| prev.filter(|&(w, h)| w > 0 && h > 0))
 }
 
 impl Drop for MediaController {
@@ -414,14 +418,16 @@ mod platform {
 
                 let cur_cm: CMTime = msg_send![&*self.player, currentTime];
                 let cur_secs = if (cur_cm.flags & 0x1D) == 1 {
-                    CMTimeGetSeconds(cur_cm).max(0.0)
+                    let s = CMTimeGetSeconds(cur_cm);
+                    if s.is_finite() { s.max(0.0) } else { 0.0 }
                 } else {
                     0.0
                 };
 
                 let dur_cm: CMTime = msg_send![&*self.item, duration];
                 let dur_secs = if (dur_cm.flags & 0x1D) == 1 {
-                    CMTimeGetSeconds(dur_cm).max(0.0)
+                    let s = CMTimeGetSeconds(dur_cm);
+                    if s.is_finite() { s.max(0.0) } else { 0.0 }
                 } else {
                     0.0
                 };
@@ -900,14 +906,17 @@ mod platform {
     impl PlatformMedia {
         pub fn open(path: &Path, _is_video: bool, volume: f32, muted: bool) -> Option<Self> {
             static SEQ: AtomicU64 = AtomicU64::new(1);
-            let run_dir = crate::settings::app_data_dir().join("run");
-            let sock_base = if crate::settings::ensure_private_dir(&run_dir).is_ok() {
-                run_dir
-            } else {
-                std::env::temp_dir()
-            };
+            // Prefer $XDG_RUNTIME_DIR (shorter path within Unix 107-byte sun_path limit and user-private).
+            let sock_base = dirs::runtime_dir()
+                .map(|r| r.join("vektor"))
+                .filter(|d| crate::settings::ensure_private_dir(d).is_ok())
+                .unwrap_or_else(|| {
+                    let run_dir = crate::settings::app_data_dir().join("run");
+                    let _ = crate::settings::ensure_private_dir(&run_dir);
+                    run_dir
+                });
             let sock_path = sock_base.join(format!(
-                "vektor_mpv_{}_{}.sock",
+                "v_mpv_{}_{}.sock",
                 std::process::id(),
                 SEQ.fetch_add(1, Ordering::Relaxed)
             ));
@@ -950,13 +959,14 @@ mod platform {
         }
 
         fn send_ipc(&self, json_line: &str) -> Option<String> {
+            use std::io::Read;
             let mut stream = UnixStream::connect(&self.sock_path).ok()?;
             let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(25)));
             let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(25)));
             stream.write_all(json_line.as_bytes()).ok()?;
             stream.write_all(b"\n").ok()?;
             let mut line = String::new();
-            let mut reader = BufReader::new(stream);
+            let mut reader = BufReader::new(stream.take(16 * 1024));
             reader.read_line(&mut line).ok()?;
             Some(line)
         }
@@ -1034,9 +1044,10 @@ mod platform {
         let idx = json.find(key)? + key.len();
         let rest = json[idx..].trim_start();
         let end = rest
-            .find(|c: char| !c.is_ascii_digit() && c != '.' && c != '-')
+            .find(|c: char| !c.is_ascii_digit() && !matches!(c, '.' | '-' | '+' | 'e' | 'E'))
             .unwrap_or(rest.len());
-        rest[..end].parse::<f64>().ok()
+        let val = rest[..end].parse::<f64>().ok()?;
+        if val.is_finite() { Some(val) } else { None }
     }
 }
 
@@ -1077,5 +1088,70 @@ mod tests {
             }
         }
         assert!(ctrl.unready_polls >= 150);
+    }
+
+    #[test]
+    fn media_seek_ignores_nan_and_infinity_and_clamps_negative() {
+        let mut ctrl = MediaController::new();
+        ctrl.status.duration_secs = 60.0;
+        ctrl.seek(25.0);
+        assert_eq!(ctrl.status.position_secs, 25.0);
+
+        ctrl.seek(f64::NAN);
+        assert_eq!(ctrl.status.position_secs, 25.0);
+        ctrl.seek(f64::INFINITY);
+        assert_eq!(ctrl.status.position_secs, 25.0);
+
+        ctrl.seek(-10.0);
+        assert_eq!(ctrl.status.position_secs, 0.0);
+        ctrl.seek(999.0);
+        assert_eq!(ctrl.status.position_secs, 60.0);
+    }
+
+    #[test]
+    fn format_duration_handles_hours_negative_and_nan() {
+        assert_eq!(format_duration(f64::NAN), "0:00");
+        assert_eq!(format_duration(-3.0), "0:00");
+        assert_eq!(format_duration(65.0), "1:05");
+        assert_eq!(format_duration(3661.0), "1:01:01");
+    }
+
+    #[test]
+    fn media_ext_classification_covers_audio_and_video() {
+        assert!(is_audio_ext("flac"));
+        assert!(is_audio_ext("opus"));
+        assert!(!is_audio_ext("mkv"));
+        assert!(is_video_ext("mkv"));
+        assert!(is_video_ext("webm"));
+        assert!(!is_video_ext("wav"));
+    }
+
+    #[test]
+    fn volume_and_mute_state_clamp_properly() {
+        let mut ctrl = MediaController::new();
+        ctrl.set_volume(2.5);
+        assert_eq!(ctrl.volume(), 1.0);
+        ctrl.toggle_mute();
+        assert!(ctrl.muted());
+        // Raising volume unmutes automatically
+        ctrl.set_volume(0.3);
+        assert!(!ctrl.muted());
+        assert_eq!(ctrl.volume(), 0.3);
+    }
+
+    #[test]
+    fn merge_natural_size_ignores_zero_dimensions() {
+        assert_eq!(
+            merge_natural_size(Some((0, 0)), Some((1920, 1080)), None),
+            Some((1920, 1080))
+        );
+        assert_eq!(
+            merge_natural_size(Some((640, 480)), Some((0, 0)), None),
+            Some((640, 480))
+        );
+        assert_eq!(
+            merge_natural_size(Some((640, 480)), Some((1280, 720)), None),
+            Some((1280, 720))
+        );
     }
 }

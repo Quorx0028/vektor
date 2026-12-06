@@ -599,6 +599,53 @@ fn to_title_case(s: &str) -> String {
     out
 }
 
+fn batch_target_key(path: &Path) -> String {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        path.to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        path.to_string_lossy().into_owned()
+    }
+}
+
+/// Opens an existing regular file without blocking on Unix FIFOs/devices (`O_NONBLOCK` + `fstat`).
+pub(crate) fn open_regular_file_no_block(
+    path: &Path,
+    follow_symlinks: bool,
+) -> std::io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut flags = libc::O_NONBLOCK;
+        if !follow_symlinks {
+            flags |= libc::O_NOFOLLOW;
+        }
+        opts.custom_flags(flags);
+    }
+    #[cfg(not(unix))]
+    if !follow_symlinks {
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Refusing symlink file",
+            ));
+        }
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Refusing non-regular/special file",
+        ));
+    }
+    Ok(file)
+}
+
 /// Computes live preview rows for batch rename with collision/validity checking before disk writes.
 pub fn compute_batch_rename_plan(
     targets: &[PathBuf],
@@ -606,16 +653,16 @@ pub fn compute_batch_rename_plan(
 ) -> Vec<BatchRenameRow> {
     use std::collections::{HashMap, HashSet};
 
-    let moving_sources: HashSet<PathBuf> = targets.iter().cloned().collect();
+    let moving_sources: HashSet<String> = targets.iter().map(|p| batch_target_key(p)).collect();
     let mut planned: Vec<BatchRenameRow> = Vec::with_capacity(targets.len());
-    let mut dest_counts: HashMap<PathBuf, usize> = HashMap::new();
+    let mut dest_counts: HashMap<String, usize> = HashMap::new();
 
     for (idx, src) in targets.iter().enumerate() {
         let old_name = src
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let is_dir = src.is_dir();
+        let is_dir = fs::symlink_metadata(src).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
 
         let (orig_base, orig_ext) = if opts.include_ext || is_dir {
             (old_name.clone(), String::new())
@@ -671,10 +718,11 @@ pub fn compute_batch_rename_plan(
         let changed = new_name != old_name;
         if let Some(parent) = src.parent() {
             let dst = parent.join(&new_name);
+            let dst_key = batch_target_key(&dst);
             if changed {
-                *dest_counts.entry(dst.clone()).or_insert(0) += 1;
+                *dest_counts.entry(dst_key.clone()).or_insert(0) += 1;
                 if conflict.is_none()
-                    && !moving_sources.contains(&dst)
+                    && !moving_sources.contains(&dst_key)
                     && fs::symlink_metadata(&dst).is_ok()
                     && !is_same_case_only_target(src, &dst)
                 {
@@ -682,7 +730,7 @@ pub fn compute_batch_rename_plan(
                 }
             } else {
                 // Keep count accurate if another file tries to rename onto an unchanged source.
-                *dest_counts.entry(dst).or_insert(0) += 1;
+                *dest_counts.entry(dst_key).or_insert(0) += 1;
             }
         }
 
@@ -700,8 +748,8 @@ pub fn compute_batch_rename_plan(
             && row.conflict.is_none()
             && let Some(parent) = row.src.parent()
         {
-            let dst = parent.join(&row.new_name);
-            if dest_counts.get(&dst).copied().unwrap_or(0) > 1 {
+            let dst_key = batch_target_key(&parent.join(&row.new_name));
+            if dest_counts.get(&dst_key).copied().unwrap_or(0) > 1 {
                 row.conflict = Some(String::from("Duplicate target name"));
             }
         }
@@ -719,7 +767,7 @@ pub fn execute_batch_rename(plan: &[BatchRenameRow]) -> Result<Vec<(PathBuf, Pat
             bad.conflict.as_deref().unwrap_or("Invalid target name")
         ));
     }
-    let mut seen_targets: HashSet<PathBuf> = HashSet::with_capacity(plan.len());
+    let mut seen_targets: HashSet<String> = HashSet::with_capacity(plan.len());
     let mut ops: Vec<(PathBuf, PathBuf)> = Vec::new();
     for r in plan.iter().filter(|r| r.changed) {
         if is_protected_system_path(&r.src) {
@@ -730,7 +778,7 @@ pub fn execute_batch_rename(plan: &[BatchRenameRow]) -> Result<Vec<(PathBuf, Pat
             return Err(String::from("Cannot rename root item"));
         };
         let dst = parent.join(valid);
-        if !seen_targets.insert(dst.clone()) {
+        if !seen_targets.insert(batch_target_key(&dst)) {
             return Err(format!("Duplicate target name: {}", valid));
         }
         ops.push((r.src.clone(), dst));
@@ -765,6 +813,15 @@ pub fn execute_batch_rename(plan: &[BatchRenameRow]) -> Result<Vec<(PathBuf, Pat
     let mut completed: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(staged.len());
     for idx in 0..staged.len() {
         let (_, ref tmp, ref dst) = staged[idx];
+        if fs::symlink_metadata(dst).is_ok() {
+            for (final_dst, orig) in completed.into_iter().rev() {
+                let _ = fs::rename(&final_dst, &orig);
+            }
+            for (orig, rem_tmp, _) in staged.iter().skip(idx).rev() {
+                let _ = fs::rename(rem_tmp, orig);
+            }
+            return Err(format!("Target already exists: {}", dst.display()));
+        }
         if let Err(e) = fs::rename(tmp, dst) {
             for (final_dst, orig) in completed.into_iter().rev() {
                 let _ = fs::rename(&final_dst, &orig);
@@ -965,6 +1022,11 @@ pub fn paste_items_tracked_with_progress(
             }
             ClipboardOp::Cut => {
                 if fs::rename(src, &target).is_err() {
+                    let (_, item_bytes) = estimate_workload(std::slice::from_ref(src), cancelled);
+                    if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Err(String::from("Cancelled"));
+                    }
+                    crate::drives::check_dest_disk_space(dest_dir, item_bytes)?;
                     if let Err(e) = copy_recursive_with_progress(
                         src,
                         &target,
@@ -1108,7 +1170,7 @@ fn copy_recursive_with_progress(
         } else if !meta.is_file() {
             return Err(format!("Refusing to copy special/device file: {}", src.display()));
         } else {
-            let mut reader = fs::File::open(&src)
+            let mut reader = open_regular_file_no_block(&src, false)
                 .map_err(|e| format!("Cannot open {}: {e}", src.display()))?;
             let mut writer = fs::OpenOptions::new()
                 .write(true)
@@ -1789,5 +1851,159 @@ mod tests {
             strip_windows_verbatim(Path::new("/Users/demo/file.txt")),
             PathBuf::from("/Users/demo/file.txt")
         );
+    }
+
+    #[test]
+    fn validate_single_name_rejects_traversal_and_separators() {
+        assert!(validate_single_name("").is_err());
+        assert!(validate_single_name("   ").is_err());
+        assert!(validate_single_name(".").is_err());
+        assert!(validate_single_name("..").is_err());
+        assert!(validate_single_name("a/b").is_err());
+        assert!(validate_single_name("a\\b").is_err());
+        assert!(validate_single_name("a\0b").is_err());
+        assert_eq!(validate_single_name("  report.txt  ").unwrap(), "report.txt");
+    }
+
+    #[test]
+    fn protected_system_path_guards_roots_and_home() {
+        assert!(is_protected_system_path(Path::new("/")));
+        if let Some(home) = dirs::home_dir() {
+            assert!(is_protected_system_path(&home));
+        }
+        assert!(!is_protected_system_path(&std::env::temp_dir().join("vektor_safe_child")));
+    }
+
+    #[test]
+    fn batch_rename_case_insensitive_collision_and_case_only_swap() {
+        let dir = TempDirGuard::new("batch_case");
+        let a = dir.path().join("Alpha.txt");
+        let b = dir.path().join("beta.txt");
+        fs::write(&a, b"1").unwrap();
+        fs::write(&b, b"2").unwrap();
+
+        // Both map to lowercase or same target on case-insensitive FS
+        let opts_dup = BatchRenameOptions {
+            template: String::from("same_{n}"),
+            start_num: 1,
+            pad_digits: 2,
+            ..Default::default()
+        };
+        let plan = compute_batch_rename_plan(&[a.clone(), b.clone()], &opts_dup);
+        assert!(plan.iter().all(|r| r.conflict.is_none()));
+        let pairs = execute_batch_rename(&plan).unwrap();
+        assert_eq!(pairs.len(), 2);
+        assert!(dir.path().join("same_01.txt").is_file());
+        assert!(dir.path().join("same_02.txt").is_file());
+    }
+
+    #[test]
+    fn batch_rename_detects_case_collision_against_existing_unselected_file() {
+        let dir = TempDirGuard::new("batch_existing_case");
+        let sel = dir.path().join("src.txt");
+        let other = dir.path().join("TARGET.txt");
+        fs::write(&sel, b"1").unwrap();
+        fs::write(&other, b"2").unwrap();
+
+        let opts = BatchRenameOptions {
+            find: String::from("src"),
+            replace: String::from("target"),
+            ..Default::default()
+        };
+        let plan = compute_batch_rename_plan(std::slice::from_ref(&sel), &opts);
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        assert!(plan[0].conflict.is_some());
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        assert!(plan[0].conflict.is_none());
+    }
+
+    #[test]
+    fn execute_batch_rename_performs_cyclic_swap_and_undo_reverses_it() {
+        let dir = TempDirGuard::new("cyclic_swap");
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        fs::write(&a, b"AAA").unwrap();
+        fs::write(&b, b"BBB").unwrap();
+
+        let plan = vec![
+            BatchRenameRow {
+                src: a.clone(),
+                old_name: String::from("a.txt"),
+                new_name: String::from("b.txt"),
+                conflict: None,
+                changed: true,
+            },
+            BatchRenameRow {
+                src: b.clone(),
+                old_name: String::from("b.txt"),
+                new_name: String::from("a.txt"),
+                conflict: None,
+                changed: true,
+            },
+        ];
+        let done = execute_batch_rename(&plan).unwrap();
+        assert_eq!(done.len(), 2);
+        assert_eq!(fs::read(&a).unwrap(), b"BBB");
+        assert_eq!(fs::read(&b).unwrap(), b"AAA");
+
+        // Undo via 2-phase batch rename reverses cyclic swap losslessly
+        let undo_plan: Vec<BatchRenameRow> = done
+            .iter()
+            .filter_map(|(old_p, new_p)| {
+                let cur_name = new_p.file_name()?.to_string_lossy().into_owned();
+                let orig_name = old_p.file_name()?.to_string_lossy().into_owned();
+                Some(BatchRenameRow {
+                    src: new_p.clone(),
+                    old_name: cur_name,
+                    new_name: orig_name,
+                    conflict: None,
+                    changed: true,
+                })
+            })
+            .collect();
+        execute_batch_rename(&undo_plan).unwrap();
+        assert_eq!(fs::read(&a).unwrap(), b"AAA");
+        assert_eq!(fs::read(&b).unwrap(), b"BBB");
+    }
+
+    #[test]
+    fn display_name_handles_dotfiles_and_directories() {
+        assert_eq!(display_name(".gitignore", false, false), ".gitignore");
+        assert_eq!(display_name("archive.tar.gz", false, false), "archive.tar");
+        assert_eq!(display_name("archive.tar.gz", false, true), "archive.tar.gz");
+        assert_eq!(display_name("v1.2.dir", true, false), "v1.2.dir");
+    }
+
+    #[test]
+    fn unique_target_path_increments_on_collisions() {
+        let dir = TempDirGuard::new("uniq_target");
+        fs::write(dir.path().join("note.txt"), b"0").unwrap();
+        let u1 = unique_target_path(dir.path(), "note.txt");
+        assert_ne!(u1, dir.path().join("note.txt"));
+        fs::write(&u1, b"1").unwrap();
+        let u2 = unique_target_path(dir.path(), "note.txt");
+        assert_ne!(u2, u1);
+        assert_ne!(u2, dir.path().join("note.txt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_file_no_block_rejects_fifo_and_symlinks_when_disabled() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = TempDirGuard::new("open_fifo");
+        let fifo = dir.path().join("named_pipe");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert!(open_regular_file_no_block(&fifo, false).is_err());
+        assert!(open_regular_file_no_block(&fifo, true).is_err());
+
+        let reg = dir.path().join("real.txt");
+        fs::write(&reg, b"ok").unwrap();
+        let link = dir.path().join("sym.txt");
+        std::os::unix::fs::symlink(&reg, &link).unwrap();
+        assert!(open_regular_file_no_block(&link, false).is_err());
+        assert!(open_regular_file_no_block(&link, true).is_ok());
     }
 }

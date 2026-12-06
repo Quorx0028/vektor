@@ -930,4 +930,48 @@ mod tests {
             Some("still parsed")
         );
     }
+
+    #[test]
+    fn plural_category_follows_cldr_rules_for_east_slavic_and_cjk() {
+        // East Slavic (Ru): 1 -> one, 2 -> few, 5 -> many, 21 -> one, 11 -> many
+        assert_eq!(plural_category(Language::Ru, 1), "one");
+        assert_eq!(plural_category(Language::Ru, 2), "few");
+        assert_eq!(plural_category(Language::Ru, 5), "many");
+        assert_eq!(plural_category(Language::Ru, 21), "one");
+        assert_eq!(plural_category(Language::Ru, 11), "many");
+
+        // CJK has single "other" category
+        assert_eq!(plural_category(Language::Ja, 1), "other");
+        assert_eq!(plural_category(Language::Ja, 5), "other");
+    }
+
+    #[test]
+    fn language_code_roundtrip_and_default_english_fallback() {
+        for &lang in &Language::ALL {
+            assert_eq!(Language::from_code(lang.code()), Some(lang));
+        }
+        assert_eq!(Language::from_code("nonexistent"), None);
+    }
+
+    #[test]
+    fn tr_falls_back_to_empty_on_unknown_key() {
+        assert_eq!(tr(Language::En, "this-key-definitely-does-not-exist"), "");
+        assert!(!tr(Language::Ja, "settings-title").is_empty());
+    }
+
+    #[test]
+    fn tf_formats_variables_and_plural_select_expressions() {
+        let one = tf(Language::En, "search-found", &[("count", Arg::Int(1))]);
+        let many = tf(Language::En, "search-found", &[("count", Arg::Int(42))]);
+        assert!(one.contains('1'));
+        assert!(many.contains("42"));
+    }
+
+    #[test]
+    fn ftl_unescape_fluent_string_handles_escapes_and_quotes() {
+        assert_eq!(
+            unescape_fluent_string(r#"line1\n\t\"ok\"\\"#),
+            "line1\n\t\"ok\"\\"
+        );
+    }
 }

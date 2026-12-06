@@ -4,7 +4,7 @@ use crate::docs::{
 use crate::fs_ops::{self, classify_kind, system_time_to_secs};
 use crate::media::{self, MediaController};
 use crate::pdf::{self, PdfBookController, PdfBookData};
-use std::fs::{self, File};
+use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -254,19 +254,17 @@ impl PreviewManager {
                         rgba,
                         ..
                     } => {
-                        let color_img = egui::ColorImage::from_rgba_unmultiplied(
-                            [*width as usize, *height as usize],
-                            rgba,
-                        );
-                        self.texture = Some(ctx.load_texture(
-                            format!("preview_{}", pending.generation),
-                            color_img,
-                            egui::TextureOptions::LINEAR,
-                        ));
+                        if let Some(color_img) = rgba_to_color_image(*width, *height, rgba) {
+                            self.texture = Some(ctx.load_texture(
+                                format!("preview_{}", pending.generation),
+                                color_img,
+                                egui::TextureOptions::LINEAR,
+                            ));
+                        }
                     }
                     PreviewData::Document(doc) => {
                         if let Some(ref thumb) = doc.thumb {
-                            self.texture = Some(upload_thumb(ctx, pending.generation, thumb));
+                            self.texture = upload_thumb(ctx, pending.generation, thumb);
                         }
                     }
                     PreviewData::Pdf(book) => {
@@ -274,7 +272,7 @@ impl PreviewManager {
                     }
                     PreviewData::Spreadsheet(sheet) => {
                         if let Some(ref thumb) = sheet.thumb {
-                            self.texture = Some(upload_thumb(ctx, pending.generation, thumb));
+                            self.texture = upload_thumb(ctx, pending.generation, thumb);
                         }
                     }
                     PreviewData::Audio { .. } => {
@@ -282,7 +280,7 @@ impl PreviewManager {
                     }
                     PreviewData::Video { poster, .. } => {
                         if let Some(thumb) = poster {
-                            self.texture = Some(upload_thumb(ctx, pending.generation, thumb));
+                            self.texture = upload_thumb(ctx, pending.generation, thumb);
                         }
                         self.media.open_paused(&pending.path, true);
                     }
@@ -297,11 +295,9 @@ impl PreviewManager {
 
         if self.open && self.media.loaded_path().is_some() {
             let (media_active, frame_opt) = self.media.poll();
-            if let Some(frame) = frame_opt {
-                let img = egui::ColorImage::from_rgba_unmultiplied(
-                    [frame.width as usize, frame.height as usize],
-                    &frame.rgba,
-                );
+            if let Some(frame) = frame_opt
+                && let Some(img) = rgba_to_color_image(frame.width, frame.height, &frame.rgba)
+            {
                 if let Some(ref mut tex) = self.media_texture {
                     tex.set(img, egui::TextureOptions::LINEAR);
                 } else {
@@ -322,16 +318,31 @@ impl PreviewManager {
     }
 }
 
-fn upload_thumb(ctx: &egui::Context, gen_id: u64, thumb: &DecodedThumb) -> egui::TextureHandle {
-    let color_img = egui::ColorImage::from_rgba_unmultiplied(
-        [thumb.width as usize, thumb.height as usize],
-        &thumb.rgba,
-    );
-    ctx.load_texture(
+pub(crate) fn rgba_to_color_image(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Option<egui::ColorImage> {
+    let w = usize::try_from(width).ok()?;
+    let h = usize::try_from(height).ok()?;
+    let expected = w.checked_mul(h)?.checked_mul(4)?;
+    if w == 0 || h == 0 || rgba.len() != expected {
+        return None;
+    }
+    Some(egui::ColorImage::from_rgba_unmultiplied([w, h], rgba))
+}
+
+fn upload_thumb(
+    ctx: &egui::Context,
+    gen_id: u64,
+    thumb: &DecodedThumb,
+) -> Option<egui::TextureHandle> {
+    let color_img = rgba_to_color_image(thumb.width, thumb.height, &thumb.rgba)?;
+    Some(ctx.load_texture(
         format!("preview_thumb_{gen_id}"),
         color_img,
         egui::TextureOptions::LINEAR,
-    )
+    ))
 }
 
 pub fn load_preview(path: &Path, cancel: &AtomicBool) -> PreviewOutcome {
@@ -578,7 +589,7 @@ fn read_binary_head(path: &Path, total_bytes: u64, cancel: &AtomicBool) -> Vec<u
     if total_bytes == 0 || cancel.load(Ordering::Relaxed) {
         return Vec::new();
     }
-    let Ok(f) = File::open(path) else {
+    let Ok(f) = crate::fs_ops::open_regular_file_no_block(path, true) else {
         return Vec::new();
     };
     let cap = (total_bytes as usize).min(MAX_HEX_PREVIEW_BYTES);
@@ -597,7 +608,8 @@ fn read_text_head(
     total_bytes: u64,
     cancel: &AtomicBool,
 ) -> Result<Option<PreviewData>, String> {
-    let f = File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    let f = crate::fs_ops::open_regular_file_no_block(path, true)
+        .map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
     let mut buf = Vec::with_capacity((total_bytes as usize).min(MAX_TEXT_PREVIEW_BYTES));
     let mut limited = f.take(MAX_TEXT_PREVIEW_BYTES as u64);
     limited
@@ -815,5 +827,153 @@ mod tests {
         assert!(is_likely_text_ext("rs", "lib.rs"));
         assert!(is_likely_text_ext("", "Dockerfile"));
         assert!(!is_likely_text_ext("exe", "prog.exe"));
+    }
+
+    #[test]
+    fn rgba_to_color_image_validates_dimensions_and_overflow() {
+        assert!(rgba_to_color_image(0, 4, &[]).is_none());
+        assert!(rgba_to_color_image(4, 0, &[]).is_none());
+        assert!(rgba_to_color_image(u32::MAX, u32::MAX, &[]).is_none());
+        assert!(rgba_to_color_image(2, 2, &[0u8; 15]).is_none());
+
+        let img = rgba_to_color_image(2, 1, &[255, 0, 0, 255, 0, 255, 0, 255]).unwrap();
+        assert_eq!([img.width(), img.height()], [2, 1]);
+    }
+
+    #[test]
+    fn preview_utf8_bom_and_line_count_are_handled() {
+        let dir = TempDirGuard::new("bom");
+        let f = dir.path().join("bom.txt");
+        let mut raw = vec![0xEF, 0xBB, 0xBF];
+        raw.extend_from_slice(b"line1\nline2\n");
+        fs::write(&f, &raw).unwrap();
+        let cancel = AtomicBool::new(false);
+        match load_preview(&f, &cancel).data {
+            PreviewData::Text {
+                text,
+                truncated,
+                encoding,
+                line_count,
+                ..
+            } => {
+                assert!(!truncated);
+                assert_eq!(encoding, "UTF-8 BOM");
+                assert_eq!(text, "line1\nline2\n");
+                assert_eq!(line_count, 2);
+            }
+            other => panic!("Expected Text preview, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn preview_lossy_utf8_for_text_ext_and_binary_for_nul() {
+        let dir = TempDirGuard::new("lossy_bin");
+        let cancel = AtomicBool::new(false);
+
+        let txt = dir.path().join("latin.log");
+        fs::write(&txt, b"hello \xff\xfe world").unwrap();
+        match load_preview(&txt, &cancel).data {
+            PreviewData::Text { encoding, text, .. } => {
+                assert_eq!(encoding, "UTF-8 (lossy)");
+                assert!(text.contains('\u{FFFD}'));
+            }
+            other => panic!("Expected UTF-8 (lossy) preview, got {other:?}"),
+        }
+
+        let bin = dir.path().join("blob.bin");
+        fs::write(&bin, b"ELF\x00\x01\x02\x03").unwrap();
+        match load_preview(&bin, &cancel).data {
+            PreviewData::Binary {
+                size_bytes,
+                head_bytes,
+                ..
+            } => {
+                assert_eq!(size_bytes, 7);
+                assert_eq!(head_bytes, b"ELF\x00\x01\x02\x03");
+            }
+            other => panic!("Expected Binary preview, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn preview_directory_and_missing_file_outcomes() {
+        let dir = TempDirGuard::new("dir_missing");
+        fs::write(dir.path().join("a.txt"), b"12345").unwrap();
+        fs::create_dir_all(dir.path().join("sub")).unwrap();
+        fs::write(dir.path().join("sub").join("b.txt"), b"678").unwrap();
+        let cancel = AtomicBool::new(false);
+
+        match load_preview(dir.path(), &cancel).data {
+            PreviewData::Directory {
+                direct_items,
+                size_bytes,
+                capped,
+            } => {
+                assert_eq!(direct_items, 2);
+                assert_eq!(size_bytes, 8);
+                assert!(!capped);
+            }
+            other => panic!("Expected Directory preview, got {other:?}"),
+        }
+
+        match load_preview(&dir.path().join("does_not_exist"), &cancel).data {
+            PreviewData::Error(_) => {}
+            other => panic!("Expected Error preview, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn preview_cancelled_stops_early_without_panic() {
+        let dir = TempDirGuard::new("cancel");
+        let f = dir.path().join("note.txt");
+        fs::write(&f, b"hello").unwrap();
+        let cancel = AtomicBool::new(true);
+        let outcome = load_preview(&f, &cancel);
+        assert_eq!(outcome.meta.path, f);
+    }
+
+    #[test]
+    fn preview_manager_clear_resets_state() {
+        let mut mgr = PreviewManager::new();
+        mgr.open = true;
+        mgr.target_path = Some(PathBuf::from("/tmp/x.txt"));
+        mgr.loaded_path = Some(PathBuf::from("/tmp/x.txt"));
+        mgr.close();
+        assert!(!mgr.open);
+        assert!(mgr.target_path.is_none());
+        assert!(mgr.loaded_path.is_none());
+        assert!(mgr.meta.is_none());
+        assert!(mgr.data.is_none());
+    }
+
+    #[test]
+    fn preview_empty_image_file_falls_back_gracefully() {
+        let dir = TempDirGuard::new("bad_png");
+        let f = dir.path().join("broken.png");
+        fs::write(&f, b"not actually a png").unwrap();
+        let cancel = AtomicBool::new(false);
+        match load_preview(&f, &cancel).data {
+            PreviewData::Binary { .. } | PreviewData::Text { .. } => {}
+            other => panic!("Unexpected preview variant for invalid png: {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_fifo_returns_non_blocking_error() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = TempDirGuard::new("fifo");
+        let fifo = dir.path().join("pipe.txt");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0);
+
+        let cancel = AtomicBool::new(false);
+        match load_preview(&fifo, &cancel).data {
+            PreviewData::Error(_) | PreviewData::Binary { .. } => {}
+            other => panic!("FIFO should not block or decode as file content: {other:?}"),
+        }
     }
 }

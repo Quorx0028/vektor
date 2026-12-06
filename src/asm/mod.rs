@@ -505,4 +505,60 @@ mod tests {
         assert_eq!(&dst[..4], &[30, 20, 10, 255]);
         assert_eq!(&dst[4..], &[0, 0, 0]);
     }
+
+    #[test]
+    fn find_ascii_ci_handles_empty_needle_and_unaligned_offsets() {
+        assert_eq!(find_ascii_ci(b"abcdef", b""), Some(0));
+        assert_eq!(find_ascii_ci(b"", b"a"), None);
+        assert_eq!(find_ascii_ci(b"ab", b"abcd"), None);
+        let buf = b"xxxxxxxxxxxxxxxxxxxxxxxxxxHeLLoWorld";
+        assert_eq!(find_ascii_ci(buf, b"helloworld"), Some(26));
+        assert_eq!(find_ascii_ci_scalar(buf, b"helloworld"), Some(26));
+    }
+
+    #[test]
+    fn find_ascii_ci_matches_across_simd_chunk_boundaries() {
+        let mut buf = vec![b'.'; 95];
+        buf.splice(30..36, *b"VeKtOr");
+        assert_eq!(find_ascii_ci(&buf, b"vektor"), Some(30));
+        assert_eq!(find_ascii_ci(&buf, b"missing"), None);
+    }
+
+    #[test]
+    fn has_non_ascii_detects_high_bit_at_any_byte_position() {
+        let mut buf = vec![b'A'; 65];
+        assert!(!has_non_ascii(&buf));
+        buf[64] = 0x80;
+        assert!(has_non_ascii(&buf));
+        let empty: &[u8] = &[];
+        assert!(!has_non_ascii(empty));
+    }
+
+    #[test]
+    fn has_nul_detects_zero_byte_across_long_and_tail_slices() {
+        let mut buf = vec![b'Z'; 70];
+        assert!(!has_nul(&buf));
+        buf[69] = 0;
+        assert!(has_nul(&buf));
+        buf[69] = b'Z';
+        buf[15] = 0;
+        assert!(has_nul(&buf));
+    }
+
+    #[test]
+    fn backend_name_and_bgra_33_pixel_unaligned_simd_plus_tail() {
+        assert!(!backend_name().is_empty());
+        let mut src = Vec::with_capacity(33 * 4);
+        for i in 0..33u8 {
+            src.extend_from_slice(&[i, i.wrapping_add(1), i.wrapping_add(2), 17]);
+        }
+        let mut dst = vec![0u8; 33 * 4];
+        bgra_to_rgba_opaque(&src, &mut dst);
+        for i in 0..33usize {
+            assert_eq!(dst[i * 4], (i as u8).wrapping_add(2));
+            assert_eq!(dst[i * 4 + 1], (i as u8).wrapping_add(1));
+            assert_eq!(dst[i * 4 + 2], i as u8);
+            assert_eq!(dst[i * 4 + 3], 255);
+        }
+    }
 }

@@ -1146,11 +1146,16 @@ mod platform {
 
     unsafe extern "system" fn do_get_canon(
         _this: *mut c_void,
-        _in_fmt: *const FormatEtc,
+        in_fmt: *const FormatEtc,
         out_fmt: *mut FormatEtc,
     ) -> i32 {
         if !out_fmt.is_null() {
-            unsafe { (*out_fmt).ptd = null_mut() };
+            unsafe {
+                if !in_fmt.is_null() {
+                    *out_fmt = *in_fmt;
+                }
+                (*out_fmt).ptd = null_mut();
+            }
         }
         const DATA_S_SAMEFORMATETC: i32 = 0x0004_0130;
         DATA_S_SAMEFORMATETC
@@ -1294,7 +1299,13 @@ mod platform {
 
     unsafe extern "system" fn ef_skip(this: *mut c_void, celt: u32) -> i32 {
         let obj = unsafe { &*(this as *const EnumFormatObj) };
-        let next = obj.index.fetch_add(celt, Ordering::Relaxed).saturating_add(celt);
+        let prev = obj
+            .index
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_add(celt))
+            })
+            .unwrap_or(0);
+        let next = prev.saturating_add(celt);
         if next <= 1 { S_OK } else { S_FALSE }
     }
 
@@ -1740,5 +1751,48 @@ mod tests {
             split_command_tokens(r#"vim --arg="" foo\ bar"#),
             vec!["vim", "--arg=", "foo bar"]
         );
+    }
+
+    #[test]
+    fn parse_file_uri_list_ignores_comments_non_file_schemes_and_invalid_hex() {
+        let raw = "\
+# comment\r\n\
+https://example.com/ignored\r\n\
+file:///tmp/hello%20world.txt\r\n\
+file:///tmp/bad%ZZescape.txt\r\n";
+        let paths = parse_file_uri_list(raw);
+        assert_eq!(paths.len(), 2);
+        assert_eq!(paths[0], PathBuf::from("/tmp/hello world.txt"));
+        assert_eq!(paths[1], PathBuf::from("/tmp/bad%ZZescape.txt"));
+    }
+
+    #[test]
+    fn path_to_file_uri_percent_encodes_spaces_hashes_and_percent() {
+        let uri = path_to_file_uri(Path::new("/tmp/100% #1 dir/a b.txt"));
+        assert!(uri.starts_with("file:///tmp/"));
+        assert!(uri.contains("100%25%20%231%20dir/a%20b.txt"));
+        let round = parse_file_uri_list(&uri);
+        assert_eq!(round, vec![PathBuf::from("/tmp/100% #1 dir/a b.txt")]);
+    }
+
+    #[test]
+    fn parse_desktop_exec_bin_strips_env_prefix_and_field_codes() {
+        assert_eq!(
+            parse_desktop_exec_bin("env FOO=1 /usr/bin/code --new-window %F").as_deref(),
+            Some("/usr/bin/code")
+        );
+        assert_eq!(parse_desktop_exec_bin("%f"), None);
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_preserves_regular_and_strips_extended_paths() {
+        assert_eq!(strip_verbatim_prefix(Path::new("/Users/test/a")), "/Users/test/a");
+        assert_eq!(strip_verbatim_prefix(Path::new(r"\\?\C:\Temp\a")), r"C:\Temp\a");
+    }
+
+    #[test]
+    fn split_command_tokens_respects_single_and_double_quotes() {
+        let toks = split_command_tokens(r#""/opt/My App/bin" --flag='a b' plain"#);
+        assert_eq!(toks, vec!["/opt/My App/bin", "--flag=a b", "plain"]);
     }
 }

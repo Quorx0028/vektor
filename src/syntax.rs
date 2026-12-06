@@ -1453,4 +1453,81 @@ mod tests {
         assert!(closed.iter().any(|s| s.is_italic && s.text == "c"));
         assert!(closed.iter().any(|s| s.is_link && s.text == "link"));
     }
+
+    #[test]
+    fn syntax_lang_from_ext_detects_major_languages_and_filenames() {
+        assert_eq!(SyntaxLang::from_meta("RS", "main.rs"), SyntaxLang::Rust);
+        assert_eq!(SyntaxLang::from_meta("pyw", "app.pyw"), SyntaxLang::Python);
+        assert_eq!(SyntaxLang::from_meta("", "Dockerfile"), SyntaxLang::Shell);
+        assert_eq!(SyntaxLang::from_meta("toml", "Cargo.toml"), SyntaxLang::Toml);
+        assert_eq!(SyntaxLang::from_meta("unknown", "foo.bin"), SyntaxLang::Plain);
+    }
+
+    #[test]
+    fn find_case_insensitive_ranges_finds_unicode_and_skips_empty_query() {
+        assert!(find_case_insensitive_ranges("hello", "").is_empty());
+        assert_eq!(find_case_insensitive_ranges("foo Bar FOO", "foo"), vec![(0, 3), (8, 11)]);
+        let ru = find_case_insensitive_ranges("Привет привет", "ПРИВЕТ");
+        assert_eq!(ru.len(), 2);
+    }
+
+    #[test]
+    fn line_index_for_offset_clamps_past_end_and_mid_lines() {
+        let s = "one\ntwo\nthree";
+        assert_eq!(line_index_for_offset(s, 0), 0);
+        assert_eq!(line_index_for_offset(s, 4), 1);
+        assert_eq!(line_index_for_offset(s, 999), 2);
+    }
+
+    #[test]
+    fn build_highlighted_layout_job_highlights_active_match_without_splitting() {
+        let pal = crate::ui::theme::Palette::from_mode(
+            crate::settings::ThemeMode::Dark,
+            crate::settings::AccentPreset::Blue,
+        );
+        let theme = HighlightTheme::from_palette(&pal, true);
+        let code = "fn alpha() { let alpha = 42; // alpha }";
+        let matches = find_case_insensitive_ranges(code, "alpha");
+        let job = build_highlighted_layout_job(
+            code,
+            SyntaxLang::Rust,
+            &theme,
+            12.0,
+            true,
+            &matches,
+            Some(1),
+        );
+        assert_eq!(job.text, code);
+        assert!(job.sections.len() >= 3);
+    }
+
+    #[test]
+    fn format_hex_dump_formats_offsets_hex_and_ascii_columns() {
+        let out = format_hex_dump(b"Hello\x00World!1234AB");
+        assert!(out.starts_with("00000000  "));
+        assert!(out.contains("48 65 6c 6c 6f 00"));
+        assert!(out.contains("|Hello.World!1234|"));
+        assert!(out.contains("00000010  41 42"));
+    }
+
+    #[test]
+    fn build_hex_layout_job_matches_case_insensitive_query() {
+        let pal = crate::ui::theme::Palette::from_mode(
+            crate::settings::ThemeMode::Light,
+            crate::settings::AccentPreset::Blue,
+        );
+        let theme = HighlightTheme::from_palette(&pal, false);
+        let dump = "00000000  48 65 6c 6c 6f  |Hello|\n";
+        let matches = find_case_insensitive_ranges(dump, "HELLO");
+        let job = build_hex_layout_job(dump, &theme, 12.0, &matches, Some(0));
+        assert_eq!(job.text, dump);
+        assert!(job.sections.len() >= 2);
+    }
+
+    #[test]
+    fn count_markdown_matches_counts_non_overlapping_occurrences() {
+        let md = "# Title foo\nSome **foo** and `FOO`.\n";
+        assert_eq!(count_markdown_matches(md, "foo"), 3);
+        assert_eq!(count_markdown_matches(md, "   "), 0);
+    }
 }

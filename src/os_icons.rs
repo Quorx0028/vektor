@@ -104,19 +104,17 @@ impl OsIconCache {
             Vec::new()
         };
 
-        let uploaded_any = !drained.is_empty();
+        let mut uploaded_any = false;
         for item in drained {
             self.in_flight = self.in_flight.saturating_sub(1);
-            let handle = item.icon.map(|ico| {
-                let img = egui::ColorImage::from_rgba_unmultiplied(
-                    [ico.width as usize, ico.height as usize],
-                    &ico.rgba,
-                );
-                ctx.load_texture(
+            let handle = item.icon.and_then(|ico| {
+                let img = crate::preview::rgba_to_color_image(ico.width, ico.height, &ico.rgba)?;
+                uploaded_any = true;
+                Some(ctx.load_texture(
                     format!("os_ext_icon_{}", item.ext_key),
                     img,
                     egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
-                )
+                ))
             });
 
             if !self.textures.contains_key(&item.ext_key) {
@@ -849,5 +847,69 @@ mod tests {
             assert_eq!(icon.rgba.len(), TARGET_ICON_PX * TARGET_ICON_PX * 4);
             assert!(icon.rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 20));
         }
+    }
+
+    #[test]
+    fn ext_key_normalization_handles_dot_whitespace_and_unicode() {
+        assert_eq!(normalize_ext_key(" . "), "_noext");
+        assert_eq!(normalize_ext_key(".Tar.GZ"), "tar.gz");
+        let long_ru = "Ж".repeat(40);
+        let key = normalize_ext_key(&long_ru);
+        assert_eq!(key.chars().count(), 24);
+        assert!(key.chars().all(|c| c == 'Ж'));
+    }
+
+    #[test]
+    fn os_icon_cache_lru_evicts_oldest_when_exceeding_limit() {
+        let ctx = egui::Context::default();
+        let mut cache = OsIconCache::new();
+        {
+            let mut st = cache.shared.0.lock().unwrap();
+            for i in 0..(MAX_CACHED_EXT_ICONS + 5) {
+                st.completed.push(FetchedIcon {
+                    ext_key: format!("ext_{i}"),
+                    icon: None,
+                });
+            }
+        }
+        assert!(!cache.poll(&ctx));
+        assert_eq!(cache.order.len(), MAX_CACHED_EXT_ICONS);
+        assert!(!cache.textures.contains_key("ext_0"));
+        assert!(cache.textures.contains_key(&format!("ext_{}", MAX_CACHED_EXT_ICONS + 4)));
+    }
+
+    #[test]
+    fn os_icon_cache_poll_rejects_invalid_rgba_dimensions() {
+        let ctx = egui::Context::default();
+        let mut cache = OsIconCache::new();
+        cache.shared.0.lock().unwrap().completed.push(FetchedIcon {
+            ext_key: String::from("bad"),
+            icon: Some(DecodedOsIcon {
+                width: 8,
+                height: 8,
+                rgba: vec![0u8; 10],
+            }),
+        });
+        assert!(!cache.poll(&ctx));
+        assert!(matches!(cache.textures.get("bad"), Some(None)));
+    }
+
+    #[test]
+    fn os_icon_cache_poll_uploads_valid_icon_and_updates_in_flight() {
+        let ctx = egui::Context::default();
+        let mut cache = OsIconCache::new();
+        cache.in_flight = 1;
+        cache.requested.insert(String::from("ok"));
+        cache.shared.0.lock().unwrap().completed.push(FetchedIcon {
+            ext_key: String::from("ok"),
+            icon: Some(DecodedOsIcon {
+                width: 2,
+                height: 2,
+                rgba: vec![255u8; 16],
+            }),
+        });
+        assert!(cache.poll(&ctx));
+        assert_eq!(cache.in_flight, 0);
+        assert!(matches!(cache.textures.get("ok"), Some(Some(_))));
     }
 }

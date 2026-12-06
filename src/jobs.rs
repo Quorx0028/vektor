@@ -394,11 +394,11 @@ fn dir_recursive_bytes(root: &Path, cancel: &AtomicBool) -> u64 {
     #[cfg(unix)]
     let mut seen_dirs: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
     while let Some((cur, depth)) = stack.pop() {
-        if cancel.load(Ordering::Relaxed)
-            || depth > MAX_DEPTH
-            || crate::indexer::should_skip_path(&cur)
-        {
+        if cancel.load(Ordering::Relaxed) {
             return total;
+        }
+        if depth > MAX_DEPTH || crate::indexer::should_skip_path(&cur) {
+            continue;
         }
         let Ok(rd) = std::fs::read_dir(&cur) else {
             continue;
@@ -621,5 +621,49 @@ mod tests {
         assert_eq!(finished.len(), 1);
         assert!(finished[0].error.lock().unwrap().is_some());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dir_recursive_bytes_continues_sibling_folders_past_max_depth() {
+        let base = std::env::temp_dir().join(format!("vektor_maxdepth_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // Build deep chain > MAX_DEPTH (512) inside "a_deep", then a sibling "z_sibling" with data
+        let mut cur = base.join("a_deep");
+        for _ in 0..520 {
+            cur = cur.join("x");
+        }
+        if fs::create_dir_all(&cur).is_ok() {
+            let _ = fs::write(cur.join("too_deep.bin"), vec![0u8; 9999]);
+        }
+        let sib = base.join("z_sibling");
+        fs::create_dir_all(&sib).unwrap();
+        fs::write(sib.join("keep.bin"), vec![1u8; 1234]).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let bytes = dir_recursive_bytes(&base, &cancel);
+        assert_eq!(bytes, 1234);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dir_recursive_bytes_stops_immediately_when_cancelled() {
+        let base = std::env::temp_dir().join(format!("vektor_dir_cancel_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("big.bin"), vec![1u8; 4096]).unwrap();
+
+        let cancel = AtomicBool::new(true);
+        assert_eq!(dir_recursive_bytes(&base, &cancel), 0);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn describe_paths_formats_empty_single_and_multi() {
+        assert_eq!(describe_paths(&[]), "0");
+        assert_eq!(describe_paths(&[PathBuf::from("/tmp/doc.pdf")]), "doc.pdf");
+        let two = describe_paths(&[PathBuf::from("/tmp/a.txt"), PathBuf::from("/tmp/b.txt")]);
+        assert_eq!(two, "2");
     }
 }
