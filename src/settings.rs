@@ -104,6 +104,8 @@ pub struct AppSettings {
     pub row_density: RowDensity,
     pub compact_toolbar: bool,
     pub show_media_thumbnails: bool,
+    pub tile_icon_size: u16,
+    pub tile_name_chars: u16,
     pub pinned_folders: Vec<PathBuf>,
     pub folder_colors: HashMap<PathBuf, [u8; 3]>,
     pub indexed_roots: Vec<PathBuf>,
@@ -130,6 +132,8 @@ impl Default for AppSettings {
             row_density: RowDensity::Normal,
             compact_toolbar: false,
             show_media_thumbnails: false,
+            tile_icon_size: 38,
+            tile_name_chars: 24,
             pinned_folders: Vec::new(),
             folder_colors: HashMap::new(),
             indexed_roots: default_index_roots(),
@@ -291,6 +295,8 @@ impl AppSettings {
     }
 
     pub fn sanitize(&mut self) {
+        self.tile_icon_size = self.tile_icon_size.clamp(24, 72);
+        self.tile_name_chars = self.tile_name_chars.clamp(12, 64);
         let mut seen_pins = std::collections::HashSet::new();
         self.pinned_folders
             .retain(|p| !p.as_os_str().is_empty() && seen_pins.insert(p.clone()));
@@ -366,10 +372,14 @@ mod tests {
     fn settings_sanitize_restores_default_roots_when_empty() {
         let mut s = AppSettings {
             indexed_roots: Vec::new(),
+            tile_icon_size: 10,
+            tile_name_chars: 200,
             ..AppSettings::default()
         };
         s.sanitize();
         assert!(!s.indexed_roots.is_empty());
+        assert_eq!(s.tile_icon_size, 24);
+        assert_eq!(s.tile_name_chars, 64);
     }
 
     #[test]

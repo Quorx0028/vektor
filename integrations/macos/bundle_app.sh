@@ -41,12 +41,44 @@ cat > "$APP_DIR/Contents/Info.plist" << EOF
     <string>APPL</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>Vektor needs access to Desktop to browse, search, and manage your files.</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>Vektor needs access to Documents to browse, search, and manage your files.</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>Vektor needs access to Downloads to browse, search, and manage your files.</string>
+    <key>NSRemovableVolumesUsageDescription</key>
+    <string>Vektor needs access to external drives to browse, search, and manage files on them.</string>
+    <key>NSNetworkVolumesUsageDescription</key>
+    <string>Vektor needs access to network volumes to browse and manage files on them.</string>
 </dict>
 </plist>
 EOF
 
 if command -v codesign >/dev/null 2>&1; then
-    codesign --force --deep --sign - "$APP_DIR"
+    SIGN_ID="${APPLE_CODESIGN_IDENTITY:-}"
+    if [ -z "$SIGN_ID" ] && command -v security >/dev/null 2>&1; then
+        IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+        SIGN_ID="$(printf '%s\n' "$IDENTITIES" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n 1)"
+        if [ -z "$SIGN_ID" ]; then
+            SIGN_ID="$(printf '%s\n' "$IDENTITIES" | sed -n 's/.*"\(Apple Development:[^"]*\)".*/\1/p' | head -n 1)"
+        fi
+        if [ -z "$SIGN_ID" ]; then
+            SIGN_ID="$(printf '%s\n' "$IDENTITIES" | sed -n 's/.*"\(Vektor Local Signing\)".*/\1/p' | head -n 1)"
+        fi
+    fi
+
+    if [ -n "$SIGN_ID" ]; then
+        echo "Signing $APP_DIR with identity: $SIGN_ID"
+        if [[ "$SIGN_ID" == Developer\ ID\ Application:* ]]; then
+            codesign --force --deep --options runtime --sign "$SIGN_ID" "$APP_DIR"
+        else
+            codesign --force --deep --sign "$SIGN_ID" "$APP_DIR"
+        fi
+    else
+        echo "Signing $APP_DIR with ad-hoc signature (set APPLE_CODESIGN_IDENTITY or run integrations/macos/create_local_cert.sh to preserve macOS TCC permissions across updates)"
+        codesign --force --deep --sign - "$APP_DIR"
+    fi
 fi
 
 echo "Built $APP_DIR"

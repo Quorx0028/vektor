@@ -33,6 +33,62 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FullDiskAccessState {
+    Granted,
+    Denied,
+    Unknown,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn classify_fda_probe_results<I>(results: I) -> FullDiskAccessState
+where
+    I: IntoIterator<Item = Result<(), std::io::ErrorKind>>,
+{
+    let mut saw_denied = false;
+    for res in results {
+        match res {
+            Ok(()) => return FullDiskAccessState::Granted,
+            Err(std::io::ErrorKind::PermissionDenied) => saw_denied = true,
+            Err(_) => {}
+        }
+    }
+    if saw_denied {
+        FullDiskAccessState::Denied
+    } else {
+        FullDiskAccessState::Unknown
+    }
+}
+
+/// Checks macOS Full Disk Access without opening protected user folders like Desktop or Documents.
+#[cfg(target_os = "macos")]
+fn detect_macos_full_disk_access() -> FullDiskAccessState {
+    let Some(home) = dirs::home_dir() else {
+        return FullDiskAccessState::Unknown;
+    };
+    let probes = [
+        home.join("Library/Application Support/com.apple.TCC/TCC.db"),
+        home.join("Library/Messages/chat.db"),
+        home.join("Library/Safari/Bookmarks.plist"),
+    ];
+    classify_fda_probe_results(
+        probes
+            .iter()
+            .map(|p| std::fs::File::open(p).map(|_| ()).map_err(|e| e.kind())),
+    )
+}
+
+/// Opens macOS System Settings directly to Privacy & Security -> Full Disk Access.
+#[cfg(target_os = "macos")]
+fn open_macos_full_disk_access_settings() -> Result<(), String> {
+    std::process::Command::new("open")
+        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Location {
     Home,
@@ -48,6 +104,16 @@ fn archive_virtual_key(archive: &Path, inner: &str) -> PathBuf {
 enum ActivePane {
     Left,
     Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    Appearance,
+    Files,
+    Indexing,
+    #[cfg(target_os = "macos")]
+    Permissions,
+    Updates,
 }
 
 struct PaneState {
@@ -371,6 +437,10 @@ pub struct VektorApp {
     pending_dirty_overflow: bool,
     dirty_debounce_since: Option<Instant>,
     last_dir_auto_refresh: Instant,
+    popup_open_on_entry: bool,
+    settings_tab: SettingsTab,
+    #[cfg(target_os = "macos")]
+    full_disk_access: FullDiskAccessState,
 }
 
 impl VektorApp {
@@ -515,6 +585,10 @@ impl VektorApp {
             pending_dirty_overflow: false,
             dirty_debounce_since: None,
             last_dir_auto_refresh: Instant::now(),
+            popup_open_on_entry: false,
+            settings_tab: SettingsTab::Appearance,
+            #[cfg(target_os = "macos")]
+            full_disk_access: detect_macos_full_disk_access(),
         }
     }
 
@@ -1833,6 +1907,7 @@ impl eframe::App for VektorApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.popup_open_on_entry = egui::Popup::is_any_open(&ctx);
         self.handle_mouse_nav_buttons(&ctx);
         self.drop_hover_dir = None;
         self.pane_drop_zones = [None, None];
@@ -1842,6 +1917,10 @@ impl eframe::App for VektorApp {
         if focused_now && !self.was_window_focused {
             self.refresh_os_clipboard_flag();
             self.silent_refresh_active_tab();
+            #[cfg(target_os = "macos")]
+            {
+                self.full_disk_access = detect_macos_full_disk_access();
+            }
         }
         self.was_window_focused = focused_now;
         if !self.fonts_configured {
@@ -1989,6 +2068,10 @@ impl VektorApp {
                         )
                         .clicked()
                         {
+                            #[cfg(target_os = "macos")]
+                            {
+                                self.full_disk_access = detect_macos_full_disk_access();
+                            }
                             self.modal = ModalState::Settings;
                         }
                         match &self.update_status {
@@ -2214,31 +2297,28 @@ impl VektorApp {
                 ui.horizontal(|ui| {
                     let mut changed_view_opts = false;
 
-                    if ui
-                        .checkbox(
-                            &mut self.settings.show_hidden,
-                            i18n::tr(ui_lang, "view-hidden"),
-                        )
-                        .changed()
-                    {
+                    if styled_checkbox(
+                        ui,
+                        p,
+                        &mut self.settings.show_hidden,
+                        i18n::tr(ui_lang, "view-hidden"),
+                    ) {
                         changed_view_opts = true;
                     }
-                    if ui
-                        .checkbox(
-                            &mut self.settings.show_extensions,
-                            i18n::tr(ui_lang, "view-extensions"),
-                        )
-                        .changed()
-                    {
+                    if styled_checkbox(
+                        ui,
+                        p,
+                        &mut self.settings.show_extensions,
+                        i18n::tr(ui_lang, "view-extensions"),
+                    ) {
                         changed_view_opts = true;
                     }
-                    if ui
-                        .checkbox(
-                            &mut self.settings.folders_first,
-                            i18n::tr(ui_lang, "view-folders-first"),
-                        )
-                        .changed()
-                    {
+                    if styled_checkbox(
+                        ui,
+                        p,
+                        &mut self.settings.folders_first,
+                        i18n::tr(ui_lang, "view-folders-first"),
+                    ) {
                         changed_view_opts = true;
                     }
 
@@ -2284,7 +2364,7 @@ impl VektorApp {
                         SortField::Kind => "sort-type",
                     };
                     let sort_label = i18n::tr(ui_lang, sort_key(self.settings.sort_by));
-                    let dir_mark = if self.settings.sort_asc { "^" } else { "v" };
+                    let dir_mark = if self.settings.sort_asc { "↑" } else { "↓" };
                     egui::ComboBox::from_id_salt("sort_combo")
                         .selected_text(format!("{sort_label} {dir_mark}"))
                         .width(106.0)
@@ -3980,58 +4060,71 @@ impl VektorApp {
         let cursor = ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()));
 
         if !self.shelf_open {
-            egui::Panel::right("drop_shelf_peek")
-                .exact_size(124.0)
-                .resizable(false)
-                .frame(
-                    egui::Frame::new()
-                        .fill(p.sidebar_bg)
-                        .inner_margin(egui::Margin::symmetric(10, 12)),
-                )
-                .show(ui, |ui| {
-                    let full_rect = ui.max_rect().expand2(Vec2::new(10.0, 12.0));
-                    self.shelf_drop_rect = Some(full_rect);
-                    let hovered_drop =
-                        dragging_into_shelf && cursor.is_some_and(|pos| full_rect.contains(pos));
+            // Keep the peek target floating so dragging files between split panes never shrinks columns.
+            let screen_rect = ui.ctx().content_rect();
+            let peek_w = 120.0_f32;
+            let peek_h = 132.0_f32;
+            let anchor_pos = egui::Pos2::new(
+                (screen_rect.right() - peek_w - 14.0).max(screen_rect.left() + 8.0),
+                (screen_rect.center().y - peek_h * 0.5).max(screen_rect.top() + 84.0),
+            );
+            let tentative_rect = egui::Rect::from_min_size(anchor_pos, Vec2::new(peek_w, peek_h));
+            let hovered_drop =
+                dragging_into_shelf && cursor.is_some_and(|pos| tentative_rect.contains(pos));
 
-                    ui.painter().vline(
-                        full_rect.left(),
-                        full_rect.top()..=full_rect.bottom(),
-                        Stroke::new(
+            let area_resp = egui::Area::new(
+                egui::Id::from(ui.ctx().viewport_id()).with("drop_shelf_peek_overlay"),
+            )
+                .order(egui::Order::Foreground)
+                .fixed_pos(anchor_pos)
+                .interactable(false)
+                .show(ui.ctx(), |ui| {
+                    let frame_fill = if hovered_drop {
+                        Color32::from_rgba_unmultiplied(
+                            p.selected_bg.r(),
+                            p.selected_bg.g(),
+                            p.selected_bg.b(),
+                            242,
+                        )
+                    } else {
+                        Color32::from_rgba_unmultiplied(
+                            p.sidebar_bg.r(),
+                            p.sidebar_bg.g(),
+                            p.sidebar_bg.b(),
+                            232,
+                        )
+                    };
+                    egui::Frame::new()
+                        .fill(frame_fill)
+                        .corner_radius(CornerRadius::same(8))
+                        .stroke(Stroke::new(
                             if hovered_drop { 2.0 } else { 1.0 },
                             if hovered_drop { p.accent } else { p.border },
-                        ),
-                    );
-                    if hovered_drop {
-                        ui.painter().rect_filled(
-                            full_rect.shrink(1.0),
-                            CornerRadius::ZERO,
-                            Color32::from_rgba_unmultiplied(
-                                p.selected_bg.r(),
-                                p.selected_bg.g(),
-                                p.selected_bg.b(),
-                                120,
-                            ),
-                        );
-                    }
-                    ui.vertical_centered(|ui| {
-                        ui.add_space((ui.available_height() * 0.36).max(16.0));
-                        let (icon_r, _) =
-                            ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-                        icons::draw_shelf_icon(
-                            ui.painter(),
-                            icon_r,
-                            if hovered_drop { p.accent } else { p.text_primary },
-                        );
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new(i18n::tr(ui_lang, "shelf-drop-peek"))
-                                .size(12.0)
-                                .strong()
-                                .color(if hovered_drop { p.accent } else { p.text_primary }),
-                        );
-                    });
+                        ))
+                        .inner_margin(egui::Margin::symmetric(10, 12))
+                        .show(ui, |ui| {
+                            ui.set_min_size(Vec2::new(peek_w - 20.0, peek_h - 24.0));
+                            ui.set_max_width(peek_w - 20.0);
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(10.0);
+                                let (icon_r, _) =
+                                    ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                                icons::draw_shelf_icon(
+                                    ui.painter(),
+                                    icon_r,
+                                    if hovered_drop { p.accent } else { p.text_primary },
+                                );
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new(i18n::tr(ui_lang, "shelf-drop-peek"))
+                                        .size(11.5)
+                                        .strong()
+                                        .color(if hovered_drop { p.accent } else { p.text_primary }),
+                                );
+                            });
+                        });
                 });
+            self.shelf_drop_rect = Some(area_resp.response.rect);
             return;
         }
 
@@ -4082,7 +4175,7 @@ impl VektorApp {
 
                 let mut close_shelf = false;
                 let mut clear_shelf = false;
-                let mut start_batch_drag_pos: Option<egui::Pos2> = None;
+                let mut start_shelf_drag: Option<(Vec<PathBuf>, egui::Pos2)> = None;
                 let mut do_copy_here = false;
                 let mut do_move_here = false;
                 let mut do_pack_zip = false;
@@ -4132,10 +4225,11 @@ impl VektorApp {
                             .sense(Sense::click_and_drag()),
                     );
                     if drag_chip.drag_started_by(egui::PointerButton::Primary) {
-                        start_batch_drag_pos = drag_chip
+                        let pos = drag_chip
                             .interact_pointer_pos()
                             .or(cursor)
-                            .or(Some(drag_chip.rect.center()));
+                            .unwrap_or(drag_chip.rect.center());
+                        start_shelf_drag = Some((self.shelf_items.clone(), pos));
                     }
 
                     ui.add_space(4.0);
@@ -4223,10 +4317,18 @@ impl VektorApp {
                                     None
                                 };
 
-                                egui::Frame::new()
-                                    .fill(p.card_bg)
+                                let card_id = ui.scope_id().with(("shelf_card_hover", idx, &item_path));
+                                let prev_hovered =
+                                    ui.data(|d| d.get_temp::<bool>(card_id)).unwrap_or(false);
+                                let mut x_btn_rect = egui::Rect::NOTHING;
+
+                                let card_frame = egui::Frame::new()
+                                    .fill(if prev_hovered { p.card_hover } else { p.card_bg })
                                     .corner_radius(CornerRadius::same(4))
-                                    .stroke(Stroke::new(1.0, p.border))
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        if prev_hovered { p.accent } else { p.border },
+                                    ))
                                     .inner_margin(egui::Margin::symmetric(6, 5))
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
@@ -4258,33 +4360,24 @@ impl VektorApp {
 
                                             ui.vertical(|ui| {
                                                 ui.spacing_mut().item_spacing.y = 1.0;
-                                                let max_name_w = (ui.available_width() - 20.0).max(40.0);
-                                                let chip_resp = ui
-                                                    .add_sized(
-                                                        Vec2::new(max_name_w, 16.0),
-                                                        egui::Label::new(
-                                                            RichText::new(truncate_text(&fname, 20))
-                                                                .size(11.5)
-                                                                .color(p.text_primary),
-                                                        )
-                                                        .sense(Sense::click_and_drag()),
-                                                    )
-                                                    .on_hover_text(item_path.to_string_lossy());
-                                                if chip_resp
-                                                    .drag_started_by(egui::PointerButton::Primary)
-                                                {
-                                                    start_batch_drag_pos = chip_resp
-                                                        .interact_pointer_pos()
-                                                        .or(cursor)
-                                                        .or(Some(chip_resp.rect.center()));
-                                                } else if chip_resp.double_clicked() {
-                                                    reveal_item = Some(item_path.clone());
-                                                }
+                                                let max_name_w =
+                                                    (ui.available_width() - 22.0).max(40.0);
+                                                ui.add_sized(
+                                                    Vec2::new(max_name_w, 16.0),
+                                                    egui::Label::new(
+                                                        RichText::new(truncate_text(&fname, 20))
+                                                            .size(11.5)
+                                                            .color(p.text_primary),
+                                                    ),
+                                                );
                                                 if !parent_name.is_empty() {
                                                     ui.label(
-                                                        RichText::new(truncate_text(&parent_name, 22))
-                                                            .size(10.0)
-                                                            .color(p.text_secondary),
+                                                        RichText::new(truncate_text(
+                                                            &parent_name,
+                                                            22,
+                                                        ))
+                                                        .size(10.0)
+                                                        .color(p.text_secondary),
                                                     );
                                                 }
                                             });
@@ -4292,34 +4385,62 @@ impl VektorApp {
                                             ui.with_layout(
                                                 Layout::right_to_left(Align::Center),
                                                 |ui| {
-                                                    if ui
-                                                        .add(
-                                                            egui::Button::new(
-                                                                RichText::new("x")
-                                                                    .size(10.5)
-                                                                    .color(p.text_secondary),
-                                                            )
-                                                            .frame(false),
+                                                    let x_resp = ui.add(
+                                                        egui::Button::new(
+                                                            RichText::new("x")
+                                                                .size(10.5)
+                                                                .color(p.text_secondary),
                                                         )
-                                                        .clicked()
-                                                    {
+                                                        .frame(false),
+                                                    );
+                                                    x_btn_rect = x_resp.rect;
+                                                    if x_resp.clicked() {
                                                         remove_idx = Some(idx);
                                                     }
                                                 },
                                             );
                                         });
                                     });
+
+                                let card_rect = card_frame.response.rect;
+                                let drag_right = if x_btn_rect != egui::Rect::NOTHING {
+                                    (x_btn_rect.left() - 2.0).max(card_rect.min.x + 24.0)
+                                } else {
+                                    card_rect.max.x
+                                };
+                                let drag_rect = egui::Rect::from_min_max(
+                                    card_rect.min,
+                                    egui::Pos2::new(drag_right, card_rect.max.y),
+                                );
+                                let item_resp = ui
+                                    .interact(
+                                        drag_rect,
+                                        ui.scope_id().with(("shelf_card_drag", idx, &item_path)),
+                                        Sense::click_and_drag(),
+                                    )
+                                    .on_hover_text(item_path.to_string_lossy());
+                                ui.data_mut(|d| d.insert_temp(card_id, item_resp.hovered()));
+
+                                if item_resp.drag_started_by(egui::PointerButton::Primary) {
+                                    let pos = item_resp
+                                        .interact_pointer_pos()
+                                        .or(cursor)
+                                        .unwrap_or(drag_rect.center());
+                                    start_shelf_drag = Some((vec![item_path.clone()], pos));
+                                } else if item_resp.double_clicked() {
+                                    reveal_item = Some(item_path.clone());
+                                }
                             }
                         });
                 }
 
-                if let Some(pos) = start_batch_drag_pos
-                    && !self.shelf_items.is_empty()
+                if let Some((drag_paths, pos)) = start_shelf_drag
+                    && !drag_paths.is_empty()
                 {
                     self.internal_drag = Some(InternalDrag {
                         origin_pane: None,
                         origin_dir: None,
-                        paths: self.shelf_items.clone(),
+                        paths: drag_paths,
                         start_pos: pos,
                         active: true,
                         from_shelf: true,
@@ -5206,11 +5327,18 @@ impl VektorApp {
                             if resp.clicked() {
                                 if in_hit {
                                     click_select = Some((it.path.clone(), mod_cmd, mod_shift));
-                                } else if !mod_cmd
-                                    && !mod_shift
-                                    && self.marquee.is_none()
-                                    && self.internal_drag.is_none()
-                                {
+                                } else if should_clear_background_click(
+                                    true,
+                                    false,
+                                    true,
+                                    matches!(self.modal, ModalState::None),
+                                    self.popup_open_on_entry,
+                                    egui::Popup::is_any_open(ui.ctx()),
+                                    context_action.is_some(),
+                                    self.marquee.is_some() || self.marquee_candidate.is_some(),
+                                    self.internal_drag.is_some(),
+                                    mod_cmd || mod_shift,
+                                ) {
                                     self.tabs[self.active_tab].active_pane = side;
                                     let pane = self.tabs[self.active_tab].pane_mut(side);
                                     pane.selected.clear();
@@ -5307,13 +5435,17 @@ impl VektorApp {
                 }
                 ViewMode::Tiles => {
                     let show_ext = self.settings.show_extensions;
+                    let tm = compute_tile_metrics(
+                        self.settings.tile_icon_size,
+                        self.settings.tile_name_chars,
+                    );
                     let mut tile_interacted = false;
                     let sa_out = ScrollArea::vertical().show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             for it in &items {
                                 let is_sel = selected_set.contains(&it.path);
                                 let (rect, resp) = ui.allocate_exact_size(
-                                    Vec2::new(132.0, 96.0),
+                                    tm.card_size,
                                     Sense::click_and_drag(),
                                 );
                                 rendered_rects.push((it.path.clone(), rect));
@@ -5346,8 +5478,8 @@ impl VektorApp {
                                 );
 
                                 let icon_rect = egui::Rect::from_center_size(
-                                    Pos2_add(rect.min, Vec2::new(rect.width() * 0.5, 32.0)),
-                                    Vec2::splat(38.0),
+                                    Pos2_add(rect.min, Vec2::new(rect.width() * 0.5, tm.icon_center_y)),
+                                    Vec2::splat(tm.icon_size),
                                 );
                                 if it.is_dir {
                                     icons::draw_folder_icon_colored(
@@ -5369,9 +5501,9 @@ impl VektorApp {
                                         Some(egui::Rect::from_center_size(
                                             Pos2_add(
                                                 rect.min,
-                                                Vec2::new(rect.width() * 0.5, 32.0),
+                                                Vec2::new(rect.width() * 0.5, tm.icon_center_y),
                                             ),
-                                            Vec2::new(78.0, 48.0),
+                                            tm.thumb_size,
                                         ))
                                     } else {
                                         None
@@ -5395,13 +5527,33 @@ impl VektorApp {
                                 }
 
                                 let disp = fs_ops::display_name(&it.name, it.is_dir, show_ext);
-                                ui.painter().text(
-                                    Pos2_add(rect.min, Vec2::new(rect.width() * 0.5, 68.0)),
-                                    egui::Align2::CENTER_CENTER,
-                                    truncate_text(&disp, 16),
+                                let name_col = if it.is_hidden {
+                                    p.text_secondary
+                                } else {
+                                    p.text_primary
+                                };
+                                let wrap_w = (rect.width() - 12.0).max(40.0);
+                                let mut name_job = egui::text::LayoutJob::simple(
+                                    truncate_text(&disp, tm.name_max_chars),
                                     egui::FontId::proportional(12.0),
-                                    if it.is_hidden { p.text_secondary } else { p.text_primary },
+                                    name_col,
+                                    wrap_w,
                                 );
+                                name_job.halign = Align::Center;
+                                name_job.wrap = egui::text::TextWrapping {
+                                    max_width: wrap_w,
+                                    max_rows: tm.name_max_lines,
+                                    break_anywhere: true,
+                                    overflow_character: Some('…'),
+                                };
+                                let name_galley = ui.painter().layout_job(name_job);
+                                ui.painter()
+                                    .with_clip_rect(rect.shrink2(Vec2::new(4.0, 2.0)))
+                                    .galley(
+                                        egui::Pos2::new(rect.center().x, rect.top() + tm.name_top_y),
+                                        name_galley,
+                                        name_col,
+                                    );
 
                                 let sub = if it.is_dir {
                                     if it.is_hidden {
@@ -5413,7 +5565,7 @@ impl VektorApp {
                                     format_bytes_lang(it.size, ui_lang)
                                 };
                                 ui.painter().text(
-                                    Pos2_add(rect.min, Vec2::new(rect.width() * 0.5, 84.0)),
+                                    Pos2_add(rect.min, Vec2::new(rect.width() * 0.5, tm.sub_center_y)),
                                     egui::Align2::CENTER_CENTER,
                                     sub,
                                     egui::FontId::proportional(10.5),
@@ -5514,18 +5666,21 @@ impl VektorApp {
                         });
                     });
                     list_clip_rect = Some(sa_out.inner_rect);
-                    if ui.ctx().input(|i| i.pointer.primary_clicked())
-                        && !tile_interacted
-                        && hover_ptr.is_some_and(|hp| {
-                            sa_out.inner_rect.contains(hp) && hp.x < sa_out.inner_rect.max.x - 14.0
-                        })
-                        && matches!(self.modal, ModalState::None)
-                        && !egui::Popup::is_any_open(ui.ctx())
-                        && self.marquee.is_none()
-                        && self.internal_drag.is_none()
-                        && !mod_cmd
-                        && !mod_shift
-                    {
+                    let in_tile_bg_bounds = hover_ptr.is_some_and(|hp| {
+                        sa_out.inner_rect.contains(hp) && hp.x < sa_out.inner_rect.max.x - 14.0
+                    });
+                    if should_clear_background_click(
+                        ui.ctx().input(|i| i.pointer.primary_clicked()),
+                        tile_interacted,
+                        in_tile_bg_bounds,
+                        matches!(self.modal, ModalState::None),
+                        self.popup_open_on_entry,
+                        egui::Popup::is_any_open(ui.ctx()),
+                        context_action.is_some(),
+                        self.marquee.is_some() || self.marquee_candidate.is_some(),
+                        self.internal_drag.is_some(),
+                        mod_cmd || mod_shift,
+                    ) {
                         self.tabs[self.active_tab].active_pane = side;
                         let pane = self.tabs[self.active_tab].pane_mut(side);
                         pane.selected.clear();
@@ -5545,10 +5700,18 @@ impl VektorApp {
                 .unwrap_or(empty_resp.rect);
             list_clip_rect = Some(union_clip);
 
-            if empty_resp.clicked()
-                && self.marquee.is_none()
-                && self.internal_drag.is_none()
-            {
+            if should_clear_background_click(
+                empty_resp.clicked(),
+                false,
+                true,
+                matches!(self.modal, ModalState::None),
+                self.popup_open_on_entry,
+                egui::Popup::is_any_open(ui.ctx()),
+                context_action.is_some(),
+                self.marquee.is_some() || self.marquee_candidate.is_some(),
+                self.internal_drag.is_some(),
+                mod_cmd || mod_shift,
+            ) {
                 self.tabs[self.active_tab].active_pane = side;
                 self.tabs[self.active_tab].pane_mut(side).selected.clear();
                 self.tabs[self.active_tab].pane_mut(side).selection_anchor = None;
@@ -5652,7 +5815,9 @@ impl VektorApp {
         if let Some(clip) = list_clip_rect {
             if primary_pressed
                 && matches!(self.modal, ModalState::None)
+                && !self.popup_open_on_entry
                 && !egui::Popup::is_any_open(ui.ctx())
+                && context_action.is_none()
                 && self.marquee.is_none()
                 && self.marquee_candidate.is_none()
                 && self.internal_drag.is_none()
@@ -6122,7 +6287,18 @@ impl VektorApp {
         if avail.x > 10.0 && avail.y > 10.0 {
             let empty_resp = ui.allocate_response(Vec2::new(avail.x, avail.y.max(40.0)), Sense::click_and_drag());
             clip_rect = clip_rect.union(empty_resp.rect);
-            if empty_resp.clicked() && self.marquee.is_none() && self.internal_drag.is_none() {
+            if should_clear_background_click(
+                empty_resp.clicked(),
+                false,
+                true,
+                matches!(self.modal, ModalState::None),
+                self.popup_open_on_entry,
+                egui::Popup::is_any_open(ui.ctx()),
+                context_action.is_some(),
+                self.marquee.is_some() || self.marquee_candidate.is_some(),
+                self.internal_drag.is_some(),
+                mod_cmd || mod_shift,
+            ) {
                 let tab = &mut self.tabs[self.active_tab];
                 tab.search_multi.clear();
                 tab.search_selected = None;
@@ -6131,7 +6307,9 @@ impl VektorApp {
         }
         if primary_pressed
             && matches!(self.modal, ModalState::None)
+            && !self.popup_open_on_entry
             && !egui::Popup::is_any_open(ui.ctx())
+            && context_action.is_none()
             && self.marquee.is_none()
             && self.marquee_candidate.is_none()
             && self.internal_drag.is_none()
@@ -6359,11 +6537,15 @@ impl VektorApp {
                         ui.text_edit_singleline(&mut opts.replace);
                     });
                     ui.horizontal(|ui| {
-                        ui.checkbox(
+                        styled_checkbox(
+                            ui,
+                            p,
                             &mut opts.case_sensitive,
                             i18n::tr(ui_lang, "modal-match-case"),
                         );
-                        ui.checkbox(
+                        styled_checkbox(
+                            ui,
+                            p,
                             &mut opts.include_ext,
                             i18n::tr(ui_lang, "modal-include-ext"),
                         );
@@ -6640,397 +6822,1132 @@ impl VektorApp {
             }
             ModalState::Settings => {
                 let mut open = true;
+                let mut close_requested = ctx.input(|i| i.key_pressed(Key::Escape))
+                    && !egui::Popup::is_any_open(ctx);
                 egui::Window::new(i18n::tr(ui_lang, "settings-title"))
                     .open(&mut open)
                     .collapsible(false)
-                    .default_width(480.0)
+                    .resizable(false)
+                    .fixed_size(Vec2::new(680.0, 520.0))
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .show(ctx, |ui| {
-                        ScrollArea::vertical().max_height(460.0).show(ui, |ui| {
                         let mut changed = false;
+                        let footer_h = 38.0;
+                        let body_h = (ui.available_height() - footer_h).max(260.0);
 
-                        ui.label(RichText::new(i18n::tr(ui_lang, "settings-appearance")).strong());
                         ui.horizontal(|ui| {
-                            ui.label(i18n::tr(ui_lang, "settings-language"));
-                            let cur_label = format!(
-                                "{} ({})",
-                                self.settings.language.native_name(),
-                                self.settings.language.code()
-                            );
-                            egui::ComboBox::from_id_salt("settings_language_combo")
-                                .selected_text(cur_label)
-                                .width(230.0)
-                                .show_ui(ui, |ui| {
-                                    for &lang in &Language::ALL {
-                                        let label =
-                                            format!("{} ({})", lang.native_name(), lang.code());
-                                        if ui
-                                            .selectable_value(&mut self.settings.language, lang, label)
-                                            .changed()
-                                        {
-                                            changed = true;
+                            ui.spacing_mut().item_spacing.x = 12.0;
+
+                            // Left navigation sidebar
+                            egui::Frame::new()
+                                .fill(p.sidebar_bg)
+                                .corner_radius(CornerRadius::same(6))
+                                .stroke(Stroke::new(1.0, p.border))
+                                .inner_margin(egui::Margin::same(8))
+                                .show(ui, |ui| {
+                                    ui.set_min_size(Vec2::new(178.0, body_h - 16.0));
+                                    ui.set_max_width(178.0);
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 4.0;
+
+                                        if settings_nav_item(
+                                            ui,
+                                            p,
+                                            self.settings_tab == SettingsTab::Appearance,
+                                            i18n::tr(ui_lang, "settings-appearance"),
+                                            None,
+                                            |painter, r, col| {
+                                                icons::draw_tiles_icon(painter, r, col);
+                                            },
+                                        ) {
+                                            self.settings_tab = SettingsTab::Appearance;
                                         }
-                                    }
-                                });
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(i18n::tr(ui_lang, "settings-theme"));
-                            if ui
-                                .selectable_value(
-                                    &mut self.settings.theme,
-                                    ThemeMode::Light,
-                                    i18n::tr(ui_lang, "settings-theme-light"),
-                                )
-                                .changed()
-                            {
-                                changed = true;
-                            }
-                            if ui
-                                .selectable_value(
-                                    &mut self.settings.theme,
-                                    ThemeMode::Dark,
-                                    i18n::tr(ui_lang, "settings-theme-dark"),
-                                )
-                                .changed()
-                            {
-                                changed = true;
-                            }
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(i18n::tr(ui_lang, "settings-accent"));
-                            for (preset, k) in [
-                                (AccentPreset::Blue, "settings-accent-blue"),
-                                (AccentPreset::Lime, "settings-accent-lime"),
-                                (AccentPreset::Violet, "settings-accent-violet"),
-                                (AccentPreset::Amber, "settings-accent-amber"),
-                            ] {
-                                if ui
-                                    .selectable_value(
-                                        &mut self.settings.accent,
-                                        preset,
-                                        i18n::tr(ui_lang, k),
-                                    )
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                            }
-                            let is_custom = matches!(self.settings.accent, AccentPreset::Custom(_));
-                            let mut custom_rgb = match self.settings.accent {
-                                AccentPreset::Custom(rgb) => rgb,
-                                other => {
-                                    let c = resolve_accent_color(self.settings.theme, other);
-                                    [c.r(), c.g(), c.b()]
-                                }
-                            };
-                            if ui
-                                .selectable_label(is_custom, i18n::tr(ui_lang, "settings-accent-custom"))
-                                .clicked()
-                            {
-                                self.settings.accent = AccentPreset::Custom(custom_rgb);
-                                changed = true;
-                            }
-                            if ui.color_edit_button_srgb(&mut custom_rgb).changed() {
-                                self.settings.accent = AccentPreset::Custom(custom_rgb);
-                                changed = true;
-                            }
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(i18n::tr(ui_lang, "settings-row-density"));
-                            for (dens, k) in [
-                                (RowDensity::Compact, "settings-density-compact"),
-                                (RowDensity::Normal, "settings-density-normal"),
-                                (RowDensity::Comfortable, "settings-density-comfortable"),
-                            ] {
-                                if ui
-                                    .selectable_value(
-                                        &mut self.settings.row_density,
-                                        dens,
-                                        i18n::tr(ui_lang, k),
-                                    )
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                            }
-                        });
-                        if ui
-                            .checkbox(
-                                &mut self.settings.compact_toolbar,
-                                i18n::tr(ui_lang, "settings-compact-toolbar"),
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                        }
-
-                        ui.separator();
-                        ui.label(RichText::new(i18n::tr(ui_lang, "settings-files-search")).strong());
-                        if ui
-                            .checkbox(
-                                &mut self.settings.show_hidden,
-                                i18n::tr(ui_lang, "settings-show-hidden"),
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                            self.refresh_all_folder_tabs();
-                        }
-                        if ui
-                            .checkbox(
-                                &mut self.settings.search_include_hidden,
-                                i18n::tr(ui_lang, "settings-search-hidden"),
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                        if ui
-                            .checkbox(
-                                &mut self.settings.show_extensions,
-                                i18n::tr(ui_lang, "settings-show-extensions"),
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                        if ui
-                            .checkbox(
-                                &mut self.settings.show_media_thumbnails,
-                                i18n::tr(ui_lang, "settings-show-thumbnails"),
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                            if !self.settings.show_media_thumbnails {
-                                self.thumbs.clear();
-                            }
-                        }
-                        if ui
-                            .checkbox(
-                                &mut self.settings.folders_first,
-                                i18n::tr(ui_lang, "settings-folders-first"),
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                            self.resort_all_folder_tabs();
-                        }
-
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(i18n::tr(ui_lang, "settings-on-startup"));
-                            if ui
-                                .selectable_label(
-                                    matches!(self.settings.start_view, StartView::Home),
-                                    i18n::tr(ui_lang, "common-home"),
-                                )
-                                .clicked()
-                            {
-                                self.settings.start_view = StartView::Home;
-                                changed = true;
-                            }
-                            if ui
-                                .selectable_label(
-                                    matches!(self.settings.start_view, StartView::LastFolder),
-                                    i18n::tr(ui_lang, "settings-start-last"),
-                                )
-                                .clicked()
-                            {
-                                self.settings.start_view = StartView::LastFolder;
-                                changed = true;
-                            }
-                        });
-
-                        ui.separator();
-                        ui.label(RichText::new(i18n::tr(ui_lang, "settings-indexed-roots")).strong());
-                        let mut remove_idx = None;
-                        for (i, root) in self.settings.indexed_roots.iter().enumerate() {
-                            ui.horizontal(|ui| {
-                                ui.label(root.to_string_lossy().to_string());
-                                if ui.button("x").clicked() {
-                                    remove_idx = Some(i);
-                                }
-                            });
-                        }
-                        if let Some(i) = remove_idx {
-                            self.settings.indexed_roots.remove(i);
-                            changed = true;
-                        }
-
-                        ui.horizontal_wrapped(|ui| {
-                            let hint = if cfg!(target_os = "windows") {
-                                "D:\\ ..."
-                            } else if cfg!(target_os = "macos") {
-                                "/Volumes/SSD ..."
-                            } else {
-                                "/mnt/data ..."
-                            };
-                            ui.add(TextEdit::singleline(&mut self.new_root_input).hint_text(hint));
-                            if ui.button(i18n::tr(ui_lang, "common-add")).clicked() {
-                                let raw = self.new_root_input.trim();
-                                if !raw.is_empty() {
-                                    let p = expand_tilde(raw);
-                                    if !p.exists() {
-                                        self.set_notice(
-                                            format!(
-                                                "{}: {}",
-                                                i18n::tr(ui_lang, "nav-path-not-found"),
-                                                p.display()
-                                            ),
-                                            true,
-                                        );
-                                    } else if self.settings.indexed_roots.contains(&p) {
-                                        self.set_notice(
-                                            i18n::tr(ui_lang, "notice-root-exists"),
-                                            false,
-                                        );
-                                    } else {
-                                        self.settings.indexed_roots.push(p);
-                                        self.new_root_input.clear();
-                                        changed = true;
-                                    }
-                                }
-                            }
-                            if ui
-                                .button(i18n::tr(ui_lang, "settings-rebuild-index"))
-                                .clicked()
-                            {
-                                self.watcher_warn_shown = false;
-                                self.index_mgr
-                                    .trigger_rescan(self.settings.indexed_roots.clone());
-                            }
-                        });
-
-                        if let Ok(guard) = self.index_mgr.watcher_warning.try_read()
-                            && let Some(ref warn) = *guard
-                        {
-                            ui.add_space(6.0);
-                            ui.label(RichText::new(warn).size(11.5).color(p.danger));
-                        }
-
-                        ui.separator();
-                        ui.label(RichText::new(i18n::tr(ui_lang, "settings-updates")).strong());
-                        ui.label(
-                            RichText::new(format!(
-                                "{} v{CURRENT_VERSION}",
-                                i18n::tr(ui_lang, "settings-current-version")
-                            ))
-                            .size(11.5)
-                            .color(p.text_secondary),
-                        );
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(i18n::tr(ui_lang, "settings-mode"));
-                            for (mode, k) in [
-                                (AutoUpdateMode::Auto, "settings-update-auto"),
-                                (AutoUpdateMode::NotifyOnly, "settings-update-notify"),
-                                (AutoUpdateMode::Disabled, "settings-update-off"),
-                            ] {
-                                if ui
-                                    .selectable_value(
-                                        &mut self.settings.auto_update,
-                                        mode,
-                                        i18n::tr(ui_lang, k),
-                                    )
-                                    .changed()
-                                {
-                                    changed = true;
-                                    if mode == AutoUpdateMode::Auto
-                                        && matches!(
+                                        if settings_nav_item(
+                                            ui,
+                                            p,
+                                            self.settings_tab == SettingsTab::Files,
+                                            i18n::tr(ui_lang, "settings-files-search"),
+                                            None,
+                                            |painter, r, col| {
+                                                icons::draw_search_icon(painter, r, col);
+                                            },
+                                        ) {
+                                            self.settings_tab = SettingsTab::Files;
+                                        }
+                                        if settings_nav_item(
+                                            ui,
+                                            p,
+                                            self.settings_tab == SettingsTab::Indexing,
+                                            i18n::tr(ui_lang, "settings-indexed-roots"),
+                                            None,
+                                            |painter, r, col| {
+                                                icons::draw_drive_icon(painter, r, p, false);
+                                                let _ = col;
+                                            },
+                                        ) {
+                                            self.settings_tab = SettingsTab::Indexing;
+                                        }
+                                        #[cfg(target_os = "macos")]
+                                        {
+                                            let perm_dot = match self.full_disk_access {
+                                                FullDiskAccessState::Granted => {
+                                                    Some(Color32::from_rgb(46, 160, 67))
+                                                }
+                                                FullDiskAccessState::Denied => {
+                                                    Some(p.drive_bar_warn)
+                                                }
+                                                FullDiskAccessState::Unknown => None,
+                                            };
+                                            if settings_nav_item(
+                                                ui,
+                                                p,
+                                                self.settings_tab == SettingsTab::Permissions,
+                                                i18n::tr(ui_lang, "settings-macos-permissions"),
+                                                perm_dot,
+                                                |painter, r, col| {
+                                                    icons::draw_gear_icon(painter, r, col);
+                                                },
+                                            ) {
+                                                self.full_disk_access =
+                                                    detect_macos_full_disk_access();
+                                                self.settings_tab = SettingsTab::Permissions;
+                                            }
+                                        }
+                                        let update_dot = matches!(
                                             self.update_status,
                                             UpdateStatus::Available { .. }
+                                                | UpdateStatus::ReadyToInstall { .. }
                                         )
-                                    {
-                                        self.updater.download_available();
-                                    }
-                                }
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            let busy = matches!(
-                                self.update_status,
-                                UpdateStatus::Checking | UpdateStatus::Downloading { .. }
-                            );
-                            if ui
-                                .add_enabled(
-                                    !busy,
-                                    egui::Button::new(i18n::tr(ui_lang, "settings-check-now")),
-                                )
-                                .clicked()
-                            {
-                                self.updater
-                                    .check_now(self.settings.auto_update == AutoUpdateMode::Auto);
-                            }
+                                        .then_some(p.accent);
+                                        if settings_nav_item(
+                                            ui,
+                                            p,
+                                            self.settings_tab == SettingsTab::Updates,
+                                            i18n::tr(ui_lang, "settings-updates"),
+                                            update_dot,
+                                            |painter, r, col| {
+                                                icons::draw_refresh_icon(painter, r, col);
+                                            },
+                                        ) {
+                                            self.settings_tab = SettingsTab::Updates;
+                                        }
+                                    });
+                                });
 
-                            match self.update_status.clone() {
-                                UpdateStatus::Idle => {}
-                                UpdateStatus::Checking => {
-                                    ui.label(
-                                        RichText::new(i18n::tr(ui_lang, "settings-checking"))
-                                        .size(11.5)
-                                        .color(p.text_secondary),
-                                    );
-                                }
-                                UpdateStatus::Downloading { version } => {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} v{version}...",
-                                            i18n::tr(ui_lang, "settings-downloading")
-                                        ))
-                                        .size(11.5)
-                                        .color(p.accent),
-                                    );
-                                }
-                                UpdateStatus::Available { version, .. } => {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} v{version}",
-                                            i18n::tr(ui_lang, "settings-available")
-                                        ))
-                                        .size(11.5)
-                                        .color(p.accent),
-                                    );
+                            // Right tab content
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(ui.available_width(), body_h),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ScrollArea::vertical()
+                                        .id_salt("settings_tab_scroll")
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.spacing_mut().item_spacing.y = 10.0;
+
+                                            match self.settings_tab {
+                                                SettingsTab::Appearance => {
+                                                    ui.label(
+                                                        RichText::new(i18n::tr(
+                                                            ui_lang,
+                                                            "settings-appearance",
+                                                        ))
+                                                        .size(16.0)
+                                                        .strong()
+                                                        .color(p.text_primary),
+                                                    );
+
+                                                    settings_card(ui, p, None, |ui| {
+                                                        settings_kv_row(
+                                                            ui,
+                                                            i18n::tr(ui_lang, "settings-language"),
+                                                            |ui| {
+                                                                let cur_label = format!(
+                                                                    "{} ({})",
+                                                                    self.settings
+                                                                        .language
+                                                                        .native_name(),
+                                                                    self.settings.language.code()
+                                                                );
+                                                                egui::ComboBox::from_id_salt(
+                                                                    "settings_language_combo",
+                                                                )
+                                                                .selected_text(cur_label)
+                                                                .width(210.0)
+                                                                .show_ui(ui, |ui| {
+                                                                    for &lang in &Language::ALL {
+                                                                        let label = format!(
+                                                                            "{} ({})",
+                                                                            lang.native_name(),
+                                                                            lang.code()
+                                                                        );
+                                                                        if ui
+                                                                            .selectable_value(
+                                                                                &mut self
+                                                                                    .settings
+                                                                                    .language,
+                                                                                lang,
+                                                                                label,
+                                                                            )
+                                                                            .changed()
+                                                                        {
+                                                                            changed = true;
+                                                                        }
+                                                                    }
+                                                                });
+                                                            },
+                                                        );
+
+                                                        ui.separator();
+
+                                                        settings_kv_row(
+                                                            ui,
+                                                            i18n::tr(ui_lang, "settings-theme"),
+                                                            |ui| {
+                                                                ui.horizontal(|ui| {
+                                                                    ui.spacing_mut().item_spacing.x =
+                                                                        6.0;
+                                                                    if settings_segment_btn(
+                                                                        ui,
+                                                                        p,
+                                                                        self.settings.theme
+                                                                            == ThemeMode::Dark,
+                                                                        i18n::tr(
+                                                                            ui_lang,
+                                                                            "settings-theme-dark",
+                                                                        ),
+                                                                    )
+                                                                    .clicked()
+                                                                    {
+                                                                        self.settings.theme =
+                                                                            ThemeMode::Dark;
+                                                                        changed = true;
+                                                                    }
+                                                                    if settings_segment_btn(
+                                                                        ui,
+                                                                        p,
+                                                                        self.settings.theme
+                                                                            == ThemeMode::Light,
+                                                                        i18n::tr(
+                                                                            ui_lang,
+                                                                            "settings-theme-light",
+                                                                        ),
+                                                                    )
+                                                                    .clicked()
+                                                                    {
+                                                                        self.settings.theme =
+                                                                            ThemeMode::Light;
+                                                                        changed = true;
+                                                                    }
+                                                                });
+                                                            },
+                                                        );
+                                                    });
+
+                                                    settings_card(
+                                                        ui,
+                                                        p,
+                                                        Some(i18n::tr(ui_lang, "settings-accent")),
+                                                        |ui| {
+                                                            let mut custom_rgb = match self
+                                                                .settings
+                                                                .accent
+                                                            {
+                                                                AccentPreset::Custom(rgb) => rgb,
+                                                                other => {
+                                                                    let c = resolve_accent_color(
+                                                                        self.settings.theme,
+                                                                        other,
+                                                                    );
+                                                                    [c.r(), c.g(), c.b()]
+                                                                }
+                                                            };
+                                                            ui.horizontal_wrapped(|ui| {
+                                                                ui.spacing_mut().item_spacing =
+                                                                    Vec2::new(6.0, 6.0);
+                                                                for (preset, k) in [
+                                                                    (
+                                                                        AccentPreset::Blue,
+                                                                        "settings-accent-blue",
+                                                                    ),
+                                                                    (
+                                                                        AccentPreset::Lime,
+                                                                        "settings-accent-lime",
+                                                                    ),
+                                                                    (
+                                                                        AccentPreset::Violet,
+                                                                        "settings-accent-violet",
+                                                                    ),
+                                                                    (
+                                                                        AccentPreset::Amber,
+                                                                        "settings-accent-amber",
+                                                                    ),
+                                                                ] {
+                                                                    let swatch =
+                                                                        resolve_accent_color(
+                                                                            self.settings.theme,
+                                                                            preset,
+                                                                        );
+                                                                    if settings_accent_btn(
+                                                                        ui,
+                                                                        p,
+                                                                        self.settings.accent
+                                                                            == preset,
+                                                                        swatch,
+                                                                        i18n::tr(ui_lang, k),
+                                                                    )
+                                                                    .clicked()
+                                                                    {
+                                                                        self.settings.accent =
+                                                                            preset;
+                                                                        changed = true;
+                                                                    }
+                                                                }
+
+                                                                let is_custom_btn = matches!(
+                                                                    self.settings.accent,
+                                                                    AccentPreset::Custom(_)
+                                                                );
+                                                                let custom_col = Color32::from_rgb(
+                                                                    custom_rgb[0],
+                                                                    custom_rgb[1],
+                                                                    custom_rgb[2],
+                                                                );
+                                                                if settings_accent_btn(
+                                                                    ui,
+                                                                    p,
+                                                                    is_custom_btn,
+                                                                    custom_col,
+                                                                    i18n::tr(
+                                                                        ui_lang,
+                                                                        "settings-accent-custom",
+                                                                    ),
+                                                                )
+                                                                .clicked()
+                                                                {
+                                                                    self.settings.accent =
+                                                                        AccentPreset::Custom(
+                                                                            custom_rgb,
+                                                                        );
+                                                                    changed = true;
+                                                                }
+                                                            });
+
+                                                            if matches!(
+                                                                self.settings.accent,
+                                                                AccentPreset::Custom(_)
+                                                            ) {
+                                                                ui.separator();
+                                                                let (pick_changed, pick_committed) =
+                                                                    render_color_picker_panel(
+                                                                        ui,
+                                                                        p,
+                                                                        "settings_accent_picker",
+                                                                        &mut custom_rgb,
+                                                                        Vec2::new(192.0, 92.0),
+                                                                        true,
+                                                                    );
+                                                                if pick_changed || pick_committed {
+                                                                    self.settings.accent =
+                                                                        AccentPreset::Custom(
+                                                                            custom_rgb,
+                                                                        );
+                                                                }
+                                                                if pick_committed {
+                                                                    changed = true;
+                                                                }
+                                                            }
+                                                        },
+                                                    );
+
+                                                    settings_card(ui, p, None, |ui| {
+                                                        settings_kv_row(
+                                                            ui,
+                                                            i18n::tr(
+                                                                ui_lang,
+                                                                "settings-row-density",
+                                                            ),
+                                                            |ui| {
+                                                                ui.horizontal(|ui| {
+                                                                    ui.spacing_mut().item_spacing.x =
+                                                                        6.0;
+                                                                    for (dens, k) in [
+                                                                        (
+                                                                            RowDensity::Compact,
+                                                                            "settings-density-compact",
+                                                                        ),
+                                                                        (
+                                                                            RowDensity::Normal,
+                                                                            "settings-density-normal",
+                                                                        ),
+                                                                        (
+                                                                            RowDensity::Comfortable,
+                                                                            "settings-density-comfortable",
+                                                                        ),
+                                                                    ] {
+                                                                        if settings_segment_btn(
+                                                                            ui,
+                                                                            p,
+                                                                            self.settings.row_density
+                                                                                == dens,
+                                                                            i18n::tr(ui_lang, k),
+                                                                        )
+                                                                        .clicked()
+                                                                        {
+                                                                            self.settings
+                                                                                .row_density = dens;
+                                                                            changed = true;
+                                                                        }
+                                                                    }
+                                                                });
+                                                            },
+                                                        );
+
+                                                        ui.separator();
+
+                                                        settings_kv_row(
+                                                            ui,
+                                                            i18n::tr(
+                                                                ui_lang,
+                                                                "settings-tile-icon-size",
+                                                            ),
+                                                            |ui| {
+                                                                let s_resp = ui.add(
+                                                                    egui::Slider::new(
+                                                                        &mut self
+                                                                            .settings
+                                                                            .tile_icon_size,
+                                                                        24..=72,
+                                                                    )
+                                                                    .step_by(2.0)
+                                                                    .suffix(" px"),
+                                                                );
+                                                                if s_resp.drag_stopped()
+                                                                    || (s_resp.changed()
+                                                                        && !ui.ctx().input(|i| {
+                                                                            i.pointer.primary_down()
+                                                                        }))
+                                                                {
+                                                                    changed = true;
+                                                                }
+                                                            },
+                                                        );
+
+                                                        settings_kv_row(
+                                                            ui,
+                                                            i18n::tr(
+                                                                ui_lang,
+                                                                "settings-tile-name-chars",
+                                                            ),
+                                                            |ui| {
+                                                                let s_resp = ui.add(
+                                                                    egui::Slider::new(
+                                                                        &mut self
+                                                                            .settings
+                                                                            .tile_name_chars,
+                                                                        12..=64,
+                                                                    )
+                                                                    .step_by(2.0),
+                                                                );
+                                                                if s_resp.drag_stopped()
+                                                                    || (s_resp.changed()
+                                                                        && !ui.ctx().input(|i| {
+                                                                            i.pointer.primary_down()
+                                                                        }))
+                                                                {
+                                                                    changed = true;
+                                                                }
+                                                            },
+                                                        );
+
+                                                        ui.separator();
+
+                                                        if settings_toggle_row(
+                                                            ui,
+                                                            p,
+                                                            i18n::tr(
+                                                                ui_lang,
+                                                                "settings-compact-toolbar",
+                                                            ),
+                                                            &mut self.settings.compact_toolbar,
+                                                        ) {
+                                                            changed = true;
+                                                        }
+                                                    });
+                                                }
+                                                SettingsTab::Files => {
+                                                    ui.label(
+                                                        RichText::new(i18n::tr(
+                                                            ui_lang,
+                                                            "settings-files-search",
+                                                        ))
+                                                        .size(16.0)
+                                                        .strong()
+                                                        .color(p.text_primary),
+                                                    );
+
+                                                    settings_card(ui, p, None, |ui| {
+                                                        if settings_toggle_row(
+                                                            ui,
+                                                            p,
+                                                            i18n::tr(
+                                                                ui_lang,
+                                                                "settings-show-hidden",
+                                                            ),
+                                                            &mut self.settings.show_hidden,
+                                                        ) {
+                                                            changed = true;
+                                                            self.refresh_all_folder_tabs();
+                                                        }
+                                                        ui.separator();
+                                                        if settings_toggle_row(
+                                                            ui,
+                                                            p,
+                                                            i18n::tr(
+                                                                ui_lang,
+                                                                "settings-search-hidden",
+                                                            ),
+                                                            &mut self
+                                                                .settings
+                                                                .search_include_hidden,
+                                                        ) {
+                                                            changed = true;
+                                                        }
+                                                        ui.separator();
+                                                        if settings_toggle_row(
+                                                            ui,
+                                                            p,
+                                                            i18n::tr(
+                                                                ui_lang,
+                                                                "settings-show-extensions",
+                                                            ),
+                                                            &mut self.settings.show_extensions,
+                                                        ) {
+                                                            changed = true;
+                                                        }
+                                                        ui.separator();
+                                                        if settings_toggle_row(
+                                                            ui,
+                                                            p,
+                                                            i18n::tr(
+                                                                ui_lang,
+                                                                "settings-show-thumbnails",
+                                                            ),
+                                                            &mut self
+                                                                .settings
+                                                                .show_media_thumbnails,
+                                                        ) {
+                                                            changed = true;
+                                                            if !self.settings.show_media_thumbnails
+                                                            {
+                                                                self.thumbs.clear();
+                                                            }
+                                                        }
+                                                        ui.separator();
+                                                        if settings_toggle_row(
+                                                            ui,
+                                                            p,
+                                                            i18n::tr(
+                                                                ui_lang,
+                                                                "settings-folders-first",
+                                                            ),
+                                                            &mut self.settings.folders_first,
+                                                        ) {
+                                                            changed = true;
+                                                            self.resort_all_folder_tabs();
+                                                        }
+                                                    });
+
+                                                    settings_card(ui, p, None, |ui| {
+                                                        settings_kv_row(
+                                                            ui,
+                                                            i18n::tr(
+                                                                ui_lang,
+                                                                "settings-on-startup",
+                                                            ),
+                                                            |ui| {
+                                                                ui.horizontal(|ui| {
+                                                                    ui.spacing_mut().item_spacing.x =
+                                                                        6.0;
+                                                                    if settings_segment_btn(
+                                                                        ui,
+                                                                        p,
+                                                                        matches!(
+                                                                            self.settings.start_view,
+                                                                            StartView::Home
+                                                                        ),
+                                                                        i18n::tr(
+                                                                            ui_lang,
+                                                                            "common-home",
+                                                                        ),
+                                                                    )
+                                                                    .clicked()
+                                                                    {
+                                                                        self.settings.start_view =
+                                                                            StartView::Home;
+                                                                        changed = true;
+                                                                    }
+                                                                    if settings_segment_btn(
+                                                                        ui,
+                                                                        p,
+                                                                        matches!(
+                                                                            self.settings.start_view,
+                                                                            StartView::LastFolder
+                                                                        ),
+                                                                        i18n::tr(
+                                                                            ui_lang,
+                                                                            "settings-start-last",
+                                                                        ),
+                                                                    )
+                                                                    .clicked()
+                                                                    {
+                                                                        self.settings.start_view =
+                                                                            StartView::LastFolder;
+                                                                        changed = true;
+                                                                    }
+                                                                });
+                                                            },
+                                                        );
+                                                    });
+                                                }
+                                                SettingsTab::Indexing => {
+                                                    ui.label(
+                                                        RichText::new(i18n::tr(
+                                                            ui_lang,
+                                                            "settings-indexed-roots",
+                                                        ))
+                                                        .size(16.0)
+                                                        .strong()
+                                                        .color(p.text_primary),
+                                                    );
+
+                                                    settings_card(ui, p, None, |ui| {
+                                                        let mut remove_idx = None;
+                                                        for (i, root) in self
+                                                            .settings
+                                                            .indexed_roots
+                                                            .iter()
+                                                            .enumerate()
+                                                        {
+                                                            egui::Frame::new()
+                                                                .fill(p.window_bg)
+                                                                .corner_radius(CornerRadius::same(5))
+                                                                .stroke(Stroke::new(1.0, p.border))
+                                                                .inner_margin(
+                                                                    egui::Margin::symmetric(10, 6),
+                                                                )
+                                                                .show(ui, |ui| {
+                                                                    ui.set_width(
+                                                                        ui.available_width(),
+                                                                    );
+                                                                    ui.horizontal(|ui| {
+                                                                        let (ir, _) =
+                                                                            ui.allocate_exact_size(
+                                                                                Vec2::splat(16.0),
+                                                                                Sense::hover(),
+                                                                            );
+                                                                        icons::draw_folder_icon(
+                                                                            ui.painter(),
+                                                                            ir,
+                                                                            p,
+                                                                            false,
+                                                                        );
+                                                                        ui.label(
+                                                                            RichText::new(
+                                                                                root.to_string_lossy()
+                                                                                    .to_string(),
+                                                                            )
+                                                                            .size(12.5)
+                                                                            .color(p.text_primary),
+                                                                        );
+                                                                        ui.with_layout(
+                                                                            Layout::right_to_left(
+                                                                                Align::Center,
+                                                                            ),
+                                                                            |ui| {
+                                                                                if ui
+                                                                                    .add(
+                                                                                        egui::Button::new(
+                                                                                            RichText::new("x")
+                                                                                                .size(11.5)
+                                                                                                .color(p.text_secondary),
+                                                                                        )
+                                                                                        .frame(false),
+                                                                                    )
+                                                                                    .clicked()
+                                                                                {
+                                                                                    remove_idx =
+                                                                                        Some(i);
+                                                                                }
+                                                                            },
+                                                                        );
+                                                                    });
+                                                                });
+                                                        }
+                                                        if let Some(i) = remove_idx {
+                                                            self.settings.indexed_roots.remove(i);
+                                                            changed = true;
+                                                        }
+
+                                                        ui.add_space(4.0);
+                                                        let hint = if cfg!(target_os = "windows") {
+                                                            "D:\\ ..."
+                                                        } else if cfg!(target_os = "macos") {
+                                                            "/Volumes/SSD ..."
+                                                        } else {
+                                                            "/mnt/data ..."
+                                                        };
+                                                        let mut submit_add = false;
+                                                        ui.horizontal(|ui| {
+                                                            let add_w = 88.0;
+                                                            let edit_w = (ui.available_width()
+                                                                - add_w
+                                                                - 8.0)
+                                                                .max(120.0);
+                                                            let resp = ui.add_sized(
+                                                                Vec2::new(edit_w, 26.0),
+                                                                TextEdit::singleline(
+                                                                    &mut self.new_root_input,
+                                                                )
+                                                                .hint_text(hint),
+                                                            );
+                                                            if resp.lost_focus()
+                                                                && ui.input(|i| {
+                                                                    i.key_pressed(Key::Enter)
+                                                                })
+                                                            {
+                                                                submit_add = true;
+                                                            }
+                                                            if ui
+                                                                .add_sized(
+                                                                    Vec2::new(add_w, 26.0),
+                                                                    egui::Button::new(i18n::tr(
+                                                                        ui_lang,
+                                                                        "common-add",
+                                                                    )),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                submit_add = true;
+                                                            }
+                                                        });
+                                                        if submit_add {
+                                                            let raw = self.new_root_input.trim();
+                                                            if !raw.is_empty() {
+                                                                let root_path = expand_tilde(raw);
+                                                                if !root_path.exists() {
+                                                                    self.set_notice(
+                                                                        format!(
+                                                                            "{}: {}",
+                                                                            i18n::tr(
+                                                                                ui_lang,
+                                                                                "nav-path-not-found"
+                                                                            ),
+                                                                            root_path.display()
+                                                                        ),
+                                                                        true,
+                                                                    );
+                                                                } else if self
+                                                                    .settings
+                                                                    .indexed_roots
+                                                                    .contains(&root_path)
+                                                                {
+                                                                    self.set_notice(
+                                                                        i18n::tr(
+                                                                            ui_lang,
+                                                                            "notice-root-exists",
+                                                                        ),
+                                                                        false,
+                                                                    );
+                                                                } else {
+                                                                    self.settings
+                                                                        .indexed_roots
+                                                                        .push(root_path);
+                                                                    self.new_root_input.clear();
+                                                                    changed = true;
+                                                                }
+                                                            }
+                                                        }
+                                                    });
+
+                                                    settings_card(ui, p, None, |ui| {
+                                                        ui.horizontal(|ui| {
+                                                            if ui
+                                                                .button(i18n::tr(
+                                                                    ui_lang,
+                                                                    "settings-rebuild-index",
+                                                                ))
+                                                                .clicked()
+                                                            {
+                                                                self.watcher_warn_shown = false;
+                                                                self.index_mgr.trigger_rescan(
+                                                                    self.settings
+                                                                        .indexed_roots
+                                                                        .clone(),
+                                                                );
+                                                            }
+                                                            if self
+                                                                .index_mgr
+                                                                .is_scanning
+                                                                .load(Ordering::Relaxed)
+                                                            {
+                                                                ui.label(
+                                                                    RichText::new(i18n::tr(
+                                                                        ui_lang,
+                                                                        "search-searching",
+                                                                    ))
+                                                                    .size(12.0)
+                                                                    .color(p.accent),
+                                                                );
+                                                            }
+                                                        });
+
+                                                        if let Ok(guard) = self
+                                                            .index_mgr
+                                                            .watcher_warning
+                                                            .try_read()
+                                                            && let Some(ref warn) = *guard
+                                                        {
+                                                            ui.add_space(6.0);
+                                                            ui.label(
+                                                                RichText::new(warn)
+                                                                    .size(11.5)
+                                                                    .color(p.danger),
+                                                            );
+                                                        }
+                                                    });
+                                                }
+                                                #[cfg(target_os = "macos")]
+                                                SettingsTab::Permissions => {
+                                                    ui.label(
+                                                        RichText::new(i18n::tr(
+                                                            ui_lang,
+                                                            "settings-macos-permissions",
+                                                        ))
+                                                        .size(16.0)
+                                                        .strong()
+                                                        .color(p.text_primary),
+                                                    );
+
+                                                    settings_card(ui, p, None, |ui| {
+                                                        let (status_key, status_color) =
+                                                            match self.full_disk_access {
+                                                                FullDiskAccessState::Granted => (
+                                                                    "settings-fda-granted",
+                                                                    Color32::from_rgb(46, 160, 67),
+                                                                ),
+                                                                FullDiskAccessState::Denied => (
+                                                                    "settings-fda-denied",
+                                                                    p.drive_bar_warn,
+                                                                ),
+                                                                FullDiskAccessState::Unknown => (
+                                                                    "settings-fda-unknown",
+                                                                    p.text_secondary,
+                                                                ),
+                                                            };
+
+                                                        ui.horizontal(|ui| {
+                                                            let (dot_r, _) =
+                                                                ui.allocate_exact_size(
+                                                                    Vec2::splat(10.0),
+                                                                    Sense::hover(),
+                                                                );
+                                                            ui.painter().circle_filled(
+                                                                dot_r.center(),
+                                                                4.5,
+                                                                status_color,
+                                                            );
+                                                            ui.label(
+                                                                RichText::new(i18n::tr(
+                                                                    ui_lang,
+                                                                    status_key,
+                                                                ))
+                                                                .size(13.5)
+                                                                .color(status_color)
+                                                                .strong(),
+                                                            );
+                                                        });
+
+                                                        ui.label(
+                                                            RichText::new(i18n::tr(
+                                                                ui_lang,
+                                                                "settings-fda-hint",
+                                                            ))
+                                                            .size(12.0)
+                                                            .color(p.text_secondary),
+                                                        );
+
+                                                        ui.add_space(4.0);
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                                            let emphasize = matches!(
+                                                                self.full_disk_access,
+                                                                FullDiskAccessState::Denied
+                                                            );
+                                                            let open_btn = if emphasize {
+                                                                egui::Button::new(
+                                                                    RichText::new(i18n::tr(
+                                                                        ui_lang,
+                                                                        "settings-fda-open",
+                                                                    ))
+                                                                    .strong()
+                                                                    .color(p.text_primary),
+                                                                )
+                                                                .fill(p.selected_bg)
+                                                                .stroke(Stroke::new(1.5, p.accent))
+                                                            } else {
+                                                                egui::Button::new(i18n::tr(
+                                                                    ui_lang,
+                                                                    "settings-fda-open",
+                                                                ))
+                                                            };
+                                                            if ui.add(open_btn).clicked()
+                                                                && let Err(err) =
+                                                                    open_macos_full_disk_access_settings()
+                                                            {
+                                                                self.set_notice(err, true);
+                                                            }
+                                                            if ui
+                                                                .button(i18n::tr(
+                                                                    ui_lang,
+                                                                    "settings-fda-recheck",
+                                                                ))
+                                                                .clicked()
+                                                            {
+                                                                self.full_disk_access =
+                                                                    detect_macos_full_disk_access();
+                                                            }
+                                                        });
+                                                    });
+                                                }
+                                                SettingsTab::Updates => {
+                                                    ui.label(
+                                                        RichText::new(i18n::tr(
+                                                            ui_lang,
+                                                            "settings-updates",
+                                                        ))
+                                                        .size(16.0)
+                                                        .strong()
+                                                        .color(p.text_primary),
+                                                    );
+
+                                                    settings_card(ui, p, None, |ui| {
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "{} v{CURRENT_VERSION}",
+                                                                i18n::tr(
+                                                                    ui_lang,
+                                                                    "settings-current-version"
+                                                                )
+                                                            ))
+                                                            .size(13.0)
+                                                            .strong()
+                                                            .color(p.text_primary),
+                                                        );
+
+                                                        ui.add_space(4.0);
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                                            let busy = matches!(
+                                                                self.update_status,
+                                                                UpdateStatus::Checking
+                                                                    | UpdateStatus::Downloading { .. }
+                                                            );
+                                                            if ui
+                                                                .add_enabled(
+                                                                    !busy,
+                                                                    egui::Button::new(i18n::tr(
+                                                                        ui_lang,
+                                                                        "settings-check-now",
+                                                                    )),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                self.updater.check_now(
+                                                                    self.settings.auto_update
+                                                                        == AutoUpdateMode::Auto,
+                                                                );
+                                                            }
+
+                                                            match self.update_status.clone() {
+                                                                UpdateStatus::Idle => {}
+                                                                UpdateStatus::Checking => {
+                                                                    ui.label(
+                                                                        RichText::new(i18n::tr(
+                                                                            ui_lang,
+                                                                            "settings-checking",
+                                                                        ))
+                                                                        .size(12.0)
+                                                                        .color(p.text_secondary),
+                                                                    );
+                                                                }
+                                                                UpdateStatus::Downloading {
+                                                                    version,
+                                                                } => {
+                                                                    ui.label(
+                                                                        RichText::new(format!(
+                                                                            "{} v{version}...",
+                                                                            i18n::tr(
+                                                                                ui_lang,
+                                                                                "settings-downloading"
+                                                                            )
+                                                                        ))
+                                                                        .size(12.0)
+                                                                        .color(p.accent),
+                                                                    );
+                                                                }
+                                                                UpdateStatus::Available {
+                                                                    version,
+                                                                    ..
+                                                                } => {
+                                                                    ui.label(
+                                                                        RichText::new(format!(
+                                                                            "{} v{version}",
+                                                                            i18n::tr(
+                                                                                ui_lang,
+                                                                                "settings-available"
+                                                                            )
+                                                                        ))
+                                                                        .size(12.0)
+                                                                        .color(p.accent),
+                                                                    );
+                                                                    if ui
+                                                                        .button(i18n::tr(
+                                                                            ui_lang,
+                                                                            "settings-download",
+                                                                        ))
+                                                                        .clicked()
+                                                                    {
+                                                                        self.updater
+                                                                            .download_available();
+                                                                    }
+                                                                }
+                                                                UpdateStatus::ReadyToInstall {
+                                                                    version,
+                                                                } => {
+                                                                    ui.label(
+                                                                        RichText::new(format!(
+                                                                            "v{version} {}",
+                                                                            i18n::tr(
+                                                                                ui_lang,
+                                                                                "settings-ready-to-install"
+                                                                            )
+                                                                        ))
+                                                                        .size(12.0)
+                                                                        .color(p.accent),
+                                                                    );
+                                                                    if ui
+                                                                        .button(i18n::tr(
+                                                                            ui_lang,
+                                                                            "settings-restart-update",
+                                                                        ))
+                                                                        .clicked()
+                                                                    {
+                                                                        self.trigger_update_restart(
+                                                                            ctx,
+                                                                        );
+                                                                    }
+                                                                }
+                                                                UpdateStatus::UpToDate { .. } => {
+                                                                    ui.label(
+                                                                        RichText::new(i18n::tr(
+                                                                            ui_lang,
+                                                                            "settings-up-to-date",
+                                                                        ))
+                                                                        .size(12.0)
+                                                                        .color(Color32::from_rgb(
+                                                                            46, 160, 67,
+                                                                        )),
+                                                                    );
+                                                                }
+                                                                UpdateStatus::Error(err) => {
+                                                                    ui.label(
+                                                                        RichText::new(err)
+                                                                            .size(12.0)
+                                                                            .color(p.danger),
+                                                                    );
+                                                                }
+                                                            }
+                                                        });
+                                                    });
+
+                                                    settings_card(
+                                                        ui,
+                                                        p,
+                                                        Some(i18n::tr(ui_lang, "settings-mode")),
+                                                        |ui| {
+                                                            ui.vertical(|ui| {
+                                                                ui.spacing_mut().item_spacing.y =
+                                                                    6.0;
+                                                                for (mode, k) in [
+                                                                    (
+                                                                        AutoUpdateMode::Auto,
+                                                                        "settings-update-auto",
+                                                                    ),
+                                                                    (
+                                                                        AutoUpdateMode::NotifyOnly,
+                                                                        "settings-update-notify",
+                                                                    ),
+                                                                    (
+                                                                        AutoUpdateMode::Disabled,
+                                                                        "settings-update-off",
+                                                                    ),
+                                                                ] {
+                                                                    if settings_segment_btn(
+                                                                        ui,
+                                                                        p,
+                                                                        self.settings.auto_update
+                                                                            == mode,
+                                                                        i18n::tr(ui_lang, k),
+                                                                    )
+                                                                    .clicked()
+                                                                    {
+                                                                        self.settings.auto_update =
+                                                                            mode;
+                                                                        changed = true;
+                                                                        if mode
+                                                                            == AutoUpdateMode::Auto
+                                                                            && matches!(
+                                                                                self.update_status,
+                                                                                UpdateStatus::Available { .. }
+                                                                            )
+                                                                        {
+                                                                            self.updater
+                                                                                .download_available();
+                                                                        }
+                                                                    }
+                                                                }
+                                                            });
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                        });
+                                },
+                            );
+                        });
+
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if ui
-                                        .button(i18n::tr(ui_lang, "settings-download"))
-                                        .clicked()
-                                    {
-                                        self.updater.download_available();
-                                    }
+                                    .add_sized(
+                                        Vec2::new(96.0, 26.0),
+                                        egui::Button::new(i18n::tr(ui_lang, "common-close")),
+                                    )
+                                    .clicked()
+                                {
+                                    close_requested = true;
                                 }
-                                UpdateStatus::ReadyToInstall { version } => {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "v{version} {}",
-                                            i18n::tr(ui_lang, "settings-ready-to-install")
-                                        ))
-                                        .size(11.5)
-                                        .color(p.accent),
-                                    );
-                                    if ui
-                                        .button(i18n::tr(ui_lang, "settings-restart-update"))
-                                        .clicked()
-                                    {
-                                        self.trigger_update_restart(ctx);
-                                    }
-                                }
-                                UpdateStatus::UpToDate { .. } => {
-                                    ui.label(
-                                        RichText::new(i18n::tr(ui_lang, "settings-up-to-date"))
-                                        .size(11.5)
-                                        .color(p.text_secondary),
-                                    );
-                                }
-                                UpdateStatus::Error(err) => {
-                                    ui.label(RichText::new(err).size(11.5).color(p.danger));
-                                }
-                            }
+                            });
                         });
 
                         if changed {
                             self.save_settings();
                         }
-                        });
                     });
-                if !open {
+                if !open || close_requested {
                     next_modal = Some(ModalState::None);
                 }
             }
@@ -9430,6 +10347,31 @@ fn build_font_definitions(include_cjk: bool) -> Option<FontDefinitions> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn should_clear_background_click(
+    primary_clicked: bool,
+    item_interacted: bool,
+    in_bg_bounds: bool,
+    modal_none: bool,
+    popup_open_on_entry: bool,
+    popup_open_now: bool,
+    context_action_triggered: bool,
+    marquee_active: bool,
+    internal_drag_active: bool,
+    has_modifier: bool,
+) -> bool {
+    primary_clicked
+        && !item_interacted
+        && in_bg_bounds
+        && modal_none
+        && !popup_open_on_entry
+        && !popup_open_now
+        && !context_action_triggered
+        && !marquee_active
+        && !internal_drag_active
+        && !has_modifier
+}
+
 fn apply_click_selection(
     ordered_paths: &[PathBuf],
     selected: &mut HashSet<PathBuf>,
@@ -9753,19 +10695,25 @@ fn render_item_context_menu(
             ui.add_space(4.0);
             let mut custom_rgb = folder_color
                 .unwrap_or_else(|| [p.folder_fill.r(), p.folder_fill.g(), p.folder_fill.b()]);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(i18n::tr(ui_lang, "ctx-folder-color-custom"))
-                        .size(12.0)
-                        .color(p.text_primary),
-                );
-                if ui.color_edit_button_srgb(&mut custom_rgb).changed() {
-                    action = Some(ItemContextAction::SetFolderColor {
-                        path: path.to_path_buf(),
-                        rgb: Some(custom_rgb),
-                    });
-                }
-            });
+            ui.label(
+                RichText::new(i18n::tr(ui_lang, "ctx-folder-color-custom"))
+                    .size(11.5)
+                    .color(p.text_secondary),
+            );
+            let (_, folder_color_committed) = render_color_picker_panel(
+                ui,
+                p,
+                "ctx_folder_color_picker",
+                &mut custom_rgb,
+                Vec2::new(186.0, 82.0),
+                false,
+            );
+            if folder_color_committed {
+                action = Some(ItemContextAction::SetFolderColor {
+                    path: path.to_path_buf(),
+                    rgb: Some(custom_rgb),
+                });
+            }
             if folder_color.is_some() {
                 menu_sep(ui, p);
                 if menu_btn(
@@ -9948,6 +10896,710 @@ fn render_item_context_menu(
     action
 }
 
+fn settings_nav_item(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    active: bool,
+    label: &str,
+    dot_color: Option<Color32>,
+    draw_icon: impl FnOnce(&egui::Painter, egui::Rect, Color32),
+) -> bool {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
+    let bg = if active {
+        p.selected_bg
+    } else if resp.hovered() {
+        p.card_hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
+    }
+    if active {
+        let bar = egui::Rect::from_min_size(
+            egui::Pos2::new(rect.left() + 1.0, rect.top() + 6.0),
+            Vec2::new(3.0, rect.height() - 12.0),
+        );
+        ui.painter().rect_filled(bar, CornerRadius::same(2), p.accent);
+    }
+
+    let icon_col = if active { p.accent } else { p.text_secondary };
+    let icon_r = egui::Rect::from_center_size(
+        egui::Pos2::new(rect.left() + 17.0, rect.center().y),
+        Vec2::splat(14.0),
+    );
+    draw_icon(ui.painter(), icon_r, icon_col);
+
+    let text_col = if active { p.text_primary } else { p.text_secondary };
+    let text_right = if dot_color.is_some() {
+        rect.right() - 18.0
+    } else {
+        rect.right() - 8.0
+    };
+    let text_clip = egui::Rect::from_min_max(
+        egui::Pos2::new(rect.left() + 30.0, rect.top()),
+        egui::Pos2::new(text_right.max(rect.left() + 40.0), rect.bottom()),
+    );
+    ui.painter().with_clip_rect(text_clip).text(
+        egui::Pos2::new(rect.left() + 31.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(12.5),
+        text_col,
+    );
+
+    if let Some(dc) = dot_color {
+        ui.painter().circle_filled(
+            egui::Pos2::new(rect.right() - 10.0, rect.center().y),
+            4.0,
+            dc,
+        );
+    }
+    resp.clicked()
+}
+
+fn settings_card(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    title: Option<&str>,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    egui::Frame::new()
+        .fill(p.card_bg)
+        .corner_radius(CornerRadius::same(8))
+        .stroke(Stroke::new(1.0, p.border))
+        .inner_margin(egui::Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 8.0;
+            if let Some(t) = title {
+                ui.label(RichText::new(t).size(12.5).strong().color(p.text_primary));
+            }
+            add_contents(ui);
+        });
+}
+
+fn settings_kv_row(ui: &mut egui::Ui, label: &str, right_ui: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        ui.set_min_height(26.0);
+        ui.label(RichText::new(label).size(12.5));
+        ui.with_layout(Layout::right_to_left(Align::Center), right_ui);
+    });
+}
+
+fn settings_toggle_row(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    label: &str,
+    value: &mut bool,
+) -> bool {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, CornerRadius::same(5), p.card_hover);
+    }
+
+    let switch_w = 34.0;
+    let switch_h = 18.0;
+    let switch_rect = egui::Rect::from_center_size(
+        egui::Pos2::new(rect.right() - switch_w * 0.5 - 4.0, rect.center().y),
+        Vec2::new(switch_w, switch_h),
+    );
+    let label_clip = egui::Rect::from_min_max(
+        egui::Pos2::new(rect.left() + 4.0, rect.top()),
+        egui::Pos2::new((switch_rect.left() - 10.0).max(rect.left() + 24.0), rect.bottom()),
+    );
+    ui.painter().with_clip_rect(label_clip).text(
+        egui::Pos2::new(rect.left() + 4.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(12.5),
+        p.text_primary,
+    );
+
+    let (track_fill, track_stroke, knob_col, knob_x) = if *value {
+        (
+            p.accent,
+            Stroke::NONE,
+            p.accent_text,
+            switch_rect.right() - switch_h * 0.5,
+        )
+    } else {
+        (
+            p.drive_bar_bg,
+            Stroke::new(1.0, p.border),
+            p.text_secondary,
+            switch_rect.left() + switch_h * 0.5,
+        )
+    };
+    ui.painter().rect_filled(
+        switch_rect,
+        CornerRadius::same((switch_h * 0.5) as u8),
+        track_fill,
+    );
+    if track_stroke != Stroke::NONE {
+        ui.painter().rect_stroke(
+            switch_rect,
+            CornerRadius::same((switch_h * 0.5) as u8),
+            track_stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
+    ui.painter().circle_filled(
+        egui::Pos2::new(knob_x, switch_rect.center().y),
+        switch_h * 0.5 - 3.0,
+        knob_col,
+    );
+
+    if resp.clicked() {
+        *value = !*value;
+        true
+    } else {
+        false
+    }
+}
+
+fn settings_segment_btn(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    active: bool,
+    label: &str,
+) -> egui::Response {
+    let text = RichText::new(label).size(12.0).color(if active {
+        p.text_primary
+    } else {
+        p.text_secondary
+    });
+    let text = if active { text.strong() } else { text };
+    ui.add(
+        egui::Button::new(text)
+            .fill(if active { p.selected_bg } else { p.window_bg })
+            .stroke(Stroke::new(
+                if active { 1.5 } else { 1.0 },
+                if active { p.accent } else { p.border },
+            ))
+            .corner_radius(CornerRadius::same(6))
+            .min_size(Vec2::new(0.0, 26.0)),
+    )
+}
+
+fn settings_accent_btn(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    active: bool,
+    swatch: Color32,
+    label: &str,
+) -> egui::Response {
+    let font = egui::FontId::proportional(12.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, p.text_primary);
+    let btn_w = galley.size().x + 34.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(btn_w, 28.0), Sense::click());
+    let bg = if active {
+        p.selected_bg
+    } else if resp.hovered() {
+        p.card_hover
+    } else {
+        p.window_bg
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(6),
+        Stroke::new(
+            if active { 1.5 } else { 1.0 },
+            if active { p.accent } else { p.border },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().circle_filled(
+        egui::Pos2::new(rect.left() + 13.0, rect.center().y),
+        6.0,
+        swatch,
+    );
+    ui.painter().galley(
+        egui::Pos2::new(
+            rect.left() + 24.0,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        if active {
+            p.text_primary
+        } else {
+            p.text_secondary
+        },
+    );
+    resp
+}
+
+#[derive(Debug, Clone, Default)]
+struct ColorPickerMemory {
+    last_rgb: [u8; 3],
+    h: f32,
+    s: f32,
+    v: f32,
+    hex_buf: String,
+    initialized: bool,
+}
+
+fn rgb_to_hsv(rgb: [u8; 3]) -> (f32, f32, f32) {
+    let r = f32::from(rgb[0]) / 255.0;
+    let g = f32::from(rgb[1]) / 255.0;
+    let b = f32::from(rgb[2]) / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let h = if d <= f32::EPSILON {
+        0.0
+    } else if (max - r).abs() <= f32::EPSILON {
+        60.0 * (((g - b) / d).rem_euclid(6.0))
+    } else if (max - g).abs() <= f32::EPSILON {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    let s = if max <= f32::EPSILON { 0.0 } else { d / max };
+    (h.clamp(0.0, 360.0), s.clamp(0.0, 1.0), max.clamp(0.0, 1.0))
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
+    let h = h.rem_euclid(360.0);
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (r1, g1, b1) = match (h / 60.0).floor() as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    [
+        ((r1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((g1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((b1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+fn parse_hex_rgb(input: &str) -> Option<[u8; 3]> {
+    let s = input.trim().trim_start_matches('#');
+    match s.len() {
+        6 => {
+            let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+            Some([r, g, b])
+        }
+        3 => {
+            let r = u8::from_str_radix(&s[0..1], 16).ok()?;
+            let g = u8::from_str_radix(&s[1..2], 16).ok()?;
+            let b = u8::from_str_radix(&s[2..3], 16).ok()?;
+            Some([r * 17, g * 17, b * 17])
+        }
+        _ => None,
+    }
+}
+
+/// Compact inline HSV + HEX color picker replacing egui's oversized default popup.
+fn render_color_picker_panel(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    salt: &str,
+    rgb: &mut [u8; 3],
+    sq_size: Vec2,
+    show_swatches: bool,
+) -> (bool, bool) {
+    const QUICK_SWATCHES: [[u8; 3]; 8] = [
+        [59, 130, 246],
+        [34, 197, 94],
+        [154, 216, 48],
+        [245, 158, 11],
+        [244, 63, 94],
+        [168, 85, 247],
+        [20, 184, 166],
+        [14, 165, 233],
+    ];
+
+    let state_id = ui.scope_id().with(salt);
+    let hex_id = state_id.with("hex_input");
+    let mut mem = ui
+        .data(|d| d.get_temp::<ColorPickerMemory>(state_id))
+        .unwrap_or_default();
+
+    let hex_focused = ui.memory(|m| m.has_focus(hex_id));
+    if !mem.initialized || mem.last_rgb != *rgb {
+        let (nh, ns, nv) = rgb_to_hsv(*rgb);
+        // Preserve stored hue when color becomes gray/black/white unless initializing fresh.
+        if !mem.initialized || ns > 0.001 && nv > 0.001 {
+            mem.h = nh;
+        }
+        mem.s = ns;
+        mem.v = nv;
+        mem.last_rgb = *rgb;
+        if !hex_focused {
+            mem.hex_buf = format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
+        }
+        mem.initialized = true;
+    }
+
+    let mut changed = false;
+    let mut committed = false;
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+
+        // Left: smooth SV square + Hue bar
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+
+            let (sq_rect, sq_resp) = ui.allocate_exact_size(sq_size, Sense::click_and_drag());
+            let mut sv_mesh = egui::Mesh::default();
+            let cols = 8u32;
+            let rows = 4u32;
+            for r in 0..=rows {
+                let v_frac = 1.0 - (r as f32 / rows as f32);
+                let y = egui::lerp(sq_rect.top()..=sq_rect.bottom(), r as f32 / rows as f32);
+                for c in 0..=cols {
+                    let s_frac = c as f32 / cols as f32;
+                    let x = egui::lerp(sq_rect.left()..=sq_rect.right(), s_frac);
+                    let cell_rgb = hsv_to_rgb(mem.h, s_frac, v_frac);
+                    sv_mesh.colored_vertex(
+                        egui::Pos2::new(x, y),
+                        Color32::from_rgb(cell_rgb[0], cell_rgb[1], cell_rgb[2]),
+                    );
+                }
+            }
+            let stride = cols + 1;
+            for r in 0..rows {
+                for c in 0..cols {
+                    let i0 = r * stride + c;
+                    let i1 = i0 + 1;
+                    let i2 = i0 + stride + 1;
+                    let i3 = i0 + stride;
+                    sv_mesh.add_triangle(i0, i1, i2);
+                    sv_mesh.add_triangle(i0, i2, i3);
+                }
+            }
+            ui.painter().add(egui::Shape::mesh(sv_mesh));
+            ui.painter().rect_stroke(
+                sq_rect,
+                CornerRadius::same(4),
+                Stroke::new(1.0, p.border),
+                egui::StrokeKind::Inside,
+            );
+
+            if (sq_resp.dragged() || sq_resp.clicked())
+                && let Some(pos) = sq_resp.interact_pointer_pos()
+            {
+                mem.s = ((pos.x - sq_rect.left()) / sq_rect.width()).clamp(0.0, 1.0);
+                mem.v = (1.0 - (pos.y - sq_rect.top()) / sq_rect.height()).clamp(0.0, 1.0);
+                *rgb = hsv_to_rgb(mem.h, mem.s, mem.v);
+                mem.last_rgb = *rgb;
+                mem.hex_buf = format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
+                changed = true;
+            }
+            if sq_resp.drag_stopped() || sq_resp.clicked() {
+                committed = true;
+            }
+
+            let knob_pos = egui::Pos2::new(
+                sq_rect.left() + mem.s * sq_rect.width(),
+                sq_rect.top() + (1.0 - mem.v) * sq_rect.height(),
+            );
+            ui.painter()
+                .circle_stroke(knob_pos, 5.5, Stroke::new(2.0, Color32::WHITE));
+            ui.painter()
+                .circle_stroke(knob_pos, 6.5, Stroke::new(1.0, Color32::BLACK));
+
+            let (hue_rect, hue_resp) =
+                ui.allocate_exact_size(Vec2::new(sq_size.x, 12.0), Sense::click_and_drag());
+            let mut hue_mesh = egui::Mesh::default();
+            let hue_stops = [
+                (0.0_f32, Color32::from_rgb(255, 0, 0)),
+                (1.0 / 6.0, Color32::from_rgb(255, 255, 0)),
+                (2.0 / 6.0, Color32::from_rgb(0, 255, 0)),
+                (3.0 / 6.0, Color32::from_rgb(0, 255, 255)),
+                (4.0 / 6.0, Color32::from_rgb(0, 0, 255)),
+                (5.0 / 6.0, Color32::from_rgb(255, 0, 255)),
+                (1.0, Color32::from_rgb(255, 0, 0)),
+            ];
+            for &(t, col) in &hue_stops {
+                let x = egui::lerp(hue_rect.left()..=hue_rect.right(), t);
+                hue_mesh.colored_vertex(egui::Pos2::new(x, hue_rect.top()), col);
+                hue_mesh.colored_vertex(egui::Pos2::new(x, hue_rect.bottom()), col);
+            }
+            for seg in 0..6u32 {
+                let i = seg * 2;
+                hue_mesh.add_triangle(i, i + 2, i + 3);
+                hue_mesh.add_triangle(i, i + 3, i + 1);
+            }
+            ui.painter().add(egui::Shape::mesh(hue_mesh));
+            ui.painter().rect_stroke(
+                hue_rect,
+                CornerRadius::same(4),
+                Stroke::new(1.0, p.border),
+                egui::StrokeKind::Inside,
+            );
+
+            if (hue_resp.dragged() || hue_resp.clicked())
+                && let Some(pos) = hue_resp.interact_pointer_pos()
+            {
+                mem.h = (((pos.x - hue_rect.left()) / hue_rect.width()) * 360.0).clamp(0.0, 359.9);
+                *rgb = hsv_to_rgb(mem.h, mem.s, mem.v);
+                mem.last_rgb = *rgb;
+                mem.hex_buf = format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
+                changed = true;
+            }
+            if hue_resp.drag_stopped() || hue_resp.clicked() {
+                committed = true;
+            }
+
+            let hue_x = hue_rect.left() + (mem.h / 360.0).clamp(0.0, 1.0) * hue_rect.width();
+            ui.painter().circle_filled(
+                egui::Pos2::new(hue_x, hue_rect.center().y),
+                5.5,
+                Color32::WHITE,
+            );
+            ui.painter().circle_stroke(
+                egui::Pos2::new(hue_x, hue_rect.center().y),
+                5.5,
+                Stroke::new(1.5, Color32::BLACK),
+            );
+        });
+
+        // Right: quick swatches + live preview + editable #HEX
+        if show_swatches {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+
+                for chunk in QUICK_SWATCHES.chunks(4) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for &sw in chunk {
+                            let (sr, sresp) =
+                                ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+                            let is_cur = *rgb == sw;
+                            ui.painter().circle_filled(
+                                sr.center(),
+                                8.0,
+                                Color32::from_rgb(sw[0], sw[1], sw[2]),
+                            );
+                            if is_cur || sresp.hovered() {
+                                ui.painter().circle_stroke(
+                                    sr.center(),
+                                    9.5,
+                                    Stroke::new(
+                                        if is_cur { 2.0 } else { 1.0 },
+                                        p.text_primary,
+                                    ),
+                                );
+                            }
+                            if sresp.clicked() {
+                                *rgb = sw;
+                                let (nh, ns, nv) = rgb_to_hsv(sw);
+                                mem.h = nh;
+                                mem.s = ns;
+                                mem.v = nv;
+                                mem.last_rgb = sw;
+                                mem.hex_buf = format!("#{:02X}{:02X}{:02X}", sw[0], sw[1], sw[2]);
+                                changed = true;
+                                committed = true;
+                            }
+                        }
+                    });
+                }
+
+                if render_hex_preview_row(ui, p, hex_id, rgb, &mut mem) {
+                    changed = true;
+                    committed = true;
+                }
+
+                ui.label(
+                    RichText::new(format!("RGB({}, {}, {})", rgb[0], rgb[1], rgb[2]))
+                        .size(11.0)
+                        .color(p.text_secondary),
+                );
+            });
+        }
+    });
+
+    if !show_swatches {
+        ui.add_space(4.0);
+        if render_hex_preview_row(ui, p, hex_id, rgb, &mut mem) {
+            changed = true;
+            committed = true;
+        }
+    }
+
+    ui.data_mut(|d| d.insert_temp(state_id, mem));
+    (changed, committed)
+}
+
+fn render_hex_preview_row(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    hex_id: egui::Id,
+    rgb: &mut [u8; 3],
+    mem: &mut ColorPickerMemory,
+) -> bool {
+    let mut updated = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (prev_r, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+        ui.painter().rect_filled(
+            prev_r,
+            CornerRadius::same(5),
+            Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+        );
+        ui.painter().rect_stroke(
+            prev_r,
+            CornerRadius::same(5),
+            Stroke::new(1.0, p.border),
+            egui::StrokeKind::Inside,
+        );
+        let hex_resp = ui.add_sized(
+            Vec2::new(84.0, 22.0),
+            TextEdit::singleline(&mut mem.hex_buf)
+                .id(hex_id)
+                .hint_text("#RRGGBB"),
+        );
+        if hex_resp.changed()
+            && let Some(parsed) = parse_hex_rgb(&mem.hex_buf)
+        {
+            *rgb = parsed;
+            let (nh, ns, nv) = rgb_to_hsv(parsed);
+            if ns > 0.001 && nv > 0.001 {
+                mem.h = nh;
+            }
+            mem.s = ns;
+            mem.v = nv;
+            mem.last_rgb = parsed;
+            updated = true;
+        }
+    });
+    updated
+}
+
+struct TileMetrics {
+    card_size: Vec2,
+    icon_size: f32,
+    thumb_size: Vec2,
+    icon_center_y: f32,
+    name_top_y: f32,
+    name_max_lines: usize,
+    name_max_chars: usize,
+    sub_center_y: f32,
+}
+
+fn compute_tile_metrics(icon_px: u16, name_chars: u16) -> TileMetrics {
+    let icon_size = f32::from(icon_px.clamp(24, 72));
+    let chars = usize::from(name_chars.clamp(12, 64));
+    let thumb_h = (icon_size * 1.26).round();
+    let thumb_w = (icon_size * 2.05).round();
+    let media_h = thumb_h.max(icon_size);
+
+    let extra_w = (chars.saturating_sub(18) as f32 * 0.95).min(42.0);
+    let card_w = (thumb_w + 48.0).max(122.0 + extra_w).clamp(116.0, 224.0).round();
+
+    let name_max_lines = if chars <= 18 {
+        1
+    } else if chars <= 38 {
+        2
+    } else {
+        3
+    };
+
+    let icon_top = 8.0;
+    let icon_center_y = icon_top + media_h * 0.5;
+    let name_top_y = icon_top + media_h + 6.0;
+    let name_block_h = (name_max_lines as f32) * 14.5;
+    let sub_center_y = name_top_y + name_block_h + 9.0;
+    let card_h = (sub_center_y + 11.0).round();
+
+    TileMetrics {
+        card_size: Vec2::new(card_w, card_h),
+        icon_size,
+        thumb_size: Vec2::new(thumb_w, thumb_h),
+        icon_center_y,
+        name_top_y,
+        name_max_lines,
+        name_max_chars: chars,
+        sub_center_y,
+    }
+}
+
+fn styled_checkbox(ui: &mut egui::Ui, p: &Palette, checked: &mut bool, label: &str) -> bool {
+    let font = egui::FontId::proportional(12.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, p.text_primary);
+    let box_sz = 15.0_f32;
+    let gap = 6.0_f32;
+    let pad_x = 4.0_f32;
+    let h = ui.spacing().interact_size.y.max(22.0);
+    let w = pad_x + box_sz + gap + galley.size().x + pad_x;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        if hovered {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(4), p.card_hover);
+        }
+        let box_rect = egui::Rect::from_center_size(
+            egui::Pos2::new(rect.left() + pad_x + box_sz * 0.5, rect.center().y),
+            Vec2::splat(box_sz),
+        );
+        if *checked {
+            ui.painter()
+                .rect_filled(box_rect, CornerRadius::same(4), p.accent);
+            let c = box_rect.center();
+            let s = box_sz;
+            ui.painter().add(egui::Shape::line(
+                vec![
+                    egui::Pos2::new(c.x - s * 0.25, c.y + s * 0.02),
+                    egui::Pos2::new(c.x - s * 0.05, c.y + s * 0.22),
+                    egui::Pos2::new(c.x + s * 0.28, c.y - s * 0.20),
+                ],
+                Stroke::new(1.85, p.accent_text),
+            ));
+        } else {
+            ui.painter()
+                .rect_filled(box_rect, CornerRadius::same(4), p.card_bg);
+            ui.painter().rect_stroke(
+                box_rect,
+                CornerRadius::same(4),
+                Stroke::new(1.2, if hovered { p.accent } else { p.border }),
+                egui::StrokeKind::Inside,
+            );
+        }
+        ui.painter().galley(
+            egui::Pos2::new(
+                box_rect.right() + gap,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            if *checked || hovered {
+                p.text_primary
+            } else {
+                p.text_secondary
+            },
+        );
+    }
+
+    if resp.clicked() {
+        *checked = !*checked;
+        true
+    } else {
+        false
+    }
+}
+
 fn toolbar_chip(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -9960,7 +11612,7 @@ fn toolbar_chip(
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, text_col);
-    let icon_sz = 13.0;
+    let icon_sz = 14.0;
     let pad_x = 7.0;
     let gap = 5.0;
     let h = ui.spacing().interact_size.y.max(22.0);
@@ -10232,5 +11884,81 @@ mod tests {
             );
             assert!(super::pane_matches_dirty(&lower_temp, &set, false));
         }
+    }
+
+    #[test]
+    fn classify_fda_probes_covers_granted_denied_and_unknown() {
+        use super::{FullDiskAccessState, classify_fda_probe_results};
+        use std::io::ErrorKind;
+
+        assert_eq!(
+            classify_fda_probe_results([Err(ErrorKind::NotFound), Ok(())]),
+            FullDiskAccessState::Granted
+        );
+        assert_eq!(
+            classify_fda_probe_results([Err(ErrorKind::PermissionDenied), Err(ErrorKind::NotFound)]),
+            FullDiskAccessState::Denied
+        );
+        assert_eq!(
+            classify_fda_probe_results([Err(ErrorKind::NotFound), Err(ErrorKind::Other)]),
+            FullDiskAccessState::Unknown
+        );
+    }
+
+    #[test]
+    fn background_click_clear_ignores_menu_close_click() {
+        use super::should_clear_background_click;
+
+        // Normal background click in tile view clears selection.
+        assert!(should_clear_background_click(
+            true, false, true, true, false, false, false, false, false, false
+        ));
+        // Clicking a context menu item closes the popup before tile background check runs:
+        // selection MUST be preserved!
+        assert!(!should_clear_background_click(
+            true, false, true, true, true, false, true, false, false, false
+        ));
+        // Closing an open context menu with a click outside must also not wipe selection in that same click.
+        assert!(!should_clear_background_click(
+            true, false, true, true, true, false, false, false, false, false
+        ));
+    }
+
+    #[test]
+    fn custom_color_picker_hex_and_hsv_roundtrip() {
+        use super::{hsv_to_rgb, parse_hex_rgb, rgb_to_hsv};
+
+        assert_eq!(parse_hex_rgb("#9AD830"), Some([154, 216, 48]));
+        assert_eq!(parse_hex_rgb("9ad830"), Some([154, 216, 48]));
+        assert_eq!(parse_hex_rgb("#f80"), Some([255, 136, 0]));
+        assert_eq!(parse_hex_rgb("xyz"), None);
+
+        for sample in [[154, 216, 48], [59, 130, 246], [244, 63, 94], [0, 0, 0], [255, 255, 255]] {
+            let (h, s, v) = rgb_to_hsv(sample);
+            let round = hsv_to_rgb(h, s, v);
+            for i in 0..3 {
+                assert!((i16::from(sample[i]) - i16::from(round[i])).abs() <= 1);
+            }
+        }
+    }
+
+    #[test]
+    fn compute_tile_metrics_scales_icon_and_name_lines() {
+        use super::compute_tile_metrics;
+
+        let compact = compute_tile_metrics(28, 14);
+        assert_eq!(compact.icon_size, 28.0);
+        assert_eq!(compact.name_max_lines, 1);
+
+        let medium = compute_tile_metrics(38, 24);
+        assert_eq!(medium.icon_size, 38.0);
+        assert_eq!(medium.name_max_lines, 2);
+        assert!(medium.card_size.y > compact.card_size.y);
+
+        let large = compute_tile_metrics(64, 52);
+        assert_eq!(large.icon_size, 64.0);
+        assert_eq!(large.name_max_lines, 3);
+        assert!(large.card_size.x > medium.card_size.x);
+        assert!(large.card_size.y > medium.card_size.y);
     }
 }

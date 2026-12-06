@@ -256,31 +256,70 @@ pub fn draw_file_icon(
 }
 
 pub fn draw_drive_icon(painter: &Painter, rect: Rect, p: &Palette, removable: bool) {
+    let min_d = rect.width().min(rect.height());
     let r = Rect::from_center_size(
         rect.center(),
-        Vec2::new(rect.width() * 0.84, rect.height() * 0.56),
+        Vec2::new(rect.width() * 0.86, rect.height() * 0.62),
     );
+    let corner_px = (min_d * 0.14).round().clamp(2.0, 4.0) as u8;
     let fill = if removable {
-        Color32::from_rgb(66, 133, 214)
+        Color32::from_rgb(58, 128, 212)
     } else {
-        Color32::from_rgb(122, 135, 152)
+        Color32::from_rgb(108, 120, 136)
     };
-    painter.rect_filled(r, CornerRadius::same(3), fill);
+    let top_sheen = if removable {
+        Color32::from_rgb(84, 152, 230)
+    } else {
+        Color32::from_rgb(132, 144, 160)
+    };
+    painter.rect_filled(r, CornerRadius::same(corner_px), fill);
+
+    // Subtle top bevel for depth on larger home cards without turning noisy at 14px.
+    let top_strip = Rect::from_min_max(
+        r.min,
+        Pos2::new(r.max.x, r.top() + (r.height() * 0.45).max(3.0)),
+    );
+    painter.rect_filled(top_strip, CornerRadius::same(corner_px), top_sheen);
+    painter.rect_filled(
+        Rect::from_min_max(Pos2::new(r.left(), r.top() + r.height() * 0.36), r.max),
+        CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: corner_px,
+            se: corner_px,
+        },
+        fill,
+    );
     painter.rect_stroke(
         r,
-        CornerRadius::same(3),
+        CornerRadius::same(corner_px),
         Stroke::new(1.0, p.border),
         egui::StrokeKind::Inside,
     );
 
-    let slot = Rect::from_min_max(
-        Pos2::new(r.left() + r.width() * 0.14, r.bottom() - r.height() * 0.34),
-        Pos2::new(r.right() - r.width() * 0.32, r.bottom() - r.height() * 0.18),
-    );
-    painter.rect_filled(slot, CornerRadius::same(1), Color32::from_rgb(230, 236, 244));
-
-    let led_center = Pos2::new(r.right() - r.width() * 0.16, r.bottom() - r.height() * 0.26);
-    painter.circle_filled(led_center, (r.height() * 0.09).max(1.5), Color32::from_rgb(132, 232, 168));
+    if min_d >= 22.0 {
+        let slot = Rect::from_min_max(
+            Pos2::new(r.left() + r.width() * 0.14, r.bottom() - r.height() * 0.32),
+            Pos2::new(r.right() - r.width() * 0.34, r.bottom() - r.height() * 0.18),
+        );
+        painter.rect_filled(slot, CornerRadius::same(1), Color32::from_rgb(220, 228, 238));
+        let led_center = Pos2::new(r.right() - r.width() * 0.16, r.bottom() - r.height() * 0.25);
+        painter.circle_filled(led_center, 2.0, Color32::from_rgb(104, 214, 148));
+    } else {
+        let bar_y = r.bottom() - (r.height() * 0.28).max(2.0);
+        painter.line_segment(
+            [
+                Pos2::new(r.left() + r.width() * 0.18, bar_y),
+                Pos2::new(r.right() - r.width() * 0.34, bar_y),
+            ],
+            Stroke::new(1.2, Color32::from_rgb(224, 230, 238)),
+        );
+        painter.circle_filled(
+            Pos2::new(r.right() - r.width() * 0.18, bar_y),
+            1.1,
+            Color32::from_rgb(112, 212, 152),
+        );
+    }
 }
 
 pub fn draw_home_icon(painter: &Painter, rect: Rect, color: Color32) {
@@ -455,46 +494,84 @@ pub fn draw_search_icon(painter: &Painter, rect: Rect, color: Color32) {
     painter.line_segment([start, end], Stroke::new(1.7, color));
 }
 
-pub fn draw_arrow_left(painter: &Painter, rect: Rect, color: Color32) {
+#[derive(Clone, Copy)]
+enum NavArrowDir {
+    Left,
+    Right,
+    Up,
+}
+
+fn draw_nav_arrow(painter: &Painter, rect: Rect, color: Color32, dir: NavArrowDir) {
     let c = rect.center();
-    let d = rect.width().min(rect.height()) * 0.28;
-    let s = Stroke::new(1.5, color);
-    painter.line_segment([Pos2::new(c.x + d, c.y), Pos2::new(c.x - d, c.y)], s);
-    painter.line_segment([Pos2::new(c.x - d, c.y), Pos2::new(c.x, c.y - d)], s);
-    painter.line_segment([Pos2::new(c.x - d, c.y), Pos2::new(c.x, c.y + d)], s);
+    let d = rect.width().min(rect.height()) * 0.27;
+    let s = Stroke::new(1.6, color);
+    // Keep shaft short of the chevron tip so translucent strokes do not double-blend at the vertex.
+    let gap = s.width * 0.85;
+    let wing = d * 0.90;
+    let (tail, shaft_end, wing_a, tip, wing_b) = match dir {
+        NavArrowDir::Left => (
+            Pos2::new(c.x + d, c.y),
+            Pos2::new(c.x - d + gap, c.y),
+            Pos2::new(c.x - d + wing, c.y - wing),
+            Pos2::new(c.x - d, c.y),
+            Pos2::new(c.x - d + wing, c.y + wing),
+        ),
+        NavArrowDir::Right => (
+            Pos2::new(c.x - d, c.y),
+            Pos2::new(c.x + d - gap, c.y),
+            Pos2::new(c.x + d - wing, c.y - wing),
+            Pos2::new(c.x + d, c.y),
+            Pos2::new(c.x + d - wing, c.y + wing),
+        ),
+        NavArrowDir::Up => (
+            Pos2::new(c.x, c.y + d),
+            Pos2::new(c.x, c.y - d + gap),
+            Pos2::new(c.x - wing, c.y - d + wing),
+            Pos2::new(c.x, c.y - d),
+            Pos2::new(c.x + wing, c.y - d + wing),
+        ),
+    };
+    painter.line_segment([tail, shaft_end], s);
+    painter.add(Shape::line(vec![wing_a, tip, wing_b], s));
+}
+
+pub fn draw_arrow_left(painter: &Painter, rect: Rect, color: Color32) {
+    draw_nav_arrow(painter, rect, color, NavArrowDir::Left);
 }
 
 pub fn draw_arrow_right(painter: &Painter, rect: Rect, color: Color32) {
-    let c = rect.center();
-    let d = rect.width().min(rect.height()) * 0.28;
-    let s = Stroke::new(1.5, color);
-    painter.line_segment([Pos2::new(c.x - d, c.y), Pos2::new(c.x + d, c.y)], s);
-    painter.line_segment([Pos2::new(c.x + d, c.y), Pos2::new(c.x, c.y - d)], s);
-    painter.line_segment([Pos2::new(c.x + d, c.y), Pos2::new(c.x, c.y + d)], s);
+    draw_nav_arrow(painter, rect, color, NavArrowDir::Right);
 }
 
 pub fn draw_arrow_up(painter: &Painter, rect: Rect, color: Color32) {
-    let c = rect.center();
-    let d = rect.width().min(rect.height()) * 0.28;
-    let s = Stroke::new(1.5, color);
-    painter.line_segment([Pos2::new(c.x, c.y + d), Pos2::new(c.x, c.y - d)], s);
-    painter.line_segment([Pos2::new(c.x, c.y - d), Pos2::new(c.x - d, c.y)], s);
-    painter.line_segment([Pos2::new(c.x, c.y - d), Pos2::new(c.x + d, c.y)], s);
+    draw_nav_arrow(painter, rect, color, NavArrowDir::Up);
 }
 
 pub fn draw_refresh_icon(painter: &Painter, rect: Rect, color: Color32) {
     let c = rect.center();
-    let r = rect.width().min(rect.height()) * 0.28;
-    let mut pts = Vec::with_capacity(14);
-    for i in 0..14 {
-        let angle = -0.3 + (i as f32) * (std::f32::consts::TAU * 0.78) / 13.0;
-        pts.push(Pos2::new(c.x + r * angle.cos(), c.y + r * angle.sin()));
+    let r = rect.width().min(rect.height()) * 0.29;
+    let a_start = 0.42_f32;
+    let a_end = a_start + std::f32::consts::TAU * 0.76;
+    let steps = 20;
+    let mut pts = Vec::with_capacity(steps);
+    for i in 0..steps {
+        let t = (i as f32) / ((steps - 1) as f32);
+        let a = a_start + t * (a_end - a_start);
+        pts.push(Pos2::new(c.x + r * a.cos(), c.y + r * a.sin()));
     }
-    let s = Stroke::new(1.5, color);
-    painter.add(Shape::line(pts, s));
-    let tip = Pos2::new(c.x + r * (-0.3f32).cos(), c.y + r * (-0.3f32).sin());
-    painter.line_segment([tip, Pos2::new(tip.x - 3.5, tip.y - 1.5)], s);
-    painter.line_segment([tip, Pos2::new(tip.x + 1.0, tip.y - 4.0)], s);
+    painter.add(Shape::line(pts, Stroke::new(1.6, color)));
+
+    let dir = Vec2::new(a_end.cos(), a_end.sin());
+    let tangent = Vec2::new(-a_end.sin(), a_end.cos());
+    let wing = (r * 0.56).max(2.6);
+    let head_len = (r * 0.72).max(3.2);
+    let base = c + dir * r;
+    let tri = vec![
+        base + dir * wing,
+        base - dir * wing,
+        base + tangent * head_len,
+    ];
+    painter.add(Shape::convex_polygon(tri, color, Stroke::NONE));
 }
 
 pub fn draw_play_icon(painter: &Painter, rect: Rect, color: Color32) {
@@ -567,88 +644,132 @@ pub fn draw_volume_icon(painter: &Painter, rect: Rect, color: Color32, muted: bo
 }
 
 pub fn draw_list_icon(painter: &Painter, rect: Rect, color: Color32) {
-    let r = rect.shrink(1.5);
-    let s = Stroke::new(1.4, color);
-    for row in 0..3 {
-        let y = r.top() + r.height() * (0.2 + (row as f32) * 0.3);
-        painter.line_segment([Pos2::new(r.left(), y), Pos2::new(r.right(), y)], s);
+    let r = rect.shrink(1.2);
+    let s = Stroke::new(1.5, color);
+    let dot_x = r.left() + 1.4;
+    let line_start = r.left() + 4.2;
+    for frac in [0.22_f32, 0.50, 0.78] {
+        let y = (r.top() + r.height() * frac).round();
+        painter.circle_filled(Pos2::new(dot_x, y), 1.1, color);
+        painter.line_segment([Pos2::new(line_start, y), Pos2::new(r.right(), y)], s);
     }
 }
 
 pub fn draw_tiles_icon(painter: &Painter, rect: Rect, color: Color32) {
-    let r = rect.shrink(1.5);
-    let s = Stroke::new(1.2, color);
-    let cell = (r.width().min(r.height()) - 2.5) * 0.5;
-    for dx in [0.0f32, cell + 2.5] {
-        for dy in [0.0f32, cell + 2.5] {
+    let r = rect.shrink(1.2);
+    let gap = 2.0;
+    let cell = ((r.width().min(r.height()) - gap) * 0.5).max(3.0);
+    let fill = Color32::from_rgba_unmultiplied(
+        color.r(),
+        color.g(),
+        color.b(),
+        ((u16::from(color.a()) * 55) / 255) as u8,
+    );
+    let s = Stroke::new(1.3, color);
+    for dx in [0.0_f32, cell + gap] {
+        for dy in [0.0_f32, cell + gap] {
             let box_r = Rect::from_min_size(r.min + Vec2::new(dx, dy), Vec2::splat(cell));
+            painter.rect_filled(box_r, CornerRadius::same(1), fill);
             painter.rect_stroke(box_r, CornerRadius::same(1), s, egui::StrokeKind::Inside);
         }
     }
 }
 
 pub fn draw_split_icon(painter: &Painter, rect: Rect, color: Color32) {
-    let r = rect.shrink(1.5);
+    let r = rect.shrink(1.2);
+    let gap = 1.6;
+    let pane_w = ((r.width() - gap) * 0.5).max(3.5);
     let s = Stroke::new(1.3, color);
-    painter.rect_stroke(r, CornerRadius::same(2), s, egui::StrokeKind::Inside);
-    let cx = r.center().x;
-    painter.line_segment([Pos2::new(cx, r.top() + 1.0), Pos2::new(cx, r.bottom() - 1.0)], s);
+    let left_r = Rect::from_min_size(r.min, Vec2::new(pane_w, r.height()));
+    let right_r = Rect::from_min_size(
+        Pos2::new(r.right() - pane_w, r.top()),
+        Vec2::new(pane_w, r.height()),
+    );
+    painter.rect_stroke(left_r, CornerRadius::same(2), s, egui::StrokeKind::Inside);
+    painter.rect_stroke(right_r, CornerRadius::same(2), s, egui::StrokeKind::Inside);
 }
 
 pub fn draw_preview_icon(painter: &Painter, rect: Rect, color: Color32) {
-    let r = rect.shrink(1.5);
+    let r = rect.shrink(1.2);
     let s = Stroke::new(1.3, color);
+    let div_x = r.left() + r.width() * 0.56;
+    let sidebar = Rect::from_min_max(Pos2::new(div_x, r.top() + 0.5), Pos2::new(r.right() - 0.5, r.bottom() - 0.5));
+    let fill = Color32::from_rgba_unmultiplied(
+        color.r(),
+        color.g(),
+        color.b(),
+        ((u16::from(color.a()) * 85) / 255) as u8,
+    );
+    painter.rect_filled(sidebar, CornerRadius::same(1), fill);
     painter.rect_stroke(r, CornerRadius::same(2), s, egui::StrokeKind::Inside);
-    let div_x = r.left() + r.width() * 0.60;
     painter.line_segment(
-        [Pos2::new(div_x, r.top() + 1.0), Pos2::new(div_x, r.bottom() - 1.0)],
+        [Pos2::new(div_x, r.top() + 0.5), Pos2::new(div_x, r.bottom() - 0.5)],
         s,
     );
 }
 
 pub fn draw_gear_icon(painter: &Painter, rect: Rect, color: Color32) {
     let c = rect.center();
-    let rad = rect.width().min(rect.height()) * 0.28;
-    let s = Stroke::new(1.4, color);
-    painter.circle_stroke(c, rad, s);
-    for i in 0..8 {
-        let a = (i as f32) * std::f32::consts::FRAC_PI_4;
-        let p0 = Pos2::new(c.x + (rad + 0.8) * a.cos(), c.y + (rad + 0.8) * a.sin());
-        let p1 = Pos2::new(c.x + (rad + 2.4) * a.cos(), c.y + (rad + 2.4) * a.sin());
-        painter.line_segment([p0, p1], s);
+    let d = rect.width().min(rect.height());
+    let r_tip = d * 0.44;
+    let r_base = d * 0.30;
+    let r_hole = d * 0.145;
+    let mut pts = Vec::with_capacity(24);
+    for i in 0..6 {
+        let a = -std::f32::consts::FRAC_PI_2 + (i as f32) * (std::f32::consts::TAU / 6.0);
+        for &(da, rad) in &[
+            (-0.27_f32, r_base),
+            (-0.16_f32, r_tip),
+            (0.16_f32, r_tip),
+            (0.27_f32, r_base),
+        ] {
+            let ang = a + da;
+            pts.push(Pos2::new(c.x + rad * ang.cos(), c.y + rad * ang.sin()));
+        }
     }
+    let s = Stroke::new(1.35, color);
+    painter.add(Shape::closed_line(pts, s));
+    painter.circle_stroke(c, r_hole, s);
 }
 
 pub fn draw_chevron_right(painter: &Painter, rect: Rect, color: Color32) {
     let c = rect.center();
     let d = rect.width().min(rect.height()) * 0.28;
     let s = Stroke::new(1.5, color);
-    painter.line_segment([Pos2::new(c.x - d * 0.4, c.y - d), Pos2::new(c.x + d * 0.6, c.y)], s);
-    painter.line_segment([Pos2::new(c.x + d * 0.6, c.y), Pos2::new(c.x - d * 0.4, c.y + d)], s);
+    painter.add(Shape::line(
+        vec![
+            Pos2::new(c.x - d * 0.4, c.y - d),
+            Pos2::new(c.x + d * 0.6, c.y),
+            Pos2::new(c.x - d * 0.4, c.y + d),
+        ],
+        s,
+    ));
 }
 
 pub fn draw_shelf_icon(painter: &Painter, rect: Rect, color: Color32) {
-    let r = rect.shrink(1.5);
-    let s = Stroke::new(1.3, color);
-    let tray_top = r.center().y;
-    let pts = vec![
+    let r = rect.shrink(1.3);
+    let s = Stroke::new(1.4, color);
+    let tray_top = r.center().y + r.height() * 0.04;
+    let tray_pts = vec![
         Pos2::new(r.left(), tray_top),
-        Pos2::new(r.left() + r.width() * 0.16, r.bottom()),
-        Pos2::new(r.right() - r.width() * 0.16, r.bottom()),
+        Pos2::new(r.left() + r.width() * 0.14, r.bottom()),
+        Pos2::new(r.right() - r.width() * 0.14, r.bottom()),
         Pos2::new(r.right(), tray_top),
     ];
-    painter.add(Shape::line(pts, s));
+    painter.add(Shape::line(tray_pts, s));
     let cx = r.center().x;
+    let tip_y = r.bottom() - 3.2;
+    let wing = 2.8;
     painter.line_segment(
-        [Pos2::new(cx, r.top() + 1.0), Pos2::new(cx, r.bottom() - 3.5)],
+        [Pos2::new(cx, r.top() + 0.5), Pos2::new(cx, tip_y - s.width * 0.85)],
         s,
     );
-    painter.line_segment(
-        [Pos2::new(cx - 3.0, r.bottom() - 6.5), Pos2::new(cx, r.bottom() - 3.5)],
+    painter.add(Shape::line(
+        vec![
+            Pos2::new(cx - wing, tip_y - wing),
+            Pos2::new(cx, tip_y),
+            Pos2::new(cx + wing, tip_y - wing),
+        ],
         s,
-    );
-    painter.line_segment(
-        [Pos2::new(cx + 3.0, r.bottom() - 6.5), Pos2::new(cx, r.bottom() - 3.5)],
-        s,
-    );
+    ));
 }

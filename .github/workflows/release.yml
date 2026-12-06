@@ -107,10 +107,39 @@ jobs:
               <string>APPL</string>
               <key>NSHighResolutionCapable</key>
               <true/>
+              <key>NSDesktopFolderUsageDescription</key>
+              <string>Vektor needs access to Desktop to browse, search, and manage your files.</string>
+              <key>NSDocumentsFolderUsageDescription</key>
+              <string>Vektor needs access to Documents to browse, search, and manage your files.</string>
+              <key>NSDownloadsFolderUsageDescription</key>
+              <string>Vektor needs access to Downloads to browse, search, and manage your files.</string>
+              <key>NSRemovableVolumesUsageDescription</key>
+              <string>Vektor needs access to external drives to browse, search, and manage files on them.</string>
+              <key>NSNetworkVolumesUsageDescription</key>
+              <string>Vektor needs access to network volumes to browse and manage files on them.</string>
           </dict>
           </plist>
           EOF
-          codesign --force --deep --sign - dist/Vektor.app
+          if [ -n "${{ secrets.MACOS_CODESIGN_P12 }}" ] && [ -n "${{ secrets.MACOS_CODESIGN_IDENTITY }}" ]; then
+            echo "${{ secrets.MACOS_CODESIGN_P12 }}" | base64 --decode > cert.p12
+            KC_PATH="$RUNNER_TEMP/vektor-signing.keychain-db"
+            KC_PASS="${{ secrets.MACOS_CODESIGN_KEYCHAIN_PASSWORD || 'vektor-ci-keychain' }}"
+            security create-keychain -p "$KC_PASS" "$KC_PATH"
+            security set-keychain-settings -lut 21600 "$KC_PATH"
+            security unlock-keychain -p "$KC_PASS" "$KC_PATH"
+            security import cert.p12 -k "$KC_PATH" -P "${{ secrets.MACOS_CODESIGN_PASSWORD }}" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KC_PATH"
+            security list-keychains -d user -s "$KC_PATH" $(security list-keychains -d user | tr -d '"')
+            SIGN_ID="${{ secrets.MACOS_CODESIGN_IDENTITY }}"
+            if [[ "$SIGN_ID" == Developer\ ID\ Application:* ]]; then
+              codesign --force --deep --options runtime --sign "$SIGN_ID" dist/Vektor.app
+            else
+              codesign --force --deep --sign "$SIGN_ID" dist/Vektor.app
+            fi
+            rm -f cert.p12
+          else
+            codesign --force --deep --sign - dist/Vektor.app
+          fi
           cp "target/${{ matrix.target }}/release/vektor" dist/vektor
           cp README.md dist/README.md
           (cd dist && zip -r "../vektor-${TAG}-${{ matrix.artifact_name }}.zip" Vektor.app vektor README.md)
@@ -249,8 +278,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${{ needs.create_release.outputs.tag }}"
+          PRERELEASE_FLAG=""
+          if [[ "$TAG" == *-dev* || "$TAG" == *-alpha* || "$TAG" == *-beta* || "$TAG" == *-rc* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload "$TAG" release_assets/* manifest.json --repo "${{ github.repository }}" --clobber
+            if [ -n "$PRERELEASE_FLAG" ]; then
+              gh release edit "$TAG" --repo "${{ github.repository }}" --prerelease
+            fi
           else
-            gh release create "$TAG" --repo "${{ github.repository }}" --title "Vektor $TAG" --generate-notes release_assets/* manifest.json
+            gh release create "$TAG" --repo "${{ github.repository }}" $PRERELEASE_FLAG --title "Vektor $TAG" --generate-notes release_assets/* manifest.json
           fi

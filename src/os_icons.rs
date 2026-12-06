@@ -3,7 +3,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 const MAX_CACHED_EXT_ICONS: usize = 512;
 #[cfg_attr(target_os = "windows", allow(dead_code))]
-const TARGET_ICON_PX: usize = 36;
+const TARGET_ICON_PX: usize = 128;
 
 #[derive(Debug, Clone)]
 pub struct DecodedOsIcon {
@@ -115,7 +115,7 @@ impl OsIconCache {
                 ctx.load_texture(
                     format!("os_ext_icon_{}", item.ext_key),
                     img,
-                    egui::TextureOptions::LINEAR,
+                    egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
                 )
             });
 
@@ -738,7 +738,7 @@ mod platform {
                 roots.push(home.join("icons"));
             }
             let themes = ["Yaru", "Adwaita", "breeze", "Papirus", "Mint-Y", "hicolor"];
-            let sizes = ["32x32", "48x48", "24x24", "64x64"];
+            let sizes = ["128x128", "64x64", "48x48", "32x32", "24x24"];
 
             for root in roots {
                 for theme in themes {
@@ -793,7 +793,7 @@ mod platform {
                 if let Ok(img) = reader.decode() {
                     let dim = TARGET_ICON_PX as u32;
                     let resized = if img.width() != dim || img.height() != dim {
-                        img.resize_exact(dim, dim, image::imageops::FilterType::Triangle)
+                        img.resize_exact(dim, dim, image::imageops::FilterType::Lanczos3)
                     } else {
                         img
                     };

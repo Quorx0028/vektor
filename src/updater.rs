@@ -413,9 +413,29 @@ pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
     Some((maj, min, pat))
 }
 
+fn parse_comparable_current(raw: &str) -> Option<(u64, u64, u64, i64)> {
+    if let Some((maj, min, pat, rev)) = parse_version(raw) {
+        return Some((maj, min, pat, rev.min(i64::MAX as u64) as i64));
+    }
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let without_meta = trimmed.split('+').next()?;
+    let (core, suffix) = without_meta.split_once('-')?;
+    if suffix.trim().is_empty() {
+        return None;
+    }
+    let (maj, min, pat, rev) = parse_version(core)?;
+    if rev != 0 {
+        return None;
+    }
+    // Pre-release current builds (e.g. 0.2.9-dev) rank strictly below final 0.2.9.
+    Some((maj, min, pat, -1))
+}
+
 pub fn is_newer_version(current: &str, candidate: &str) -> bool {
-    match (parse_version(current), parse_version(candidate)) {
-        (Some(cur), Some(cand)) => cand > cur,
+    match (parse_comparable_current(current), parse_version(candidate)) {
+        (Some(cur), Some((maj, min, pat, rev))) => {
+            (maj, min, pat, rev.min(i64::MAX as u64) as i64) > cur
+        }
         _ => false,
     }
 }
@@ -1984,6 +2004,9 @@ mod tests {
         assert!(!is_newer_version("0.2.6", "0.2.6"));
         assert!(!is_newer_version("0.2.6", "0.2.5"));
         assert!(!is_newer_version("0.2.6", "0.2.6-rc1"));
+        assert!(!is_newer_version("0.2.9-dev", "0.2.8"));
+        assert!(is_newer_version("0.2.9-dev", "0.2.9"));
+        assert!(!is_newer_version("0.2.9-dev", "0.2.9-dev"));
         assert!(!is_newer_version("0.2.6", "not-a-version"));
         assert!(!is_newer_version("0.2.6", "0.2"));
         assert!(is_newer_version("0.2.6", "v0.2.10"));
