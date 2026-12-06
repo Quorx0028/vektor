@@ -403,8 +403,7 @@ fn decode_platform_media_thumb(path: &Path, cancel: &AtomicBool) -> Option<Decod
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = cancel;
-        decode_linux_video_thumb(path, THUMB_MAX_DIM)
+        decode_linux_video_thumb(path, THUMB_MAX_DIM, cancel)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
@@ -414,9 +413,45 @@ fn decode_platform_media_thumb(path: &Path, cancel: &AtomicBool) -> Option<Decod
 }
 
 #[cfg(target_os = "linux")]
-fn decode_linux_video_thumb(path: &Path, max_dim: u32) -> Option<DecodedThumb> {
+fn run_cmd_with_timeout(
+    mut cmd: std::process::Command,
+    timeout: std::time::Duration,
+    cancel: &AtomicBool,
+) -> bool {
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let start = std::time::Instant::now();
+    loop {
+        if cancel.load(Ordering::Acquire) || start.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(15)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn decode_linux_video_thumb(
+    path: &Path,
+    max_dim: u32,
+    cancel: &AtomicBool,
+) -> Option<DecodedThumb> {
     use std::process::{Command, Stdio};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
 
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -437,7 +472,8 @@ fn decode_linux_video_thumb(path: &Path, max_dim: u32) -> Option<DecodedThumb> {
     let _cleanup = TempCleanup(tmp.clone());
 
     let size_arg = max_dim.to_string();
-    let ok = Command::new("ffmpegthumbnailer")
+    let mut cmd_thumb = Command::new("ffmpegthumbnailer");
+    cmd_thumb
         .arg("-i")
         .arg(path)
         .arg("-o")
@@ -448,27 +484,29 @@ fn decode_linux_video_thumb(path: &Path, max_dim: u32) -> Option<DecodedThumb> {
         .arg("8")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
+        .stderr(Stdio::null());
 
-    if ok && let Some(decoded) = decode_photo_with_image_crate(&tmp) {
+    if run_cmd_with_timeout(cmd_thumb, Duration::from_secs(4), cancel)
+        && let Some(decoded) = decode_photo_with_image_crate(&tmp)
+    {
         return Some(decoded);
+    }
+    if cancel.load(Ordering::Acquire) {
+        return None;
     }
 
     let scale_filter = format!("scale='min({max_dim},iw)':-2");
-    let ok_ff = Command::new("ffmpeg")
-        .args(["-y", "-v", "error", "-ss", "00:00:01", "-i"])
+    let mut cmd_ff = Command::new("ffmpeg");
+    cmd_ff
+        .args(["-nostdin", "-y", "-v", "error", "-ss", "00:00:01", "-i"])
         .arg(path)
         .args(["-vframes", "1", "-vf", &scale_filter])
         .arg(&tmp)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
+        .stderr(Stdio::null());
 
-    if ok_ff {
+    if run_cmd_with_timeout(cmd_ff, Duration::from_secs(4), cancel) {
         decode_photo_with_image_crate(&tmp)
     } else {
         None
@@ -589,8 +627,9 @@ mod platform {
         };
         const SIIGBF_THUMBNAILONLY: u32 = 0x08;
 
-        let wide: Vec<u16> = path
-            .as_os_str()
+        let clean = crate::fs_ops::strip_windows_verbatim(path);
+        let shell_str = clean.to_string_lossy().replace('/', "\\");
+        let wide: Vec<u16> = std::ffi::OsStr::new(&shell_str)
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
@@ -607,7 +646,7 @@ mod platform {
             return None;
         }
 
-        let result = unsafe {
+        unsafe {
             let vtbl = *(factory as *const *const *const c_void);
             let get_image: unsafe extern "system" fn(
                 *mut c_void,
@@ -637,8 +676,7 @@ mod platform {
                 DeleteObject(hbitmap);
                 decoded
             }
-        };
-        result
+        }
     }
 
     unsafe fn hbitmap_to_rgba(hbitmap: *mut c_void) -> Option<DecodedThumb> {

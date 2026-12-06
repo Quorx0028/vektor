@@ -2,12 +2,12 @@ use crate::fs_ops::{is_hidden_meta, system_time_to_secs};
 use crate::settings::{ensure_private_dir, index_cache_path, set_private_file_perms};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 const CACHE_MAGIC: &[u8; 8] = b"VKTRIDX2";
@@ -423,6 +423,56 @@ pub fn should_skip_path(path: &Path) -> bool {
 }
 
 /// Manages the live in-memory file index, disk cache, background re-scans, and FS watcher.
+#[derive(Debug, Default)]
+pub struct DirtyDirBatch {
+    pub dirs: HashSet<PathBuf>,
+    pub overflow: bool,
+}
+
+type WakeCallback = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
+
+#[derive(Clone, Default)]
+struct WatcherNotifySink {
+    dirty_dirs: Arc<Mutex<DirtyDirBatch>>,
+    wake_cb: WakeCallback,
+}
+
+impl WatcherNotifySink {
+    fn record_paths(&self, paths: &[PathBuf]) {
+        const MAX_DIRTY_DIRS: usize = 2048;
+        if let Ok(mut batch) = self.dirty_dirs.lock() {
+            for raw_p in paths {
+                if batch.overflow {
+                    break;
+                }
+                let p = crate::fs_ops::strip_windows_verbatim(raw_p);
+                if let Some(parent) = p.parent() {
+                    if batch.dirs.len() < MAX_DIRTY_DIRS {
+                        batch.dirs.insert(parent.to_path_buf());
+                    } else {
+                        batch.overflow = true;
+                        break;
+                    }
+                }
+                if batch.dirs.len() < MAX_DIRTY_DIRS {
+                    batch.dirs.insert(p);
+                } else {
+                    batch.overflow = true;
+                    break;
+                }
+            }
+        }
+        let cb = self
+            .wake_cb
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(Arc::clone));
+        if let Some(wake) = cb {
+            wake();
+        }
+    }
+}
+
 pub struct IndexManager {
     pub index: Arc<RwLock<FileIndex>>,
     pub is_loading_cache: Arc<AtomicBool>,
@@ -433,6 +483,7 @@ pub struct IndexManager {
     scan_epoch: Arc<AtomicU64>,
     pub watcher_warning: Arc<RwLock<Option<String>>>,
     watcher: Arc<RwLock<Option<RecommendedWatcher>>>,
+    notify_sink: WatcherNotifySink,
 }
 
 impl IndexManager {
@@ -447,6 +498,7 @@ impl IndexManager {
             scan_epoch: Arc::new(AtomicU64::new(0)),
             watcher_warning: Arc::new(RwLock::new(None)),
             watcher: Arc::new(RwLock::new(None)),
+            notify_sink: WatcherNotifySink::default(),
         };
 
         let index_arc = Arc::clone(&mgr.index);
@@ -458,6 +510,7 @@ impl IndexManager {
         let epoch_counter = Arc::clone(&mgr.scan_epoch);
         let watcher_arc = Arc::clone(&mgr.watcher);
         let warn_arc = Arc::clone(&mgr.watcher_warning);
+        let notify_sink = mgr.notify_sink.clone();
 
         std::thread::spawn(move || {
             let start_epoch = epoch_counter.load(Ordering::Acquire);
@@ -478,6 +531,7 @@ impl IndexManager {
                         &total_counter,
                         &gen_counter,
                         &warn_arc,
+                        &notify_sink,
                         &roots,
                     );
                 }
@@ -498,11 +552,28 @@ impl IndexManager {
                     &gen_counter,
                     &watcher_arc,
                     &warn_arc,
+                    &notify_sink,
                 );
             }
         });
 
         mgr
+    }
+
+    pub fn set_wake_callback(&self, cb: impl Fn() + Send + Sync + 'static) {
+        if let Ok(mut guard) = self.notify_sink.wake_cb.lock() {
+            *guard = Some(Arc::new(cb));
+        }
+    }
+
+    pub fn take_dirty_dirs(&self) -> (HashSet<PathBuf>, bool) {
+        let Ok(mut batch) = self.notify_sink.dirty_dirs.lock() else {
+            return (HashSet::new(), false);
+        };
+        let overflow = batch.overflow;
+        batch.overflow = false;
+        let dirs = std::mem::take(&mut batch.dirs);
+        (dirs, overflow)
     }
 
     pub fn trigger_rescan(&self, roots: Vec<PathBuf>) {
@@ -523,6 +594,7 @@ impl IndexManager {
         let gen_counter = Arc::clone(&self.generation);
         let watcher_arc = Arc::clone(&self.watcher);
         let warn_arc = Arc::clone(&self.watcher_warning);
+        let notify_sink = self.notify_sink.clone();
 
         std::thread::spawn(move || {
             scan_and_publish(
@@ -534,6 +606,7 @@ impl IndexManager {
                 &gen_counter,
                 &watcher_arc,
                 &warn_arc,
+                &notify_sink,
             );
         });
     }
@@ -545,6 +618,7 @@ impl IndexManager {
             &self.total_count,
             &self.generation,
             &self.watcher_warning,
+            &self.notify_sink,
             roots,
         );
     }
@@ -560,6 +634,7 @@ fn scan_and_publish(
     gen_counter: &Arc<AtomicU64>,
     watcher_arc: &Arc<RwLock<Option<RecommendedWatcher>>>,
     warn_arc: &Arc<RwLock<Option<String>>>,
+    notify_sink: &WatcherNotifySink,
 ) {
     let started = Instant::now();
     let mut built = build_index_parallel(roots, scanned_counter);
@@ -581,6 +656,7 @@ fn scan_and_publish(
         total_counter,
         gen_counter,
         warn_arc,
+        notify_sink,
         roots,
     );
 }
@@ -591,11 +667,13 @@ fn install_watcher(
     total_counter: &Arc<AtomicUsize>,
     gen_counter: &Arc<AtomicU64>,
     warn_arc: &Arc<RwLock<Option<String>>>,
+    notify_sink: &WatcherNotifySink,
     roots: &[PathBuf],
 ) {
     let idx_cb = Arc::clone(index_arc);
     let tot_cb = Arc::clone(total_counter);
     let gen_cb = Arc::clone(gen_counter);
+    let sink_cb = notify_sink.clone();
 
     let mut w = match notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
         let Ok(ev) = res else {
@@ -631,6 +709,8 @@ fn install_watcher(
         }
         tot_cb.store(guard.entries.len(), Ordering::Relaxed);
         gen_cb.fetch_add(1, Ordering::Relaxed);
+        drop(guard);
+        sink_cb.record_paths(&ev.paths);
     }) {
         Ok(w) => w,
         Err(e) => {
@@ -955,5 +1035,26 @@ mod tests {
             assert!(should_skip_path(Path::new("/proc/1/fd")));
             assert!(!should_skip_path(Path::new("/process_notes")));
         }
+    }
+
+    #[test]
+    fn watcher_notify_sink_records_parents_and_invokes_wake_callback() {
+        let sink = WatcherNotifySink::default();
+        let woken = Arc::new(AtomicUsize::new(0));
+        let woken_c = Arc::clone(&woken);
+        if let Ok(mut guard) = sink.wake_cb.lock() {
+            *guard = Some(Arc::new(move || {
+                woken_c.fetch_add(1, Ordering::Relaxed);
+            }));
+        }
+
+        let file_p = PathBuf::from("/tmp/vektor_watch_test/sub/new_file.txt");
+        sink.record_paths(std::slice::from_ref(&file_p));
+        assert_eq!(woken.load(Ordering::Relaxed), 1);
+
+        let batch = sink.dirty_dirs.lock().unwrap();
+        assert!(!batch.overflow);
+        assert!(batch.dirs.contains(&file_p));
+        assert!(batch.dirs.contains(&PathBuf::from("/tmp/vektor_watch_test/sub")));
     }
 }

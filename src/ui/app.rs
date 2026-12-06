@@ -360,12 +360,17 @@ pub struct VektorApp {
     internal_drag: Option<InternalDrag>,
     drop_hover_dir: Option<PathBuf>,
     pane_drop_zones: [Option<(ActivePane, egui::Rect, PathBuf)>; 2],
+    pane_hover_rects: [Option<(ActivePane, egui::Rect)>; 2],
     shelf_open: bool,
     shelf_items: Vec<PathBuf>,
     shelf_drop_rect: Option<egui::Rect>,
     open_with_cache: Option<(PathBuf, Vec<AppChoice>)>,
     pending_open_with_picker: Option<PathBuf>,
     archive_temp_dir: PathBuf,
+    pending_dirty_dirs: HashSet<PathBuf>,
+    pending_dirty_overflow: bool,
+    dirty_debounce_since: Option<Instant>,
+    last_dir_auto_refresh: Instant,
 }
 
 impl VektorApp {
@@ -388,15 +393,18 @@ impl VektorApp {
 
         let mut initial_select: Option<PathBuf> = None;
         let start_loc = if let Some(raw_p) = initial_path {
-            let p = std::fs::canonicalize(&raw_p).unwrap_or_else(|_| {
-                if raw_p.is_absolute() {
-                    raw_p
-                } else {
-                    std::env::current_dir()
-                        .map(|cwd| cwd.join(&raw_p))
-                        .unwrap_or(raw_p)
-                }
-            });
+            let p = std::fs::canonicalize(&raw_p)
+                .map(|c| fs_ops::strip_windows_verbatim(&c))
+                .unwrap_or_else(|_| {
+                    let abs = if raw_p.is_absolute() {
+                        raw_p
+                    } else {
+                        std::env::current_dir()
+                            .map(|cwd| cwd.join(&raw_p))
+                            .unwrap_or(raw_p)
+                    };
+                    fs_ops::strip_windows_verbatim(&abs)
+                });
             if p.is_dir() {
                 Location::Folder(p)
             } else if p.exists() {
@@ -429,6 +437,10 @@ impl VektorApp {
         };
 
         let index_mgr = IndexManager::new(settings.indexed_roots.clone());
+        let wake_ctx = cc.egui_ctx.clone();
+        index_mgr.set_wake_callback(move || {
+            wake_ctx.request_repaint();
+        });
         let mut first_tab = TabState::new(start_loc);
         if let Some(sel) = initial_select {
             first_tab.left.selected.insert(sel);
@@ -490,6 +502,7 @@ impl VektorApp {
             internal_drag: None,
             drop_hover_dir: None,
             pane_drop_zones: [None, None],
+            pane_hover_rects: [None, None],
             shelf_open: false,
             shelf_items: Vec::new(),
             shelf_drop_rect: None,
@@ -498,6 +511,10 @@ impl VektorApp {
             archive_temp_dir: crate::settings::app_data_dir()
                 .join("tmp")
                 .join(format!("arc_{}", std::process::id())),
+            pending_dirty_dirs: HashSet::new(),
+            pending_dirty_overflow: false,
+            dirty_debounce_since: None,
+            last_dir_auto_refresh: Instant::now(),
         }
     }
 
@@ -590,6 +607,19 @@ impl VektorApp {
     }
 
     fn go_back(&mut self) {
+        if !self.tabs[self.active_tab].search_query.trim().is_empty() {
+            let tab = &mut self.tabs[self.active_tab];
+            tab.search_query.clear();
+            tab.search_response = None;
+            tab.search_selected = None;
+            tab.search_multi.clear();
+            tab.search_anchor = None;
+            self.marquee = None;
+            self.marquee_candidate = None;
+            self.internal_drag = None;
+            self.silent_refresh_active_tab();
+            return;
+        }
         let changed = self.tabs[self.active_tab]
             .active_mut()
             .go_back(&self.settings);
@@ -727,6 +757,18 @@ impl VektorApp {
                 reload_pane_dir(right, &self.settings);
             }
         }
+    }
+
+    fn silent_refresh_active_tab(&mut self) {
+        if self.internal_drag.is_some() || self.marquee.is_some() {
+            return;
+        }
+        let tab = &mut self.tabs[self.active_tab];
+        silent_reload_pane_dir(&mut tab.left, &self.settings);
+        if let Some(ref mut right) = tab.right {
+            silent_reload_pane_dir(right, &self.settings);
+        }
+        self.last_dir_auto_refresh = Instant::now();
     }
 
     fn resort_all_folder_tabs(&mut self) {
@@ -1045,10 +1087,15 @@ impl VektorApp {
     fn poll_background_work(&mut self, ctx: &Context) {
         let mut any_pending = false;
 
+        let mut any_changed = false;
         for tab in &mut self.tabs {
-            any_pending |= poll_pane_read(&mut tab.left);
+            let (p_left, ch_left) = poll_pane_read(&mut tab.left);
+            any_pending |= p_left;
+            any_changed |= ch_left;
             if let Some(ref mut right) = tab.right {
-                any_pending |= poll_pane_read(right);
+                let (p_right, ch_right) = poll_pane_read(right);
+                any_pending |= p_right;
+                any_changed |= ch_right;
             }
             if let Some(ref ps) = tab.pending_search {
                 if !ps.done.load(Ordering::Acquire) {
@@ -1251,6 +1298,80 @@ impl VektorApp {
             }
         }
 
+        if any_changed
+            && self.preview.open
+            && self
+                .preview
+                .target_path
+                .as_ref()
+                .is_some_and(|pt| std::fs::symlink_metadata(pt).is_err())
+        {
+            if let Some(next_p) = self.current_preview_candidate() {
+                self.preview.request_for(next_p);
+            } else {
+                self.preview.clear_content();
+            }
+        }
+
+        let (dirty_dirs, dirty_overflow) = self.index_mgr.take_dirty_dirs();
+        if !dirty_dirs.is_empty() || dirty_overflow {
+            if dirty_overflow {
+                self.pending_dirty_overflow = true;
+            }
+            for d in dirty_dirs {
+                if self.pending_dirty_dirs.len() < 2048 {
+                    self.pending_dirty_dirs.insert(d);
+                } else {
+                    self.pending_dirty_overflow = true;
+                    break;
+                }
+            }
+            self.dirty_debounce_since.get_or_insert_with(Instant::now);
+        }
+
+        let interacting = self.internal_drag.is_some() || self.marquee.is_some();
+        if !interacting {
+            if let Some(since) = self.dirty_debounce_since
+                && since.elapsed() >= Duration::from_millis(180)
+            {
+                let overflow = self.pending_dirty_overflow;
+                let dirty_set = std::mem::take(&mut self.pending_dirty_dirs);
+                self.pending_dirty_overflow = false;
+                self.dirty_debounce_since = None;
+
+                let tab = &mut self.tabs[self.active_tab];
+                if let Location::Folder(ref dir) = tab.left.location.clone()
+                    && pane_matches_dirty(dir, &dirty_set, overflow)
+                {
+                    silent_reload_pane_dir(&mut tab.left, &self.settings);
+                }
+                if let Some(ref mut right) = tab.right
+                    && let Location::Folder(ref dir) = right.location.clone()
+                    && pane_matches_dirty(dir, &dirty_set, overflow)
+                {
+                    silent_reload_pane_dir(right, &self.settings);
+                }
+                self.last_dir_auto_refresh = Instant::now();
+            } else if self.dirty_debounce_since.is_none()
+                && self.last_dir_auto_refresh.elapsed() >= Duration::from_secs(2)
+            {
+                const AUTO_POLL_MAX_ITEMS: usize = 4000;
+                let tab = &mut self.tabs[self.active_tab];
+                if matches!(tab.left.location, Location::Folder(_))
+                    && tab.left.items.len() <= AUTO_POLL_MAX_ITEMS
+                {
+                    silent_reload_pane_dir(&mut tab.left, &self.settings);
+                }
+                if let Some(ref mut right) = tab.right
+                    && matches!(right.location, Location::Folder(_))
+                    && right.items.len() <= AUTO_POLL_MAX_ITEMS
+                {
+                    silent_reload_pane_dir(right, &self.settings);
+                }
+                self.last_dir_auto_refresh = Instant::now();
+            }
+        }
+
         if any_pending || self.job_mgr.has_active() {
             let delay_ms = if self.preview.open && self.preview.media.status.playing {
                 33
@@ -1258,6 +1379,18 @@ impl VektorApp {
                 60
             };
             ctx.request_repaint_after(Duration::from_millis(delay_ms));
+        } else if self.dirty_debounce_since.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(180));
+        } else {
+            let tab = &self.tabs[self.active_tab];
+            let has_folder = matches!(tab.left.location, Location::Folder(_))
+                || tab
+                    .right
+                    .as_ref()
+                    .is_some_and(|r| matches!(r.location, Location::Folder(_)));
+            if has_folder {
+                ctx.request_repaint_after(Duration::from_secs(2));
+            }
         }
     }
 
@@ -1425,11 +1558,14 @@ impl VektorApp {
             backspace,
             del_shift,
             del_only,
+            nav_back,
+            nav_fwd,
             pdf_prev,
             pdf_next,
         ) = ctx.input(|i| {
             let cmd = i.modifiers.command;
             let shift = i.modifiers.shift;
+            let alt = i.modifiers.alt;
             (
                 cmd && i.key_pressed(Key::F),
                 cmd && i.key_pressed(Key::L),
@@ -1445,7 +1581,7 @@ impl VektorApp {
                 !wants_kb && cmd && !shift && i.key_pressed(Key::Z),
                 cmd && shift && i.key_pressed(Key::N),
                 !wants_kb && i.key_pressed(Key::F2),
-                i.key_pressed(Key::F5),
+                i.key_pressed(Key::F5) || i.key_pressed(Key::BrowserRefresh),
                 i.key_pressed(Key::Escape),
                 !wants_kb && i.key_pressed(Key::Space),
                 !wants_kb && i.key_pressed(Key::ArrowDown),
@@ -1454,8 +1590,22 @@ impl VektorApp {
                 !wants_kb && i.key_pressed(Key::Backspace),
                 !wants_kb && shift && i.key_pressed(Key::Delete),
                 !wants_kb && !shift && i.key_pressed(Key::Delete),
-                !wants_kb && (i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::PageUp)),
-                !wants_kb && (i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::PageDown)),
+                i.key_pressed(Key::BrowserBack)
+                    || (!wants_kb
+                        && ((alt && i.key_pressed(Key::ArrowLeft))
+                            || (cmd && i.key_pressed(Key::OpenBracket)))),
+                i.key_pressed(Key::BrowserForward)
+                    || (!wants_kb
+                        && ((alt && i.key_pressed(Key::ArrowRight))
+                            || (cmd && i.key_pressed(Key::CloseBracket)))),
+                !wants_kb
+                    && !alt
+                    && !cmd
+                    && (i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::PageUp)),
+                !wants_kb
+                    && !alt
+                    && !cmd
+                    && (i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::PageDown)),
             )
         });
 
@@ -1613,6 +1763,12 @@ impl VektorApp {
         if backspace && !search_active {
             self.go_up();
         }
+        if nav_back {
+            self.go_back();
+        }
+        if nav_fwd {
+            self.go_forward();
+        }
         if del_shift && (!self.is_in_archive() || search_active) {
             let sel = self.active_selected_paths();
             if !sel.is_empty() {
@@ -1633,6 +1789,40 @@ impl VektorApp {
     }
 }
 
+impl VektorApp {
+    fn handle_mouse_nav_buttons(&mut self, ctx: &Context) {
+        if !matches!(self.modal, ModalState::None) {
+            return;
+        }
+        let (back_pressed, fwd_pressed, cursor) = ctx.input(|i| {
+            (
+                i.pointer.button_pressed(egui::PointerButton::Extra1),
+                i.pointer.button_pressed(egui::PointerButton::Extra2),
+                i.pointer.hover_pos().or(i.pointer.latest_pos()),
+            )
+        });
+        if !back_pressed && !fwd_pressed {
+            return;
+        }
+        if let Some(pos) = cursor
+            && let Some(hovered_pane) = self.pane_hover_rects.iter().flatten().find_map(|(s, r)| {
+                if r.contains(pos) { Some(*s) } else { None }
+            })
+        {
+            self.tabs[self.active_tab].active_pane = hovered_pane;
+        }
+        if self.editing_address {
+            self.editing_address = false;
+        }
+        if back_pressed {
+            self.go_back();
+        }
+        if fwd_pressed {
+            self.go_forward();
+        }
+    }
+}
+
 impl eframe::App for VektorApp {
     fn on_exit(&mut self) {
         let _ = std::fs::remove_dir_all(&self.archive_temp_dir);
@@ -1643,12 +1833,15 @@ impl eframe::App for VektorApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.handle_mouse_nav_buttons(&ctx);
         self.drop_hover_dir = None;
         self.pane_drop_zones = [None, None];
+        self.pane_hover_rects = [None, None];
         self.shelf_drop_rect = None;
         let focused_now = ctx.input(|i| i.focused);
         if focused_now && !self.was_window_focused {
             self.refresh_os_clipboard_flag();
+            self.silent_refresh_active_tab();
         }
         self.was_window_focused = focused_now;
         if !self.fonts_configured {
@@ -1769,6 +1962,7 @@ impl VektorApp {
                         self.active_tab = i;
                         self.editing_address = false;
                         self.sync_address_from_active();
+                        self.silent_refresh_active_tab();
                     }
                     if let Some(i) = close_idx {
                         self.close_tab(i);
@@ -1848,8 +2042,10 @@ impl VektorApp {
             .show(ui, |ui| {
                 let panel_rect = ui.max_rect();
                 ui.horizontal(|ui| {
-                    let active_pane = self.tabs[self.active_tab].active();
-                    let can_back = active_pane.history_idx > 0;
+                    let tab_ref = &self.tabs[self.active_tab];
+                    let active_pane = tab_ref.active();
+                    let can_back =
+                        active_pane.history_idx > 0 || !tab_ref.search_query.trim().is_empty();
                     let can_fwd = active_pane.history_idx + 1 < active_pane.history.len();
                     let can_up = !matches!(active_pane.location, Location::Home);
 
@@ -2383,6 +2579,14 @@ impl VektorApp {
                     return;
                 }
                 let target = expand_tilde(raw);
+                #[cfg(target_os = "windows")]
+                let target = if target.exists()
+                    && let Ok(c) = std::fs::canonicalize(&target)
+                {
+                    fs_ops::strip_windows_verbatim(&c)
+                } else {
+                    target
+                };
                 if target.is_dir() {
                     self.navigate_to(Location::Folder(target));
                 } else if target.exists() {
@@ -4391,11 +4595,12 @@ impl VektorApp {
             egui::Pos2::new(ui.max_rect().left(), pane_top),
             ui.max_rect().max,
         );
+        let slot = match side {
+            ActivePane::Left => 0,
+            ActivePane::Right => 1,
+        };
+        self.pane_hover_rects[slot] = Some((side, pane_bounds));
         if let Location::Folder(ref path) = loc {
-            let slot = match side {
-                ActivePane::Left => 0,
-                ActivePane::Right => 1,
-            };
             self.pane_drop_zones[slot] = Some((side, pane_bounds, path.clone()));
         }
 
@@ -7558,13 +7763,57 @@ impl VektorApp {
     }
 }
 
-fn poll_pane_read(pane: &mut PaneState) -> bool {
-    let Some(ref pr) = pane.pending_read else {
-        return false;
-    };
-    if !pr.done.load(Ordering::Acquire) {
+fn pane_matches_dirty(dir: &Path, dirty_set: &HashSet<PathBuf>, overflow: bool) -> bool {
+    if overflow || dirty_set.contains(dir) {
         return true;
     }
+    let canon = std::fs::canonicalize(dir)
+        .ok()
+        .map(|c| fs_ops::strip_windows_verbatim(&c));
+    if let Some(ref c) = canon
+        && dirty_set.contains(c)
+    {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let dir_lower = fs_ops::strip_windows_verbatim(dir)
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        let canon_lower = canon
+            .as_ref()
+            .map(|c| c.to_string_lossy().to_ascii_lowercase());
+        if dirty_set.iter().any(|d| {
+            let dl = d.to_string_lossy().to_ascii_lowercase();
+            dl == dir_lower || canon_lower.as_deref() == Some(dl.as_str())
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+fn dir_items_match(a: &[FileItem], b: &[FileItem]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            x.path == y.path
+                && x.is_dir == y.is_dir
+                && x.is_hidden == y.is_hidden
+                && x.size == y.size
+                && x.modified_secs == y.modified_secs
+                && x.kind_label == y.kind_label
+        })
+}
+
+fn poll_pane_read(pane: &mut PaneState) -> (bool, bool) {
+    let Some(ref pr) = pane.pending_read else {
+        return (false, false);
+    };
+    if !pr.done.load(Ordering::Acquire) {
+        return (true, false);
+    }
+    let silent = pr.silent;
+    let mut changed = false;
     let still_same_dir = match &pane.location {
         Location::Folder(cur) => *cur == pr.path,
         Location::Archive { archive, inner } => archive_virtual_key(archive, inner) == pr.path,
@@ -7576,29 +7825,56 @@ fn poll_pane_read(pane: &mut PaneState) -> bool {
     {
         match res {
             Ok(items) => {
-                pane.selected
-                    .retain(|sel| items.iter().any(|it| &it.path == sel));
-                if pane
-                    .selection_anchor
-                    .as_ref()
-                    .is_some_and(|a| !items.iter().any(|it| &it.path == a))
+                if !silent || !dir_items_match(&pane.items, &items) || pane.last_dir_error.is_some()
                 {
-                    pane.selection_anchor = None;
+                    pane.selected
+                        .retain(|sel| items.iter().any(|it| &it.path == sel));
+                    if pane
+                        .selection_anchor
+                        .as_ref()
+                        .is_some_and(|a| !items.iter().any(|it| &it.path == a))
+                    {
+                        pane.selection_anchor = None;
+                    }
+                    pane.folder_sizes
+                        .retain(|dir_p, _| items.iter().any(|it| it.is_dir && &it.path == dir_p));
+                    pane.items = items;
+                    pane.last_dir_error = None;
+                    changed = true;
                 }
-                pane.items = items;
-                pane.last_dir_error = None;
             }
             Err(e) => {
-                pane.selected.clear();
-                pane.selection_anchor = None;
-                pane.items.clear();
-                pane.last_dir_error = Some(e);
+                let missing_dir =
+                    matches!(&pane.location, Location::Folder(cur) if !cur.exists());
+                if !silent || missing_dir {
+                    pane.selected.clear();
+                    pane.selection_anchor = None;
+                    pane.items.clear();
+                    pane.last_dir_error = Some(e);
+                    changed = true;
+                }
             }
         }
     }
     pane.pending_read = None;
     pane.is_loading = false;
-    false
+    (false, changed)
+}
+
+fn silent_reload_pane_dir(pane: &mut PaneState, settings: &AppSettings) {
+    if pane.is_loading || pane.pending_read.is_some() {
+        return;
+    }
+    let Location::Folder(ref path) = pane.location else {
+        return;
+    };
+    pane.pending_read = Some(jobs::spawn_read_directory_silent(
+        path,
+        settings.show_hidden,
+        settings.sort_by,
+        settings.sort_asc,
+        settings.folders_first,
+    ));
 }
 
 fn reload_pane_dir(pane: &mut PaneState, settings: &AppSettings) {
@@ -7672,6 +7948,7 @@ fn reload_pane_dir(pane: &mut PaneState, settings: &AppSettings) {
             });
             pane.pending_read = Some(PendingDirRead {
                 path: vkey,
+                silent: false,
                 done,
                 result,
             });
@@ -9856,5 +10133,71 @@ mod tests {
         assert!(shelf_zip_target(None, &[]).is_none());
         let fallback = shelf_zip_target(None, std::slice::from_ref(&b)).unwrap();
         assert_eq!(fallback, PathBuf::from("/tmp/dir2/b.zip"));
+    }
+
+    #[test]
+    fn dir_items_match_detects_new_or_changed_files_and_ignores_identical() {
+        let mk = |name: &str, size: u64, modified_secs: i64| crate::fs_ops::FileItem {
+            name: name.to_string(),
+            path: PathBuf::from(format!("/tmp/{name}")),
+            is_dir: false,
+            is_hidden: false,
+            is_symlink: false,
+            size,
+            modified_secs,
+            kind_label: "File".to_string(),
+            extension: "txt".to_string(),
+        };
+        let a = vec![mk("a.txt", 10, 100), mk("b.txt", 20, 200)];
+        let same = vec![mk("a.txt", 10, 100), mk("b.txt", 20, 200)];
+        let resized = vec![mk("a.txt", 11, 100), mk("b.txt", 20, 200)];
+        let added = vec![mk("a.txt", 10, 100), mk("b.txt", 20, 200), mk("c.txt", 0, 300)];
+
+        assert!(super::dir_items_match(&a, &same));
+        assert!(!super::dir_items_match(&a, &resized));
+        assert!(!super::dir_items_match(&a, &added));
+    }
+
+    #[test]
+    fn pane_state_history_back_and_forward_roundtrip() {
+        let mut pane = super::PaneState::new(super::Location::Home);
+        let settings = super::AppSettings::default();
+        let d1 = PathBuf::from("/tmp/vektor_hist_nonexistent_1");
+        let d2 = PathBuf::from("/tmp/vektor_hist_nonexistent_2");
+
+        pane.navigate_to(super::Location::Folder(d1.clone()), &settings);
+        pane.navigate_to(super::Location::Folder(d2.clone()), &settings);
+        assert_eq!(pane.location, super::Location::Folder(d2.clone()));
+
+        assert!(pane.go_back(&settings));
+        assert_eq!(pane.location, super::Location::Folder(d1));
+
+        assert!(pane.go_back(&settings));
+        assert_eq!(pane.location, super::Location::Home);
+        assert!(!pane.go_back(&settings));
+
+        assert!(pane.go_forward(&settings));
+        assert!(pane.go_forward(&settings));
+        assert_eq!(pane.location, super::Location::Folder(d2));
+        assert!(!pane.go_forward(&settings));
+    }
+
+    #[test]
+    fn pane_matches_dirty_handles_overflow_and_canonical_match() {
+        let mut set = HashSet::new();
+        assert!(super::pane_matches_dirty(
+            std::path::Path::new("/nonexistent_x"),
+            &set,
+            true
+        ));
+        assert!(!super::pane_matches_dirty(
+            std::path::Path::new("/nonexistent_x"),
+            &set,
+            false
+        ));
+
+        let temp_canon = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        set.insert(temp_canon);
+        assert!(super::pane_matches_dirty(&std::env::temp_dir(), &set, false));
     }
 }

@@ -841,6 +841,17 @@ pub fn delete_permanently(paths: &[PathBuf]) -> Result<(), String> {
     Ok(())
 }
 
+pub fn strip_windows_verbatim(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 pub fn paste_items(clipboard: &FileClipboard, dest_dir: &Path) -> Result<Vec<PathBuf>, String> {
     paste_items_with_progress(clipboard, dest_dir, None, None, None)
 }
@@ -1762,5 +1773,21 @@ mod tests {
             };
             cur = p.to_path_buf();
         }
+    }
+
+    #[test]
+    fn strip_windows_verbatim_removes_unc_and_drive_prefixes() {
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"\\?\C:\Users\demo\file.txt")),
+            PathBuf::from(r"C:\Users\demo\file.txt")
+        );
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"\\?\UNC\server\share\dir")),
+            PathBuf::from(r"\\server\share\dir")
+        );
+        assert_eq!(
+            strip_windows_verbatim(Path::new("/Users/demo/file.txt")),
+            PathBuf::from("/Users/demo/file.txt")
+        );
     }
 }

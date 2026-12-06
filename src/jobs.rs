@@ -319,6 +319,7 @@ fn describe_paths(paths: &[PathBuf]) -> String {
 /// Spawns async directory read so even massive folders (100k+ files) never stall the UI.
 pub struct PendingDirRead {
     pub path: PathBuf,
+    pub silent: bool,
     pub done: Arc<AtomicBool>,
     pub result: SharedAsyncResult<Vec<fs_ops::FileItem>>,
 }
@@ -329,6 +330,27 @@ pub fn spawn_read_directory(
     sort_by: crate::settings::SortField,
     sort_asc: bool,
     folders_first: bool,
+) -> PendingDirRead {
+    spawn_read_directory_with_mode(dir, show_hidden, sort_by, sort_asc, folders_first, false)
+}
+
+pub fn spawn_read_directory_silent(
+    dir: &Path,
+    show_hidden: bool,
+    sort_by: crate::settings::SortField,
+    sort_asc: bool,
+    folders_first: bool,
+) -> PendingDirRead {
+    spawn_read_directory_with_mode(dir, show_hidden, sort_by, sort_asc, folders_first, true)
+}
+
+fn spawn_read_directory_with_mode(
+    dir: &Path,
+    show_hidden: bool,
+    sort_by: crate::settings::SortField,
+    sort_asc: bool,
+    folders_first: bool,
+    silent: bool,
 ) -> PendingDirRead {
     let path = dir.to_path_buf();
     let done = Arc::new(AtomicBool::new(false));
@@ -345,7 +367,12 @@ pub fn spawn_read_directory(
         done_c.store(true, Ordering::Release);
     });
 
-    PendingDirRead { path, done, result }
+    PendingDirRead {
+        path,
+        silent,
+        done,
+        result,
+    }
 }
 
 /// Live-updating parallel directory size calculation state (WizTree/DaisyDisk style).
