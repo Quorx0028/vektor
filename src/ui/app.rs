@@ -7763,8 +7763,33 @@ impl VektorApp {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn paths_eq_ignore_case(a: &Path, b: &Path) -> bool {
+    let mut ca = a.components();
+    let mut cb = b.components();
+    loop {
+        match (ca.next(), cb.next()) {
+            (Some(pa), Some(pb)) => {
+                if !pa
+                    .as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&pb.as_os_str().to_string_lossy())
+                {
+                    return false;
+                }
+            }
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
 fn pane_matches_dirty(dir: &Path, dirty_set: &HashSet<PathBuf>, overflow: bool) -> bool {
     if overflow || dirty_set.contains(dir) {
+        return true;
+    }
+    let clean_dir = fs_ops::strip_windows_verbatim(dir);
+    if dirty_set.contains(&clean_dir) {
         return true;
     }
     let canon = std::fs::canonicalize(dir)
@@ -7777,15 +7802,12 @@ fn pane_matches_dirty(dir: &Path, dirty_set: &HashSet<PathBuf>, overflow: bool) 
     }
     #[cfg(target_os = "windows")]
     {
-        let dir_lower = fs_ops::strip_windows_verbatim(dir)
-            .to_string_lossy()
-            .to_ascii_lowercase();
-        let canon_lower = canon
-            .as_ref()
-            .map(|c| c.to_string_lossy().to_ascii_lowercase());
         if dirty_set.iter().any(|d| {
-            let dl = d.to_string_lossy().to_ascii_lowercase();
-            dl == dir_lower || canon_lower.as_deref() == Some(dl.as_str())
+            let clean_d = fs_ops::strip_windows_verbatim(d);
+            paths_eq_ignore_case(&clean_d, &clean_dir)
+                || canon
+                    .as_ref()
+                    .is_some_and(|c| paths_eq_ignore_case(&clean_d, c))
         }) {
             return true;
         }
@@ -10196,8 +10218,19 @@ mod tests {
             false
         ));
 
-        let temp_canon = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let temp_canon = crate::fs_ops::strip_windows_verbatim(
+            &std::fs::canonicalize(std::env::temp_dir()).unwrap(),
+        );
         set.insert(temp_canon);
         assert!(super::pane_matches_dirty(&std::env::temp_dir(), &set, false));
+        #[cfg(target_os = "windows")]
+        {
+            let lower_temp = PathBuf::from(
+                std::env::temp_dir()
+                    .to_string_lossy()
+                    .to_ascii_lowercase(),
+            );
+            assert!(super::pane_matches_dirty(&lower_temp, &set, false));
+        }
     }
 }
