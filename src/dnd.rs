@@ -1755,24 +1755,43 @@ mod tests {
 
     #[test]
     fn parse_file_uri_list_ignores_comments_non_file_schemes_and_invalid_hex() {
-        let raw = "\
-# comment\r\n\
-https://example.com/ignored\r\n\
-file:///tmp/hello%20world.txt\r\n\
-file:///tmp/bad%ZZescape.txt\r\n";
+        #[cfg(windows)]
+        let (raw, expected0, expected1) = (
+            "# comment\r\nhttps://example.com/ignored\r\nfile:///C:/tmp/hello%20world.txt\r\nfile:///C:/tmp/bad%ZZescape.txt\r\n",
+            PathBuf::from(r"C:\tmp\hello world.txt"),
+            PathBuf::from(r"C:\tmp\bad%ZZescape.txt"),
+        );
+        #[cfg(not(windows))]
+        let (raw, expected0, expected1) = (
+            "# comment\r\nhttps://example.com/ignored\r\nfile:///tmp/hello%20world.txt\r\nfile:///tmp/bad%ZZescape.txt\r\n",
+            PathBuf::from("/tmp/hello world.txt"),
+            PathBuf::from("/tmp/bad%ZZescape.txt"),
+        );
+
         let paths = parse_file_uri_list(raw);
         assert_eq!(paths.len(), 2);
-        assert_eq!(paths[0], PathBuf::from("/tmp/hello world.txt"));
-        assert_eq!(paths[1], PathBuf::from("/tmp/bad%ZZescape.txt"));
+        assert_eq!(paths[0], expected0);
+        assert_eq!(paths[1], expected1);
     }
 
     #[test]
     fn path_to_file_uri_percent_encodes_spaces_hashes_and_percent() {
-        let uri = path_to_file_uri(Path::new("/tmp/100% #1 dir/a b.txt"));
-        assert!(uri.starts_with("file:///tmp/"));
+        #[cfg(windows)]
+        let (sample, expected_prefix) = (
+            Path::new(r"C:\tmp\100% #1 dir\a b.txt"),
+            "file:///C:/tmp/",
+        );
+        #[cfg(not(windows))]
+        let (sample, expected_prefix) = (
+            Path::new("/tmp/100% #1 dir/a b.txt"),
+            "file:///tmp/",
+        );
+
+        let uri = path_to_file_uri(sample);
+        assert!(uri.starts_with(expected_prefix));
         assert!(uri.contains("100%25%20%231%20dir/a%20b.txt"));
         let round = parse_file_uri_list(&uri);
-        assert_eq!(round, vec![PathBuf::from("/tmp/100% #1 dir/a b.txt")]);
+        assert_eq!(round, vec![sample.to_path_buf()]);
     }
 
     #[test]
