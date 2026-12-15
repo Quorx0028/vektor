@@ -793,21 +793,21 @@ fn extract_staged_payload(
 }
 
 #[cfg(target_os = "linux")]
-fn extract_staged_payload(archive_path: &Path, staged_dir: &Path) -> Result<(PathBuf, bool), String> {
+fn extract_staged_payload(archive_path: &Path, staged_dir: &Path, _archive_ext: &str) -> Result<(PathBuf, bool), String> {
     let dest = staged_dir.join("vektor");
     extract_tar_gz_entry(archive_path, "vektor", &dest, MAX_ARCHIVE_BYTES)?;
     Ok((dest, false))
 }
 
 #[cfg(target_os = "windows")]
-fn extract_staged_payload(archive_path: &Path, staged_dir: &Path) -> Result<(PathBuf, bool), String> {
+fn extract_staged_payload(archive_path: &Path, staged_dir: &Path, _archive_ext: &str) -> Result<(PathBuf, bool), String> {
     let dest = staged_dir.join("vektor.exe");
     extract_zip_entry(archive_path, "vektor.exe", &dest, MAX_ARCHIVE_BYTES)?;
     Ok((dest, false))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-fn extract_staged_payload(_archive_path: &Path, _staged_dir: &Path) -> Result<(PathBuf, bool), String> {
+fn extract_staged_payload(_archive_path: &Path, _staged_dir: &Path, _archive_ext: &str) -> Result<(PathBuf, bool), String> {
     Err(String::from("Unsupported platform for extraction"))
 }
 
