@@ -306,11 +306,23 @@ fn write_settings_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         #[cfg(windows)]
         {
             // std::fs::rename cannot replace an existing file on Windows.
+            // Move the old file aside first, then rename tmp into place, so we
+            // never end up with no settings file at all.
             if path.exists() {
-                fs::remove_file(path)?;
-                if let Ok(()) = fs::rename(&tmp_path, path) {
-                    set_private_file_perms(path);
-                    return Ok(());
+                let old_path = path.with_extension("json.old");
+                let _ = fs::remove_file(&old_path);
+                if fs::rename(path, &old_path).is_ok() {
+                    match fs::rename(&tmp_path, path) {
+                        Ok(()) => {
+                            set_private_file_perms(path);
+                            let _ = fs::remove_file(&old_path);
+                            return Ok(());
+                        }
+                        Err(_) => {
+                            // Restore the original file if we can't put tmp in place.
+                            let _ = fs::rename(&old_path, path);
+                        }
+                    }
                 }
             }
         }
@@ -321,11 +333,9 @@ fn write_settings_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
-    {
-        if let Ok(dir) = fs::File::open(parent) {
+        && let Ok(dir) = fs::File::open(parent) {
             let _ = dir.sync_all();
         }
-    }
     Ok(())
 }
 

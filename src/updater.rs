@@ -744,9 +744,11 @@ fn extract_staged_payload(archive_path: &Path, staged_dir: &Path) -> Result<(Pat
         });
         // Copy the app bundle out of the mounted image.
         let image_app = mount_dir.join("Vektor.app");
-        if image_app.exists() {
-            copy_dir_recursive(&image_app, staged_dir).ok();
+        if !image_app.exists() {
+            return Err(String::from("Vektor.app not found inside disk image"));
         }
+        copy_dir_recursive(&image_app, staged_dir)
+            .map_err(|e| format!("Failed to copy app from disk image: {e}"))?;
         true
     } else {
         false

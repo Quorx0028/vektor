@@ -4759,14 +4759,17 @@ impl VektorApp {
                         .cloned()
                         .collect();
                     if !valid.is_empty() {
+                        // NOTE: We don't remove moved items from the shelf here because
+                        // spawn_paste is asynchronous. Removing them before the move
+                        // completes could lose data if the move fails. Items that no
+                        // exist on disk are pruned by the retain() call above instead.
                         self.job_mgr.spawn_paste(
                             FileClipboard {
                                 op: ClipboardOp::Cut,
-                                paths: valid.clone(),
+                                paths: valid,
                             },
                             dest.clone(),
                         );
-                        remove_shelf_paths(&mut self.settings.shelf_items, &valid);
                     }
                     if self.settings.shelf_items.len() != prev_len {
                         shelf_changed = true;
@@ -9138,11 +9141,11 @@ impl VektorApp {
                             dest,
                         );
                         if drag.from_shelf && op == ClipboardOp::Cut {
-                            let prev_len = self.settings.shelf_items.len();
-                            remove_shelf_paths(&mut self.settings.shelf_items, &valid_paths);
-                            if self.settings.shelf_items.len() != prev_len {
-                                self.save_settings();
-                            }
+                            // NOTE: spawn_paste is asynchronous. Removing moved items from
+                            // the shelf before the move completes could lose data if the
+                            // move fails. Items that no longer exist on disk are pruned by
+                            // the retain() call at the top of do_move_here/do_copy_here
+                            // instead, so the shelf stays consistent without risking data loss.
                         }
                     }
                 } else if !dnd::supports_external_drag_out()
@@ -12385,6 +12388,7 @@ fn merge_shelf_paths(shelf: &mut Vec<PathBuf>, incoming: &[PathBuf]) -> usize {
     added
 }
 
+#[allow(dead_code)]
 fn remove_shelf_paths(shelf: &mut Vec<PathBuf>, moved: &[PathBuf]) {
     let moved_set: HashSet<&PathBuf> = moved.iter().collect();
     shelf.retain(|p| !moved_set.contains(p));
