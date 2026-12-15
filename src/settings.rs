@@ -123,6 +123,8 @@ pub struct AppSettings {
     pub pinned_folders: Vec<PathBuf>,
     pub folder_colors: HashMap<PathBuf, [u8; 3]>,
     pub indexed_roots: Vec<PathBuf>,
+    pub shelf_open: bool,
+    pub shelf_items: Vec<PathBuf>,
     pub auto_update: AutoUpdateMode,
     pub include_dev_updates: bool,
     pub last_update_check_secs: u64,
@@ -152,6 +154,8 @@ impl Default for AppSettings {
             pinned_folders: Vec::new(),
             folder_colors: HashMap::new(),
             indexed_roots: default_index_roots(),
+            shelf_open: false,
+            shelf_items: Vec::new(),
             auto_update: AutoUpdateMode::Auto,
             include_dev_updates: false,
             last_update_check_secs: 0,
@@ -327,15 +331,8 @@ impl AppSettings {
                 }
                 changed = true;
             }
-            for pin in &mut self.pinned_folders {
-                if pin.starts_with(old_p) {
-                    *pin = match pin.strip_prefix(old_p) {
-                        Ok(rel) if !rel.as_os_str().is_empty() => new_p.join(rel),
-                        _ => new_p.clone(),
-                    };
-                    changed = true;
-                }
-            }
+            changed |= relocate_path_list(&mut self.pinned_folders, old_p, new_p);
+            changed |= relocate_path_list(&mut self.shelf_items, old_p, new_p);
         }
         changed
     }
@@ -343,10 +340,8 @@ impl AppSettings {
     pub fn sanitize(&mut self) {
         self.tile_icon_size = self.tile_icon_size.clamp(24, 72);
         self.tile_name_chars = self.tile_name_chars.clamp(12, 64);
-        let mut seen_pins = std::collections::HashSet::new();
-        self.pinned_folders
-            .retain(|p| !p.as_os_str().is_empty() && seen_pins.insert(p.clone()));
-        self.pinned_folders.truncate(256);
+        sanitize_path_list(&mut self.pinned_folders, 256);
+        sanitize_path_list(&mut self.shelf_items, 500);
         self.folder_colors.retain(|p, _| !p.as_os_str().is_empty());
         if self.folder_colors.len() > 1024 {
             let keep: HashMap<PathBuf, [u8; 3]> = self
@@ -358,10 +353,7 @@ impl AppSettings {
             self.folder_colors = keep;
         }
 
-        let mut seen_roots = std::collections::HashSet::new();
-        self.indexed_roots
-            .retain(|p| !p.as_os_str().is_empty() && seen_roots.insert(p.clone()));
-        self.indexed_roots.truncate(128);
+        sanitize_path_list(&mut self.indexed_roots, 128);
         if self.indexed_roots.is_empty() {
             self.indexed_roots = default_index_roots();
         }
@@ -388,6 +380,26 @@ impl AppSettings {
         set_private_file_perms(&path);
         Ok(())
     }
+}
+
+fn sanitize_path_list(list: &mut Vec<PathBuf>, max_len: usize) {
+    let mut seen = std::collections::HashSet::new();
+    list.retain(|p| !p.as_os_str().is_empty() && seen.insert(p.clone()));
+    list.truncate(max_len);
+}
+
+fn relocate_path_list(list: &mut [PathBuf], old_p: &Path, new_p: &Path) -> bool {
+    let mut changed = false;
+    for item in list.iter_mut() {
+        if item.starts_with(old_p) {
+            *item = match item.strip_prefix(old_p) {
+                Ok(rel) if !rel.as_os_str().is_empty() => new_p.join(rel),
+                _ => new_p.to_path_buf(),
+            };
+            changed = true;
+        }
+    }
+    changed
 }
 
 #[cfg(test)]
@@ -564,5 +576,43 @@ mod tests {
             AppSettings::from_json_str(&raw_rgb).unwrap().accent,
             AccentPreset::Rgb
         );
+    }
+
+    #[test]
+    fn shelf_items_and_open_state_persist_sanitize_and_relocate() {
+        let mut s = AppSettings {
+            shelf_open: true,
+            shelf_items: vec![
+                PathBuf::from(""),
+                PathBuf::from("/tmp/shelf_a"),
+                PathBuf::from("/tmp/shelf_a"),
+                PathBuf::from("/tmp/shelf_dir/item.txt"),
+            ],
+            ..Default::default()
+        };
+        let raw = serde_json::to_string(&s).unwrap();
+        let mut loaded = AppSettings::from_json_str(&raw).unwrap();
+        assert!(loaded.shelf_open);
+        assert_eq!(
+            loaded.shelf_items,
+            vec![
+                PathBuf::from("/tmp/shelf_a"),
+                PathBuf::from("/tmp/shelf_dir/item.txt"),
+            ]
+        );
+        assert!(loaded.relocate_paths(&[(
+            PathBuf::from("/tmp/shelf_dir"),
+            PathBuf::from("/tmp/shelf_dir_renamed"),
+        )]));
+        assert_eq!(
+            loaded.shelf_items[1],
+            PathBuf::from("/tmp/shelf_dir_renamed/item.txt")
+        );
+
+        s.shelf_items = (0..600)
+            .map(|i| PathBuf::from(format!("/tmp/sh_{i}")))
+            .collect();
+        s.sanitize();
+        assert_eq!(s.shelf_items.len(), 500);
     }
 }

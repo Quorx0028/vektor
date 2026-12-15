@@ -335,3 +335,5 @@ shelf-pack-zip = Naar .zip
 shelf-add-selected = + Selectie
 shelf-clear = Wissen
 notice-shelf-added = Toegevoegd aan plank: { $count }
+notice-location-unavailable = Schijf of map is niet meer beschikbaar
+error-folder-open-title = Kan map niet openen

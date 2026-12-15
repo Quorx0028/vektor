@@ -339,3 +339,5 @@ shelf-pack-zip = U .zip
 shelf-add-selected = + Izabrano
 shelf-clear = Očisti
 notice-shelf-added = Dodato na policu: { $count }
+notice-location-unavailable = Disk ili fascikla više nisu dostupni
+error-folder-open-title = Nije moguće otvoriti fasciklu

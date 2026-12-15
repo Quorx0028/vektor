@@ -331,3 +331,5 @@ shelf-pack-zip = .zip 압축
 shelf-add-selected = + 선택 항목
 shelf-clear = 비우기
 notice-shelf-added = 보관함에 추가됨: { $count }
+notice-location-unavailable = 드라이브 또는 폴더를 더 이상 사용할 수 없습니다
+error-folder-open-title = 폴더를 열 수 없습니다

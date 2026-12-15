@@ -339,3 +339,5 @@ shelf-pack-zip = Do .zip
 shelf-add-selected = + Vybrané
 shelf-clear = Vyčistit
 notice-shelf-added = Přidáno na poličku: { $count }
+notice-location-unavailable = Disk nebo složka již není k dispozici
+error-folder-open-title = Složku nelze otevřít

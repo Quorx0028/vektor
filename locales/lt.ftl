@@ -339,3 +339,5 @@ shelf-pack-zip = Į .zip
 shelf-add-selected = + Pažymėti
 shelf-clear = Išvalyti
 notice-shelf-added = Pridėta į lentyną: { $count }
+notice-location-unavailable = Diskas arba aplankas nebėra pasiekiamas
+error-folder-open-title = Nepavyko atidaryti aplanko

@@ -339,3 +339,5 @@ shelf-pack-zip = Uz .zip
 shelf-add-selected = + Atlasītie
 shelf-clear = Notīrīt
 notice-shelf-added = Pievienots plauktam: { $count }
+notice-location-unavailable = Disks vai mape vairs nav pieejama
+error-folder-open-title = Nevar atvērt mapi

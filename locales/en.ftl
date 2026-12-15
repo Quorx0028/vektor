@@ -366,3 +366,5 @@ shelf-pack-zip = Pack .zip
 shelf-add-selected = + Selected
 shelf-clear = Clear
 notice-shelf-added = Added to Drop Shelf: { $count }
+notice-location-unavailable = Drive or folder is no longer available
+error-folder-open-title = Cannot open folder

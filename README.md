@@ -1,81 +1,116 @@
+<div align="center">
+
+<img src="VektorLogo.png" alt="Vektor Logo" width="96" height="96" />
+
 # Vektor
 
-**A fast, clean desktop file manager for macOS, Windows, and Linux.**
+**A fast, quiet, cross-platform desktop file manager with pure Assembly SIMD search.**
 
-[Русский](#русский) | [English](#english)
+[![Release](https://img.shields.io/github/v/release/Quorx0028/vektor?style=flat-square&color=3b82f6)](https://github.com/Quorx0028/vektor/releases)
+[![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-64748b?style=flat-square)](https://github.com/Quorx0028/vektor/releases)
+[![Rust](https://img.shields.io/badge/Rust-2024%20Edition-ea580c?style=flat-square)](https://www.rust-lang.org/)
+[![Tests](https://img.shields.io/badge/tests-269%20passing-16a34a?style=flat-square)](#%D1%81%D0%B1%D0%BE%D1%80%D0%BA%D0%B0-%D0%B8%D0%B7-%D0%B8%D1%81%D1%85%D0%BE%D0%B4%D0%BD%D0%B8%D0%BA%D0%BE%D0%B2)
+[![Languages](https://img.shields.io/badge/i18n-25%20languages-8b5cf6?style=flat-square)](#%D0%BA%D0%B0%D1%81%D1%82%D0%BE%D0%BC%D0%B8%D0%B7%D0%B0%D1%86%D0%B8%D1%8F-%D0%B8-%D0%BA%D0%BE%D0%BC%D1%84%D0%BE%D1%80%D1%82)
+[![License: MIT](https://img.shields.io/badge/license-MIT-22c55e?style=flat-square)](LICENSE)
+
+[Русский](#%D1%80%D1%83%D1%81%D1%81%D0%BA%D0%B8%D0%B9) · [English](#english)
+
+</div>
 
 ---
 
 ## Русский
 
-### Зачем я начал делать Vektor
+- [Зачем создан Vektor](#%D0%B7%D0%B0%D1%87%D0%B5%D0%BC-%D1%81%D0%BE%D0%B7%D0%B4%D0%B0%D0%BD-vektor)
+- [Ключевые возможности](#%D0%BA%D0%BB%D1%8E%D1%87%D0%B5%D0%B2%D1%8B%D0%B5-%D0%B2%D0%BE%D0%B7%D0%BC%D0%BE%D0%B6%D0%BD%D0%BE%D1%81%D1%82%D0%B8)
+- [Кастомизация и комфорт](#%D0%BA%D0%B0%D1%81%D1%82%D0%BE%D0%BC%D0%B8%D0%B7%D0%B0%D1%86%D0%B8%D1%8F-%D0%B8-%D0%BA%D0%BE%D0%BC%D1%84%D0%BE%D1%80%D1%82)
+- [Фильтры поиска](#%D1%84%D0%B8%D0%BB%D1%8C%D1%82%D1%80%D1%8B-%D0%BF%D0%BE%D0%B8%D1%81%D0%BA%D0%B0)
+- [Горячие клавиши](#%D0%B3%D0%BE%D1%80%D1%8F%D1%87%D0%B8%D0%B5-%D0%BA%D0%BB%D0%B0%D0%B2%D0%B8%D1%88%D0%B8)
+- [Архитектура и безопасность](#%D0%B0%D1%80%D1%85%D0%B8%D1%82%D0%B5%D0%BA%D1%82%D1%83%D1%80%D0%B0-%D0%B8-%D0%B1%D0%B5%D0%B7%D0%BE%D0%BF%D0%B0%D1%81%D0%BD%D0%BE%D1%81%D1%82%D1%8C)
+- [Установка и обновления](#%D1%83%D1%81%D1%82%D0%B0%D0%BD%D0%BE%D0%B2%D0%BA%D0%B0-%D0%B8-%D0%BE%D0%B1%D0%BD%D0%BE%D0%B2%D0%BB%D0%B5%D0%BD%D0%B8%D1%8F)
+- [Сборка из исходников](#%D1%81%D0%B1%D0%BE%D1%80%D0%BA%D0%B0-%D0%B8%D0%B7-%D0%B8%D1%81%D1%85%D0%BE%D0%B4%D0%BD%D0%B8%D0%BA%D0%BE%D0%B2)
 
-Я начал делать Vektor из-за повседневного раздражения от стандартных файловых менеджеров — Finder на macOS, Проводника в Windows и проводников на Linux. В них постоянно не хватает простых вещей в одном месте: поиск по всему диску думает минутами, архивы нельзя просматривать как обычные папки, две директории рядом открываются неудобно, а чтобы быстро посмотреть PDF, таблицу или видео, приходится ждать запуска отдельных программ.
+### Зачем создан Vektor
 
-**Цель проекта** — простой, быстрый и спокойный файловый менеджер на каждый день без рекламы, телеметрии и лишнего визуального шума.
+Стандартные файловые менеджеры на macOS, Windows и Linux часто либо медленно ищут по диску, либо перегружены лишними экранами, либо не умеют базовых вещей без сторонних утилит: открыть архив как папку, быстро пролистать PDF или Excel, удобно сравнить две директории рядом, собрать файлы из пяти папок и отправить одной пачкой.
 
-### Как это работает (простыми словами)
+**Цель проекта** — быстрый, спокойный и предсказуемый файловый менеджер на каждый день: без рекламы, телеметрии, облачных навязываний и тормозов.
 
-- **Мгновенный поиск по всему компьютеру.** Vektor один раз быстро сканирует ваши диски, запоминает список файлов и дальше автоматически следит за изменениями на диске. Запрос находит нужный файл среди сотен тысяч объектов буквально за доли секунды.
-- **Простой и понятный интерфейс.** Вкладки, две панели рядом (`Ctrl/Cmd + \`), избранные папки на главном экране, светлая/темная тема, выбор своего акцентного цвета и 25 языков интерфейса (включая русский, европейские и азиатские языки). Кликните один раз по строке пути сверху — весь путь сразу выделится для копирования.
-- **Боковая полка для перетаскивания (Drop Shelf).** Удобно, когда нужно собрать файлы из нескольких разных папок: полка открывается кнопкой на панели или сама выезжает с правого края при перетаскивании. Накидайте туда нужных файлов, а потом перетащите всей пачкой в целевую папку, вставьте в один клик или сразу упакуйте в `.zip`.
-- **Цветные папки.** Выделите одну или несколько папок и через контекстное меню задайте любой цвет из готовых пресетов или свой через палитру. Цвет виден в списке, плитках, поиске и избранном и сохраняется при переносе или переименовании.
-- **Миниатюры для фото и видео.** При желании можно включить в «Настройках» (по умолчанию выключены) — Vektor будет в фоне показывать превью картинок и видеороликов в списке, плитках и результатах поиска.
-- **Быстрый просмотр по `Пробелу`.** Можно сразу заглянуть внутрь файла, не открывая сторонние программы:
-  - PDF — с переключением страниц «как книга», сплошной лентой или чистым текстом с зумом;
-  - Документы и таблицы — Word, PowerPoint, RTF, Excel, ODS и CSV/TSV;
-  - Картинки, код, текстовые логи;
-  - Аудио и видео — всегда открываются на паузе, с перемоткой и громкостью.
-- **Архивы как обычные папки.** `.zip`, `.tar`, `.tar.gz` / `.tgz` открываются прямо внутри окна: можно смотреть содержимое, вытащить один файл или распаковать всё, а также сжать выбранные файлы в `.zip`.
-- **Нормальная работа с файлами и системой.** Копирование, перенос, дублирование и удаление работают в фоне с индикатором прогресса и кнопкой отмены. Буфер обмена (`Ctrl/Cmd + C` / `V`) и перетаскивание мышкой работают напрямую с Finder, Проводником Windows, браузерами и мессенджерами.
-- **Пакетное переименование и размер папок.** Можно переименовать сразу группу файлов (замена текста, нумерация `{name}_{n}`, смена регистра) и отменить ошибочное переименование по `Ctrl/Cmd + Z`. Кнопка «Размеры папок» в фоне посчитает, сколько места занимает каждая подпапка.
+### Ключевые возможности
 
-### Удобные фильтры поиска
+- **Мгновенный поиск с Assembly SIMD.** Vektor строит компактный бинарный индекс (`VKTRIDX2`), хранит имена в единой арене и обновляет дерево в фоне через FS watcher. Регистронезависимый поиск использует SIMD-ядра на AArch64 NEON и x86_64 SSE2 (`find_ascii_ci`), находя совпадения среди сотен тысяч файлов за миллисекунды.
+- **Две панели, вкладки и умная навигация.** Сплит-режим (`Ctrl/Cmd + \`), вкладки, история переходов `Назад`/`Вперёд` (включая боковые кнопки мыши), избранные папки и живой список дисков в сайдбаре. При извлечении флешки, внешнего диска или `.dmg` Vektor не оставляет «мёртвый» экран с ошибкой, а аккуратно возвращает на Главную (или в ближайшую доступную папку).
+- **Постоянная боковая полка (Drop Shelf).** Выезжает при перетаскивании к правому краю или открывается с панели. Туда можно сбрасывать файлы из разных папок, перетаскивать пачкой в другие приложения, копировать/перемещать в текущую директорию или сразу паковать в `.zip`. **Содержимое полки сохраняется на диске** и переживает перезапуск программы и перезагрузку ОС.
+- **Цветные папки.** Назначайте палитры или произвольный цвет выбранным папкам через контекстное меню — цвет отображается в списке, плитках, поиске и избранном и сохраняется при перемещении и переименовании.
+- **Быстрый просмотр по `Пробелу`:**
+  - **PDF:** режим книги (постранично), непрерывная лента или извлечённый текст с поиском и масштабом;
+  - **Документы и таблицы:** `.docx`, `.odt`, `.pptx`, `.odp`, `.rtf`, `.xlsx`, `.ods`, `.csv`, `.tsv`;
+  - **Код, логи и бинарники:** подсветка синтаксиса (Rust, Python, JS/TS, C/C++/Go/Java, JSON, TOML, YAML, Shell, HTML/XML, CSS, SQL, Markdown) и hex-дамп;
+  - **Аудио и видео:** всегда открываются на паузе, с перемоткой и громкостью;
+  - **Изображения:** встроенный просмотр с масштабированием и опциональными миниатюрами в списке/плитках.
+- **Архивы как обычные папки.** Просмотр `.zip`, `.tar`, `.tar.gz`/`.tgz` прямо внутри вкладки, точечное или полное извлечение, а также создание `.zip` с поддержкой Zip64.
+- **Пакетные операции и расчёт размеров.** Многофайловое переименование (`{name}`, `{n}`, замена, регистр) с двухфазным откатом циклических замен по `Ctrl/Cmd + Z`, фоновый подсчёт размеров подпапок, нативный Drag-and-Drop и буфер обмена с ОС.
 
-Обычный ввод ищет по имени файла или папки, но при желании можно уточнить запрос:
-- `^report` — имя начинается строго со слова `report`
-- `*.pdf` или `ext:jpg,png` — только нужные расширения
-- `size:>50mb` — файлы больше 50 МБ
-- `date:today` или `date:7d` — измененные сегодня или за последние 7 дней
-- `in:"TODO"` (или режим «Внутри файлов») — поиск текста внутри файлов
+### Кастомизация и комфорт
 
-### Как скачать и поставить
+- **Темы и акценты:** светлая/тёмная тема, предустановленные цвета, HSV/Hex-палитра, плавный **двухцветный градиент** или анимированный **RGB-режим** с автоматической контрастностью текста.
+- **Тонкая настройка сетки и иконок:** плотность строк (`Компактно` / `Обычно` / `Просторно`), компактная верхняя панель, размер иконок в плитках (`24–72 px`), длина отображаемых имён (`12–64` символов) и чёткие системные иконки типов файлов (`128 px` кэш с мипмапами).
+- **25 языков интерфейса:** полноценные переводы на Fluent (`.ftl`) с корректными правилами множественных чисел CLDR и автоматическим подбором системных CJK/Unicode шрифтов.
 
-Готовые сборки лежат в [GitHub Releases](https://github.com/Quorx0028/vektor/releases):
-- **macOS (Apple Silicon):** скачайте `.dmg`, откройте и перетащите `Vektor.app` в `Applications`.
-- **Windows (x86_64):** скачайте установщик `*-setup.exe` (или портативный `.zip`).
-- **Linux (x86_64):** скачайте `.tar.gz`, распакуйте и запустите `./install_default.sh`.
+### Фильтры поиска
 
-После установки Vektor умеет сам тихо проверять обновления в фоне и предлагать обновить версию одной кнопкой (поведение настраивается в «Настройках»).
+| Запрос | Что делает |
+|---|---|
+| `report` | Поиск по подстроке в имени (ранжирование: точное совпадение -> префикс -> вхождение) |
+| `^report` | Имя строго начинается с `report` |
+| `*.pdf` или `ext:jpg,png` | Фильтр по шаблону или списку расширений |
+| `size:>50mb` / `size:<10kb` | Фильтр по размеру файла (`b`, `kb`, `mb`, `gb`, `tb`) |
+| `date:today` / `date:7d` / `date:24h` | Файлы, изменённые за указанный период (или `YYYY-MM-DD`) |
+| `in:"TODO"` | Поиск текста внутри файлов с предпросмотром строки |
 
-### Основные клавиши
+### Горячие клавиши
 
-| Клавиши | Зачем нужно |
+| Клавиши | Действие |
 |---|---|
 | `Пробел` | Открыть / закрыть быстрый просмотр |
-| `Ctrl/Cmd + \` | Включить две панели рядом |
+| `Ctrl/Cmd + \` | Включить / выключить две панели рядом |
 | `Ctrl/Cmd + T` / `W` | Новая вкладка / закрыть вкладку |
-| `Ctrl/Cmd + F` | Перейти в поиск |
+| `Ctrl/Cmd + F` | Фокус в строку поиска |
 | `Ctrl/Cmd + L` | Выделить или ввести путь вручную |
 | `Ctrl/Cmd + C` / `X` / `V` | Копировать / вырезать / вставить |
-| `F2` | Переименовать (один файл или сразу группу) |
+| `F2` | Переименовать (один файл или пакетно) |
 | `Ctrl/Cmd + Z` | Отменить последнее переименование |
-| `Ctrl/Cmd + Shift + N` | Новая папка |
+| `Ctrl/Cmd + Shift + N` | Создать новую папку |
 | `Delete` / `Shift + Delete` | В корзину / удалить навсегда |
-| `Ctrl/Cmd + H` или `Ctrl/Cmd + .` | Показать или скрыть скрытые файлы |
+| `Ctrl/Cmd + H` или `Ctrl/Cmd + .` | Показать / скрыть скрытые файлы |
 
-### Сборка из исходников (если хочется собрать самому)
+### Архитектура и безопасность
 
-Потребуется [Rust](https://rustup.rs/):
+- **Zero-blocking I/O:** чтение файлов для поиска по содержимому, превью и копирования выполняется с `O_NONBLOCK` (+ `O_NOFOLLOW` там, где не нужны симлинки) и проверкой типа по дескриптору (`fstat`), чтобы named pipes (FIFO) или спецфайлы устройств не вешали поток.
+- **Изолированные временные каталоги:** превью QuickLook/FFmpeg/pdftoppm работают во внутренних каталогах `0o700` без уязвимых гонок в общем `/tmp`.
+- **Защита архивов и обновлений:** строгая санитизация путей против Zip Slip и `..`-обходов, отбрасывание симлинков при распаковке и архивации, защита от TAR-бомб и ZIP-бомб (проверка реального числа байт и CRC32), проверка переполнения свободного места диска перед записью, а также проверка домена/HTTPS/SHA-256 перед установкой обновлений.
+- **Опциональный dev-канал:** стабильные релизы (`latest`) отделены от `-dev` сборок — подписка на экспериментальные dev-версии выключена по умолчанию и включается в «Настройках -> Обновления».
+
+### Установка и обновления
+
+Скачайте готовую сборку со страницы [GitHub Releases](https://github.com/Quorx0028/vektor/releases):
+- **macOS (Apple Silicon):** `.dmg` — откройте образ и перетащите `Vektor.app` в `Applications`.
+- **Windows (`x86_64`):** установщик `*-setup.exe` или портативный `.zip`.
+- **Linux (`x86_64`):** архив `.tar.gz` — распакуйте и запустите `./install_default.sh`.
+
+### Сборка из исходников
+
+Требуется [Rust](https://rustup.rs/):
 
 ```bash
 git clone https://github.com/Quorx0028/vektor.git
 cd vektor
+cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build --release
 ```
 
-Для сборки на Linux (Ubuntu/Debian) дополнительно нужны системные заголовки:
+Для Linux (Debian/Ubuntu) предварительно установите dev-пакеты XCB/GTK:
 
 ```bash
 sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libgtk-3-dev libfontconfig1-dev
@@ -85,47 +120,55 @@ sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev 
 
 ## English
 
-### Why I Started Vektor
+- [Why Vektor](#why-vektor)
+- [Key Features](#key-features)
+- [Customization & Ergonomics](#customization--ergonomics)
+- [Search Query Filters](#search-query-filters)
+- [Keyboard Shortcuts](#keyboard-shortcuts)
+- [Architecture & Security](#architecture--security)
+- [Project Layout](#project-layout)
+- [Download & Install](#download--install)
+- [Build from Source](#build-from-source)
 
-I started building Vektor out of everyday frustration with default OS file managers (macOS Finder, Windows File Explorer, and Linux file managers). Simple things felt unnecessarily slow or scattered: disk-wide search took forever, opening archives meant extracting everything first, working across two folders side by side was clunky, and previewing a PDF, spreadsheet, or video launched heavy external apps.
+### Why Vektor
 
-**The goal** is a fast, quiet, everyday file manager that gets out of your way — with no clutter, no bloat, and no telemetry.
+Default OS file managers (macOS Finder, Windows File Explorer, Linux file managers) often struggle with everyday speed and workflow friction: disk-wide search lags, archives cannot be browsed in place, side-by-side folder work feels bolted on, and quick document/media inspection forces heavy external apps to launch.
 
-### What It Does
+**Vektor** is built to be fast, quiet, and dependable — zero ads, zero telemetry, zero cloud upsells.
 
-- **Instant search across your drives.** Vektor scans your disks once, remembers the index, and keeps it updated automatically in the background as files change. Finding a file among hundreds of thousands takes a fraction of a second.
-- **Clean workspace.** Tabs, side-by-side Split View (`Ctrl/Cmd + \`), pinned favorite folders on the Home screen, Light/Dark themes, customizable accent colors, and 25 interface languages. One click on the address bar selects the whole path so copying it takes a single `Ctrl/Cmd + C`.
-- **Side Drop Shelf.** No more juggling windows to gather files from four folders into a fifth: open the Drop Shelf from the toolbar or drag files to the right edge of the window to pop it out, collect items from anywhere, and then drag the whole batch into a destination or pack it straight into a `.zip`.
-- **Colored folders.** Right-click any folder (or selection of folders) to assign a preset color or pick a custom RGB color. Folder colors carry over cleanly across moves and renames and appear across list view, tiles, search, and favorites.
-- **Photo & video thumbnails (opt-in).** Disabled by default; enable in Settings to asynchronously render photo and video thumbnails across tiles, list view, and search.
-- **Quick Preview (`Space`).** Inspect files right inside Vektor without waiting for heavy apps:
-  - **PDF:** read page-by-page like a book, scroll continuously, or switch to extracted text with zoom;
-  - **Documents & spreadsheets:** Word, PowerPoint, RTF, Excel, ODS, and CSV/TSV tables;
-  - **Images, code, and logs;**
-  - **Audio & video:** always opens paused with seek and volume controls.
-- **Archives work like folders.** Open `.zip`, `.tar`, and `.tar.gz`/`.tgz` directly in the file list, extract a single file or the whole archive, or compress selected items to ZIP.
-- **Smooth everyday file operations.** Copy, move, duplicate, trash, and permanent delete run in the background with progress bars and safe cancellation. Copy/paste (`Ctrl/Cmd + C` / `V`) and drag-and-drop work natively with Finder, Windows Explorer, browsers, and chat apps.
-- **Batch rename & folder sizes.** Rename multiple files at once using text replacement, templates like `{name}_{n}`, or case rules, and undo mistakes with `Ctrl/Cmd + Z`. Calculate subfolder disk usage in the background right from the toolbar.
+### Key Features
 
-### Helpful Search Filters
+- **Instant Assembly SIMD Search.** Vektor builds a compact binary index (`VKTRIDX2`) with an arena string table and keeps it synchronized in the background via a filesystem watcher. Case-insensitive matching runs on AArch64 NEON and x86_64 SSE2 assembly kernels (`find_ascii_ci`), searching hundreds of thousands of entries in milliseconds.
+- **Tabs, Split View, & Resilient Navigation.** Side-by-side Split View (`Ctrl/Cmd + \`), multi-tab browsing, history navigation (`Back`/`Forward` + mouse side buttons), pinned Favorites, and live Drive monitoring. When a USB flash drive, external disk, or `.dmg` is ejected while open (including inside an archive or background tab), Vektor refreshes drives and smoothly falls back to Home or the nearest available parent instead of leaving an OS error screen.
+- **Persistent Drop Shelf.** Pop it out from the toolbar or drag files to the right window edge to collect items across folders, drag them out as a single batch into external apps, copy/move to the active folder, or pack straight into `.zip`. **Shelf contents and open state persist across app restarts and OS reboots.**
+- **Colored Folders.** Tag single or multiple folders with preset or custom colors from the context menu; colors carry across moves/renames and render in list view, tiles, search hits, and Favorites.
+- **Built-in Quick Preview (`Space`):**
+  - **PDF:** Book (page-by-page), continuous Scroll, or extracted Text modes with search and zoom;
+  - **Documents & Spreadsheets:** `.docx`, `.odt`, `.pptx`, `.odp`, `.rtf`, `.xlsx`, `.ods`, `.csv`, `.tsv`;
+  - **Code, Logs & Hex:** Syntax highlighting (Rust, Python, JS/TS, C/C++/Go/Java, JSON, TOML, YAML, Shell, HTML/XML, CSS, SQL, Markdown) and hex dump inspection;
+  - **Audio & Video:** Always opens paused with scrub bar and volume controls;
+  - **Images:** Built-in preview with optional opt-in thumbnails across list, tiles, and search.
+- **Browse Archives Like Folders.** Navigate `.zip`, `.tar`, and `.tar.gz`/`.tgz` directly inside any pane, extract single entries or full archives, and create Zip64-capable `.zip` archives.
+- **Batch Rename & Folder Sizes.** Multi-file renaming (`{name}`, `{n}`, find/replace, case transforms) with two-phase cyclic swap support and `Ctrl/Cmd + Z` undo, plus background subfolder size calculation.
 
-Type any part of a name to search, or combine quick filters:
-- `^report` — name starts strictly with `report`
-- `*.pdf` or `ext:jpg,png` — match specific extensions
-- `size:>50mb` — files larger than 50 MB
-- `date:today` or `date:7d` — modified today or within 7 days
-- `in:"TODO"` (or toggle **Content** mode) — search text inside files
+### Customization & Ergonomics
 
-### Download & Install
+- **Themes & Accents:** Light/Dark themes, curated presets, HSV/Hex picker, static **two-color Gradient**, or smooth **RGB** accent mode with automatic foreground contrast clamping.
+- **Granular Layout Controls:** Row density (`Compact` / `Normal` / `Comfortable`), compact toolbar toggle, configurable tile icon size (`24–72 px`), display name truncation (`12–64 chars`), and crisp native OS file-type icons (`128 px` mipmapped cache).
+- **25 Languages:** Full Fluent (`.ftl`) localization with CLDR plural rules and automatic CJK/Unicode system font fallback.
 
-Grab prebuilt packages from [GitHub Releases](https://github.com/Quorx0028/vektor/releases):
-- **macOS (Apple Silicon):** download the `.dmg` and drag `Vektor.app` into `Applications`.
-- **Windows (x86_64):** run `*-setup.exe` (or extract the portable `.zip`).
-- **Linux (x86_64):** extract the `.tar.gz` and run `./install_default.sh`.
+### Search Query Filters
 
-Vektor checks GitHub Releases for updates automatically (configurable in Settings) and verifies downloaded packages before installing.
+| Query | Meaning |
+|---|---|
+| `report` | Substring match ranked by exact -> prefix -> contains |
+| `^report` | Filename starts strictly with `report` |
+| `*.pdf` or `ext:jpg,png` | Glob pattern or extension list |
+| `size:>50mb` / `size:<10kb` | File size filter (`b`, `kb`, `mb`, `gb`, `tb`) |
+| `date:today` / `date:7d` / `date:24h` | Modified within timeframe (or `YYYY-MM-DD`) |
+| `in:"TODO"` | Full-text content search with matching line snippet |
 
-### Handy Shortcuts
+### Keyboard Shortcuts
 
 | Shortcut | Action |
 |---|---|
@@ -141,6 +184,45 @@ Vektor checks GitHub Releases for updates automatically (configurable in Setting
 | `Delete` / `Shift + Delete` | Move to Trash / Delete permanently |
 | `Ctrl/Cmd + H` or `Ctrl/Cmd + .` | Show / hide hidden files |
 
+### Architecture & Security
+
+- **Non-blocking Regular File I/O:** Content search, previews, and recursive copies open files via `O_RDONLY | O_NONBLOCK` (+ `O_NOFOLLOW` where symlinks are disallowed) with `fstat` regular-file verification, preventing hangs on FIFOs/device nodes.
+- **Private Temp Isolation:** Thumbnail and PDF/QuickLook helpers use private `0o700` subdirectories under `app_data_dir()/tmp` rather than shared `/tmp`.
+- **Archive & Updater Hardening:** Path traversal (`Zip Slip`) sanitization, symlink skipping on archive extraction/compression, TAR/ZIP size-bomb guards and CRC32 checks, disk-space preflight checks, and strict HTTPS origin + SHA-256 verification for self-updates.
+- **Stable vs. Dev Channel:** Stable releases (`latest`) are separated from `-dev` builds; opting into dev pre-releases is off by default under **Settings -> Updates**.
+
+### Project Layout
+
+```text
+src/
+├── asm/          # AArch64 NEON & x86_64 SSE2 kernels (find_ascii_ci, has_non_ascii, has_nul, BGRA->RGBA)
+├── ui/           # App shell (app.rs), vector icons (icons.rs), theme & gradient engine (theme.rs)
+├── archive.rs    # ZIP / Zip64 / TAR / TAR.GZ browsing, extraction, compression
+├── dnd.rs        # Native macOS / Windows COM / Linux drag-and-drop & clipboard integration
+├── docs.rs       # DOCX, ODT, PPTX, ODP, RTF, XLSX, ODS, CSV/TSV & PDF text extraction
+├── drives.rs     # Cross-platform volume discovery, byte formatting, disk space checks
+├── fs_ops.rs     # Directory reading, batch rename/undo, copy/move/trash, safe file opening
+├── i18n.rs       # Fluent (.ftl) parser, CLDR plural rules, 25 locales
+├── indexer.rs    # Parallel filesystem scanner, VKTRIDX2 binary cache, FS watcher
+├── jobs.rs       # Background copy/move/delete/compress/extract & folder size workers
+├── media.rs      # Native AVFoundation / Win32 MCI / Linux mpv audio & video playback
+├── os_icons.rs   # Native OS file-type icon fetcher with bounded GPU texture cache
+├── pdf.rs        # Multi-threaded PDF page renderer (CoreGraphics / pdftoppm)
+├── preview.rs    # Quick Preview orchestration & bounded RGBA texture decoding
+├── search.rs     # Query DSL parser, incremental candidate narrowing, content search
+├── settings.rs   # JSON settings, Drop Shelf persistence, folder colors, channel preferences
+├── syntax.rs     # Tokenizer, Markdown renderer, hex dump formatter
+├── thumbs.rs     # Opt-in async photo/video thumbnail worker with LRU eviction
+└── updater.rs    # GitHub Releases updater with HTTPS validation & SHA-256 verification
+```
+
+### Download & Install
+
+Grab prebuilt binaries from [GitHub Releases](https://github.com/Quorx0028/vektor/releases):
+- **macOS (Apple Silicon):** download `.dmg` and drag `Vektor.app` into `Applications`.
+- **Windows (`x86_64`):** run `*-setup.exe` or extract the portable `.zip`.
+- **Linux (`x86_64`):** extract `.tar.gz` and run `./install_default.sh`.
+
 ### Build from Source
 
 Requires [Rust](https://rustup.rs/):
@@ -148,11 +230,12 @@ Requires [Rust](https://rustup.rs/):
 ```bash
 git clone https://github.com/Quorx0028/vektor.git
 cd vektor
+cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build --release
 ```
 
-On Debian/Ubuntu Linux, install the windowing/GTK dev libraries first:
+On Debian/Ubuntu Linux, install the required XCB/GTK headers first:
 
 ```bash
 sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libgtk-3-dev libfontconfig1-dev

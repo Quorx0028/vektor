@@ -331,3 +331,5 @@ shelf-pack-zip = .zip 圧縮
 shelf-add-selected = + 選択項目
 shelf-clear = 空にする
 notice-shelf-added = シェルフに追加しました: { $count }
+notice-location-unavailable = ドライブまたはフォルダーは利用できなくなりました
+error-folder-open-title = フォルダーを開けません

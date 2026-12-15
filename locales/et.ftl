@@ -335,3 +335,5 @@ shelf-pack-zip = Paki .zip
 shelf-add-selected = + Valitud
 shelf-clear = Tühjenda
 notice-shelf-added = Lisatud riiulile: { $count }
+notice-location-unavailable = Ketas või kaust pole enam saadaval
+error-folder-open-title = Kausta ei saa avada

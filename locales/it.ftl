@@ -335,3 +335,5 @@ shelf-pack-zip = In .zip
 shelf-add-selected = + Selezionati
 shelf-clear = Svuota
 notice-shelf-added = Aggiunto al ripiano: { $count }
+notice-location-unavailable = L'unità o la cartella non è più disponibile
+error-folder-open-title = Impossibile aprire la cartella

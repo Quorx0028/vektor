@@ -331,3 +331,5 @@ shelf-pack-zip = 打包 .zip
 shelf-add-selected = + 当前选中
 shelf-clear = 清空
 notice-shelf-added = 已添加到暂存架: { $count }
+notice-location-unavailable = 驱动器或文件夹已不可用
+error-folder-open-title = 无法打开文件夹

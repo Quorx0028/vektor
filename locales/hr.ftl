@@ -339,3 +339,5 @@ shelf-pack-zip = U .zip
 shelf-add-selected = + Odabrano
 shelf-clear = Očisti
 notice-shelf-added = Dodano na policu: { $count }
+notice-location-unavailable = Pogon ili mapa više nisu dostupni
+error-folder-open-title = Nije moguće otvoriti mapu

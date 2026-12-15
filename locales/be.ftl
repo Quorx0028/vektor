@@ -339,3 +339,5 @@ shelf-pack-zip = У .zip
 shelf-add-selected = + Выбраныя
 shelf-clear = Ачысціць
 notice-shelf-added = Дададзена на паліцу: { $count }
+notice-location-unavailable = Дыск ці папка больш недаступныя
+error-folder-open-title = Не атрымалася адкрыць папку

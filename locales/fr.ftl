@@ -335,3 +335,5 @@ shelf-pack-zip = En .zip
 shelf-add-selected = + Sélection
 shelf-clear = Vider
 notice-shelf-added = Ajouté à la zone de dépôt : { $count }
+notice-location-unavailable = Le lecteur ou le dossier n'est plus disponible
+error-folder-open-title = Impossible d'ouvrir le dossier

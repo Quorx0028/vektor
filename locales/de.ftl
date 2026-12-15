@@ -335,3 +335,5 @@ shelf-pack-zip = In .zip
 shelf-add-selected = + Auswahl
 shelf-clear = Leeren
 notice-shelf-added = Zur Ablage hinzugefügt: { $count }
+notice-location-unavailable = Laufwerk oder Ordner ist nicht mehr verfügbar
+error-folder-open-title = Ordner kann nicht geöffnet werden

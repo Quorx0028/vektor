@@ -331,3 +331,5 @@ shelf-pack-zip = .zip yap
 shelf-add-selected = + Seçililer
 shelf-clear = Temizle
 notice-shelf-added = Rafa eklendi: { $count }
+notice-location-unavailable = Sürücü veya klasör artık kullanılamıyor
+error-folder-open-title = Klasör açılamıyor

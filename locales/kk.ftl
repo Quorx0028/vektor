@@ -335,3 +335,5 @@ shelf-pack-zip = .zip буу
 shelf-add-selected = + Таңдалғандар
 shelf-clear = Тазарту
 notice-shelf-added = Сөреге қосылды: { $count }
+notice-location-unavailable = Диск немесе қалта енді қолжетімді емес
+error-folder-open-title = Қалтаны ашу мүмкін емес

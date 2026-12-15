@@ -232,6 +232,25 @@ impl PaneState {
             }
         }
     }
+
+    fn recover_from_unavailable(&mut self, settings: &AppSettings) -> bool {
+        if matches!(self.location, Location::Home) {
+            return false;
+        }
+        let fallback = resolve_unavailable_fallback(&self.location);
+        self.location = fallback.clone();
+        if let Some(slot) = self.history.get_mut(self.history_idx) {
+            *slot = fallback;
+        }
+        self.items.clear();
+        self.selected.clear();
+        self.selection_anchor = None;
+        self.folder_sizes.clear();
+        self.folder_size_max = 0;
+        self.last_dir_error = None;
+        reload_pane_dir(self, settings);
+        true
+    }
 }
 
 type PendingSearchResult = Arc<Mutex<Option<(SearchResponse, Vec<usize>)>>>;
@@ -430,8 +449,6 @@ pub struct VektorApp {
     drop_hover_dir: Option<PathBuf>,
     pane_drop_zones: [Option<(ActivePane, egui::Rect, PathBuf)>; 2],
     pane_hover_rects: [Option<(ActivePane, egui::Rect)>; 2],
-    shelf_open: bool,
-    shelf_items: Vec<PathBuf>,
     shelf_drop_rect: Option<egui::Rect>,
     open_with_cache: Option<(PathBuf, Vec<AppChoice>)>,
     pending_open_with_picker: Option<PathBuf>,
@@ -581,8 +598,6 @@ impl VektorApp {
             drop_hover_dir: None,
             pane_drop_zones: [None, None],
             pane_hover_rects: [None, None],
-            shelf_open: false,
-            shelf_items: Vec::new(),
             shelf_drop_rect: None,
             open_with_cache: None,
             pending_open_with_picker: None,
@@ -822,7 +837,7 @@ impl VektorApp {
     }
 
     fn refresh_active_tab(&mut self) {
-        self.drives = drives::list_drives();
+        self.refresh_drives_and_check_ejected();
         let tab = &mut self.tabs[self.active_tab];
         tab.last_search_key.clear();
         tab.cached_candidates_filter_key.clear();
@@ -830,6 +845,54 @@ impl VektorApp {
         reload_pane_dir(&mut tab.left, &self.settings);
         if let Some(ref mut right) = tab.right {
             reload_pane_dir(right, &self.settings);
+        }
+    }
+
+    fn refresh_drives_and_check_ejected(&mut self) {
+        let new_drives = drives::list_drives();
+        let new_mounts: HashSet<&Path> =
+            new_drives.iter().map(|d| d.mount_point.as_path()).collect();
+        let vanished: Vec<PathBuf> = self
+            .drives
+            .iter()
+            .filter(|d| {
+                d.mount_point != Path::new("/") && !new_mounts.contains(d.mount_point.as_path())
+            })
+            .map(|d| d.mount_point.clone())
+            .collect();
+        self.drives = new_drives;
+        self.last_drive_refresh = Instant::now();
+
+        if vanished.is_empty() {
+            return;
+        }
+        let mut recovered = false;
+        for tab in &mut self.tabs {
+            for pane in std::iter::once(&mut tab.left).chain(tab.right.iter_mut()) {
+                let on_vanished = match &pane.location {
+                    Location::Folder(p) => vanished.iter().any(|m| p.starts_with(m)),
+                    Location::Archive { archive, .. } => {
+                        vanished.iter().any(|m| archive.starts_with(m))
+                    }
+                    Location::Home => false,
+                };
+                if on_vanished && pane.recover_from_unavailable(&self.settings) {
+                    recovered = true;
+                }
+            }
+        }
+        if recovered {
+            self.sync_address_from_active();
+            if self.preview.open
+                && self
+                    .preview
+                    .target_path
+                    .as_ref()
+                    .is_some_and(|p| vanished.iter().any(|m| p.starts_with(m)))
+            {
+                self.preview.clear_content();
+            }
+            self.set_notice(self.tr("notice-location-unavailable"), false);
         }
     }
 
@@ -1060,7 +1123,6 @@ impl VektorApp {
         if pairs.is_empty() {
             return;
         }
-        relocate_shelf_paths(&mut self.shelf_items, pairs);
         if self.settings.relocate_paths(pairs) {
             self.save_settings();
         }
@@ -1197,14 +1259,21 @@ impl VektorApp {
         let mut any_pending = false;
 
         let mut any_changed = false;
+        let mut any_unavailable = false;
         for tab in &mut self.tabs {
-            let (p_left, ch_left) = poll_pane_read(&mut tab.left);
+            let (p_left, ch_left, unavail_left) = poll_pane_read(&mut tab.left);
             any_pending |= p_left;
             any_changed |= ch_left;
+            if unavail_left && tab.left.recover_from_unavailable(&self.settings) {
+                any_unavailable = true;
+            }
             if let Some(ref mut right) = tab.right {
-                let (p_right, ch_right) = poll_pane_read(right);
+                let (p_right, ch_right, unavail_right) = poll_pane_read(right);
                 any_pending |= p_right;
                 any_changed |= ch_right;
+                if unavail_right && right.recover_from_unavailable(&self.settings) {
+                    any_unavailable = true;
+                }
             }
             if let Some(ref ps) = tab.pending_search {
                 if !ps.done.load(Ordering::Acquire) {
@@ -1470,15 +1539,40 @@ impl VektorApp {
                     && tab.left.items.len() <= AUTO_POLL_MAX_ITEMS
                 {
                     silent_reload_pane_dir(&mut tab.left, &self.settings);
-                }
-                if let Some(ref mut right) = tab.right
-                    && matches!(right.location, Location::Folder(_))
-                    && right.items.len() <= AUTO_POLL_MAX_ITEMS
+                } else if matches!(tab.left.location, Location::Archive { .. })
+                    && is_location_unavailable(&tab.left.location)
+                    && tab.left.recover_from_unavailable(&self.settings)
                 {
-                    silent_reload_pane_dir(right, &self.settings);
+                    any_unavailable = true;
+                }
+                if let Some(ref mut right) = tab.right {
+                    if matches!(right.location, Location::Folder(_))
+                        && right.items.len() <= AUTO_POLL_MAX_ITEMS
+                    {
+                        silent_reload_pane_dir(right, &self.settings);
+                    } else if matches!(right.location, Location::Archive { .. })
+                        && is_location_unavailable(&right.location)
+                        && right.recover_from_unavailable(&self.settings)
+                    {
+                        any_unavailable = true;
+                    }
                 }
                 self.last_dir_auto_refresh = Instant::now();
             }
+        }
+        if any_unavailable {
+            self.sync_address_from_active();
+            self.refresh_drives_and_check_ejected();
+            if self.preview.open
+                && self
+                    .preview
+                    .target_path
+                    .as_ref()
+                    .is_some_and(|pt| std::fs::symlink_metadata(pt).is_err())
+            {
+                self.preview.clear_content();
+            }
+            self.set_notice(self.tr("notice-location-unavailable"), false);
         }
 
         if any_pending || self.job_mgr.has_active() {
@@ -1934,6 +2028,7 @@ impl VektorApp {
 
 impl eframe::App for VektorApp {
     fn on_exit(&mut self) {
+        let _ = self.settings.save();
         let _ = std::fs::remove_dir_all(&self.archive_temp_dir);
         if self.settings.auto_update == AutoUpdateMode::Auto {
             let _ = self.updater.apply_ready_update(false);
@@ -1951,6 +2046,7 @@ impl eframe::App for VektorApp {
         let focused_now = ctx.input(|i| i.focused);
         if focused_now && !self.was_window_focused {
             self.refresh_os_clipboard_flag();
+            self.refresh_drives_and_check_ejected();
             self.silent_refresh_active_tab();
             #[cfg(target_os = "macos")]
             {
@@ -1981,9 +2077,8 @@ impl eframe::App for VektorApp {
         }
         let palette = apply_theme(&ctx, self.settings.theme, self.settings.accent);
 
-        if self.last_drive_refresh.elapsed() >= Duration::from_secs(5) {
-            self.drives = drives::list_drives();
-            self.last_drive_refresh = Instant::now();
+        if self.last_drive_refresh.elapsed() >= Duration::from_secs(3) {
+            self.refresh_drives_and_check_ejected();
         }
 
         if let Some((_, _, at)) = &self.status_notice
@@ -2584,21 +2679,22 @@ impl VektorApp {
         for &item in order {
             match item {
                 RightToggle::Shelf => {
-                    let shelf_active = self.shelf_open;
-                    let shelf_lbl = if self.shelf_items.is_empty() {
+                    let shelf_active = self.settings.shelf_open;
+                    let shelf_lbl = if self.settings.shelf_items.is_empty() {
                         String::from(i18n::tr(ui_lang, "action-shelf"))
                     } else {
                         format!(
                             "{} ({})",
                             i18n::tr(ui_lang, "action-shelf"),
-                            self.shelf_items.len()
+                            self.settings.shelf_items.len()
                         )
                     };
                     if toolbar_chip(ui, p, shelf_active, &shelf_lbl, icons::draw_shelf_icon)
                         .on_hover_text(i18n::tr(ui_lang, "action-shelf-tip"))
                         .clicked()
                     {
-                        self.shelf_open = !self.shelf_open;
+                        self.settings.shelf_open = !self.settings.shelf_open;
+                        self.save_settings();
                     }
                 }
                 RightToggle::Preview => {
@@ -4073,13 +4169,16 @@ impl VektorApp {
     }
 
     fn add_paths_to_shelf(&mut self, incoming: &[PathBuf]) {
-        let added = merge_shelf_paths(&mut self.shelf_items, incoming);
+        let was_open = self.settings.shelf_open;
+        let added = merge_shelf_paths(&mut self.settings.shelf_items, incoming);
         if added > 0 {
-            self.shelf_open = true;
+            self.settings.shelf_open = true;
+            self.save_settings();
             let msg = self.tf("notice-shelf-added", &[("count", Arg::Int(added as u64))]);
             self.set_notice(msg, false);
-        } else if !incoming.is_empty() {
-            self.shelf_open = true;
+        } else if !incoming.is_empty() && !was_open {
+            self.settings.shelf_open = true;
+            self.save_settings();
         }
     }
 
@@ -4087,14 +4186,14 @@ impl VektorApp {
         let drag_from_shelf = self.internal_drag.as_ref().is_some_and(|d| d.from_shelf);
         let has_dropped_files = ui.ctx().input(|i| !i.raw.dropped_files.is_empty());
         let dragging_into_shelf = self.is_dragging_files(ui.ctx()) && !drag_from_shelf;
-        if !self.shelf_open && !dragging_into_shelf && !has_dropped_files {
+        if !self.settings.shelf_open && !dragging_into_shelf && !has_dropped_files {
             return;
         }
 
         let ui_lang = self.ui_lang();
         let cursor = ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()));
 
-        if !self.shelf_open {
+        if !self.settings.shelf_open {
             // Keep the peek target floating so dragging files between split panes never shrinks columns.
             let screen_rect = ui.ctx().content_rect();
             let peek_w = 120.0_f32;
@@ -4217,7 +4316,7 @@ impl VektorApp {
                 let mut add_selected = false;
 
                 ui.horizontal(|ui| {
-                    let count = self.shelf_items.len();
+                    let count = self.settings.shelf_items.len();
                     let header = if count == 0 {
                         String::from(i18n::tr(ui_lang, "shelf-title"))
                     } else {
@@ -4245,7 +4344,7 @@ impl VektorApp {
 
                 ui.separator();
 
-                let count = self.shelf_items.len();
+                let count = self.settings.shelf_items.len();
                 if count > 0 {
                     let drag_lbl = i18n::tf(
                         ui_lang,
@@ -4264,7 +4363,7 @@ impl VektorApp {
                             .interact_pointer_pos()
                             .or(cursor)
                             .unwrap_or(drag_chip.rect.center());
-                        start_shelf_drag = Some((self.shelf_items.clone(), pos));
+                        start_shelf_drag = Some((self.settings.shelf_items.clone(), pos));
                     }
 
                     ui.add_space(4.0);
@@ -4318,7 +4417,7 @@ impl VektorApp {
 
                 let mut remove_idx: Option<usize> = None;
                 let mut reveal_item: Option<PathBuf> = None;
-                if self.shelf_items.is_empty() {
+                if self.settings.shelf_items.is_empty() {
                     ui.add_space(8.0);
                     ui.label(
                         RichText::new(i18n::tr(ui_lang, "shelf-empty-hint"))
@@ -4330,8 +4429,8 @@ impl VektorApp {
                         .id_salt("drop_shelf_items")
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 5.0;
-                            for idx in 0..self.shelf_items.len() {
-                                let item_path = self.shelf_items[idx].clone();
+                            for idx in 0..self.settings.shelf_items.len() {
+                                let item_path = self.settings.shelf_items[idx].clone();
                                 let is_dir = item_path.is_dir();
                                 let fname = item_path
                                     .file_name()
@@ -4481,23 +4580,38 @@ impl VektorApp {
                         from_shelf: true,
                     });
                 }
+                let mut shelf_changed = false;
                 if let Some(idx) = remove_idx
-                    && idx < self.shelf_items.len()
+                    && idx < self.settings.shelf_items.len()
                 {
-                    self.shelf_items.remove(idx);
+                    self.settings.shelf_items.remove(idx);
+                    shelf_changed = true;
                 }
                 if let Some(item_path) = reveal_item
                     && let Some(parent) = item_path.parent()
                 {
-                    self.navigate_and_select(parent.to_path_buf(), item_path);
+                    if parent.is_dir() {
+                        self.navigate_and_select(parent.to_path_buf(), item_path);
+                    } else {
+                        let fallback =
+                            resolve_unavailable_fallback(&Location::Folder(parent.to_path_buf()));
+                        self.navigate_to(fallback);
+                        self.set_notice(self.tr("notice-location-unavailable"), false);
+                    }
                 }
                 if add_selected {
                     self.add_paths_to_shelf(&selected_now);
                 }
                 if do_copy_here && let Some(dest) = active_dir.as_ref() {
-                    self.shelf_items
+                    let prev_len = self.settings.shelf_items.len();
+                    self.settings
+                        .shelf_items
                         .retain(|src| std::fs::symlink_metadata(src).is_ok());
+                    if self.settings.shelf_items.len() != prev_len {
+                        shelf_changed = true;
+                    }
                     let valid: Vec<PathBuf> = self
+                        .settings
                         .shelf_items
                         .iter()
                         .filter(|src| !dest.starts_with(src.as_path()))
@@ -4514,9 +4628,12 @@ impl VektorApp {
                     }
                 }
                 if do_move_here && let Some(dest) = active_dir.as_ref() {
-                    self.shelf_items
+                    let prev_len = self.settings.shelf_items.len();
+                    self.settings
+                        .shelf_items
                         .retain(|src| std::fs::symlink_metadata(src).is_ok());
                     let valid: Vec<PathBuf> = self
+                        .settings
                         .shelf_items
                         .iter()
                         .filter(|src| {
@@ -4534,24 +4651,37 @@ impl VektorApp {
                             },
                             dest.clone(),
                         );
-                        remove_shelf_paths(&mut self.shelf_items, &valid);
+                        remove_shelf_paths(&mut self.settings.shelf_items, &valid);
+                    }
+                    if self.settings.shelf_items.len() != prev_len {
+                        shelf_changed = true;
                     }
                 }
                 if do_pack_zip {
-                    self.shelf_items
+                    let prev_len = self.settings.shelf_items.len();
+                    self.settings
+                        .shelf_items
                         .retain(|p| std::fs::symlink_metadata(p).is_ok());
-                    let existing = self.shelf_items.clone();
+                    if self.settings.shelf_items.len() != prev_len {
+                        shelf_changed = true;
+                    }
+                    let existing = self.settings.shelf_items.clone();
                     if !existing.is_empty()
                         && let Some(dest_zip) = shelf_zip_target(active_dir.as_deref(), &existing)
                     {
                         self.job_mgr.spawn_compress(existing, dest_zip);
                     }
                 }
-                if clear_shelf {
-                    self.shelf_items.clear();
+                if clear_shelf && !self.settings.shelf_items.is_empty() {
+                    self.settings.shelf_items.clear();
+                    shelf_changed = true;
                 }
-                if close_shelf {
-                    self.shelf_open = false;
+                if close_shelf && self.settings.shelf_open {
+                    self.settings.shelf_open = false;
+                    shelf_changed = true;
+                }
+                if shelf_changed {
+                    self.save_settings();
                 }
             });
     }
@@ -4998,8 +5128,39 @@ impl VektorApp {
     ) {
         let in_archive = archive_inner.is_some();
         let pane = self.tabs[self.active_tab].pane(side);
+        let ui_lang = self.ui_lang();
         if let Some(err) = pane.last_dir_error.clone() {
-            ui.label(RichText::new(err).color(p.danger).size(13.5));
+            ui.add_space(16.0);
+            egui::Frame::new()
+                .fill(p.card_bg)
+                .corner_radius(CornerRadius::same(8))
+                .stroke(Stroke::new(1.0, p.border))
+                .inner_margin(egui::Margin::symmetric(16, 14))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(i18n::tr(ui_lang, "error-folder-open-title"))
+                            .size(14.5)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(err).color(p.text_secondary).size(12.5));
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(RichText::new(i18n::tr(ui_lang, "common-home")).size(12.5))
+                            .clicked()
+                        {
+                            self.navigate_to(Location::Home);
+                        }
+                        if ui
+                            .button(RichText::new(i18n::tr(ui_lang, "common-refresh")).size(12.5))
+                            .clicked()
+                        {
+                            self.refresh_active_tab();
+                        }
+                    });
+                });
             return;
         }
 
@@ -8862,7 +9023,11 @@ impl VektorApp {
                             dest,
                         );
                         if drag.from_shelf && op == ClipboardOp::Cut {
-                            remove_shelf_paths(&mut self.shelf_items, &valid_paths);
+                            let prev_len = self.settings.shelf_items.len();
+                            remove_shelf_paths(&mut self.settings.shelf_items, &valid_paths);
+                            if self.settings.shelf_items.len() != prev_len {
+                                self.save_settings();
+                            }
                         }
                     }
                 } else if !dnd::supports_external_drag_out()
@@ -9069,15 +9234,106 @@ fn dir_items_match(a: &[FileItem], b: &[FileItem]) -> bool {
         })
 }
 
-fn poll_pane_read(pane: &mut PaneState) -> (bool, bool) {
+fn is_mount_container_dir(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        path == Path::new("/Volumes")
+            || path == Path::new("/System/Volumes")
+            || path == Path::new("/System/Volumes/Data/Volumes")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if path == Path::new("/media")
+            || path == Path::new("/run/media")
+            || path == Path::new("/mnt")
+        {
+            return true;
+        }
+        path.parent()
+            .is_some_and(|parent| parent == Path::new("/media") || parent == Path::new("/run/media"))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn external_volume_root(path: &Path) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        for base in ["/Volumes", "/System/Volumes/Data/Volumes"] {
+            if let Ok(rel) = path.strip_prefix(base)
+                && let Some(std::path::Component::Normal(vol)) = rel.components().next()
+            {
+                return Some(Path::new(base).join(vol));
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(rel) = path.strip_prefix("/run/media") {
+            let mut comps = rel.components();
+            if let (
+                Some(std::path::Component::Normal(user)),
+                Some(std::path::Component::Normal(vol)),
+            ) = (comps.next(), comps.next())
+            {
+                return Some(Path::new("/run/media").join(user).join(vol));
+            }
+        }
+        if let Ok(rel) = path.strip_prefix("/media")
+            && let Some(std::path::Component::Normal(first)) = rel.components().next()
+        {
+            return Some(Path::new("/media").join(first));
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = path;
+    }
+    None
+}
+
+fn is_location_unavailable(loc: &Location) -> bool {
+    match loc {
+        Location::Home => false,
+        Location::Folder(p) => !p.exists(),
+        Location::Archive { archive, .. } => !archive.exists(),
+    }
+}
+
+fn resolve_unavailable_fallback(loc: &Location) -> Location {
+    let start = match loc {
+        Location::Home => return Location::Home,
+        Location::Folder(p) => p.as_path(),
+        Location::Archive { archive, .. } => archive.as_path(),
+    };
+    if let Some(vol_root) = external_volume_root(start)
+        && !vol_root.exists()
+    {
+        return Location::Home;
+    }
+    let mut cur = start.parent();
+    while let Some(dir) = cur {
+        if dir.is_dir() && !is_mount_container_dir(dir) {
+            return Location::Folder(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+    Location::Home
+}
+
+fn poll_pane_read(pane: &mut PaneState) -> (bool, bool, bool) {
     let Some(ref pr) = pane.pending_read else {
-        return (false, false);
+        return (false, false, false);
     };
     if !pr.done.load(Ordering::Acquire) {
-        return (true, false);
+        return (true, false, false);
     }
     let silent = pr.silent;
     let mut changed = false;
+    let mut became_unavailable = false;
     let still_same_dir = match &pane.location {
         Location::Folder(cur) => *cur == pr.path,
         Location::Archive { archive, inner } => archive_virtual_key(archive, inner) == pr.path,
@@ -9108,13 +9364,17 @@ fn poll_pane_read(pane: &mut PaneState) -> (bool, bool) {
                 }
             }
             Err(e) => {
-                let missing_dir =
-                    matches!(&pane.location, Location::Folder(cur) if !cur.exists());
-                if !silent || missing_dir {
+                let unavailable = is_location_unavailable(&pane.location);
+                if !silent || unavailable {
                     pane.selected.clear();
                     pane.selection_anchor = None;
                     pane.items.clear();
-                    pane.last_dir_error = Some(e);
+                    if unavailable {
+                        pane.last_dir_error = None;
+                        became_unavailable = true;
+                    } else {
+                        pane.last_dir_error = Some(e);
+                    }
                     changed = true;
                 }
             }
@@ -9122,7 +9382,7 @@ fn poll_pane_read(pane: &mut PaneState) -> (bool, bool) {
     }
     pane.pending_read = None;
     pane.is_loading = false;
-    (false, changed)
+    (false, changed, became_unavailable)
 }
 
 fn silent_reload_pane_dir(pane: &mut PaneState, settings: &AppSettings) {
@@ -12015,22 +12275,6 @@ fn remove_shelf_paths(shelf: &mut Vec<PathBuf>, moved: &[PathBuf]) {
     shelf.retain(|p| !moved_set.contains(p));
 }
 
-fn relocate_shelf_paths(shelf: &mut [PathBuf], pairs: &[(PathBuf, PathBuf)]) {
-    for (old_p, new_p) in pairs {
-        if old_p == new_p || old_p.as_os_str().is_empty() || new_p.as_os_str().is_empty() {
-            continue;
-        }
-        for item in shelf.iter_mut() {
-            if item.starts_with(old_p) {
-                *item = match item.strip_prefix(old_p) {
-                    Ok(rel) if !rel.as_os_str().is_empty() => new_p.join(rel),
-                    _ => new_p.clone(),
-                };
-            }
-        }
-    }
-}
-
 fn shelf_zip_target(active_dir: Option<&Path>, items: &[PathBuf]) -> Option<PathBuf> {
     if items.is_empty() {
         return None;
@@ -12367,24 +12611,6 @@ mod tests {
     }
 
     #[test]
-    fn relocate_shelf_paths_rewrites_renamed_dir_and_children() {
-        use super::relocate_shelf_paths;
-
-        let mut shelf = vec![
-            PathBuf::from("/tmp/old_dir"),
-            PathBuf::from("/tmp/old_dir/sub/file.txt"),
-            PathBuf::from("/tmp/other.txt"),
-        ];
-        relocate_shelf_paths(
-            &mut shelf,
-            &[(PathBuf::from("/tmp/old_dir"), PathBuf::from("/tmp/new_dir"))],
-        );
-        assert_eq!(shelf[0], PathBuf::from("/tmp/new_dir"));
-        assert_eq!(shelf[1], PathBuf::from("/tmp/new_dir/sub/file.txt"));
-        assert_eq!(shelf[2], PathBuf::from("/tmp/other.txt"));
-    }
-
-    #[test]
     fn pane_state_caps_history_at_128_and_clears_selection() {
         use super::{Location, PaneState};
 
@@ -12518,5 +12744,45 @@ mod tests {
         ];
         remove_shelf_paths(&mut shelf, &[PathBuf::from("/tmp/2")]);
         assert_eq!(shelf, vec![PathBuf::from("/tmp/1"), PathBuf::from("/tmp/3")]);
+    }
+
+    #[test]
+    fn unavailable_fallback_returns_home_for_ejected_volume_and_parent_for_subfolders() {
+        use super::{Location, PaneState, resolve_unavailable_fallback};
+
+        let base = std::env::temp_dir().join(format!("vektor_unavail_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let vanished = base.join("deleted_sub").join("nested");
+        assert_eq!(
+            resolve_unavailable_fallback(&Location::Folder(vanished.clone())),
+            Location::Folder(base.clone())
+        );
+
+        let vanished_arc = base.join("gone.zip");
+        assert_eq!(
+            resolve_unavailable_fallback(&Location::Archive {
+                archive: vanished_arc,
+                inner: String::from("docs"),
+            }),
+            Location::Folder(base.clone())
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            let ejected = PathBuf::from("/Volumes/DefinitelyEjectedTestVolume999/Sub");
+            assert_eq!(
+                resolve_unavailable_fallback(&Location::Folder(ejected)),
+                Location::Home
+            );
+        }
+
+        let mut pane = PaneState::new(Location::Folder(vanished));
+        let settings = crate::settings::AppSettings::default();
+        assert!(pane.recover_from_unavailable(&settings));
+        assert_eq!(pane.location, Location::Folder(base.clone()));
+        assert!(pane.last_dir_error.is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
