@@ -654,7 +654,15 @@ fn download_and_stage(
     }
     fs::create_dir_all(&staged_dir).map_err(|e| format!("Failed to create staging dir: {e}"))?;
 
-    let (payload_path, is_app_bundle) = extract_staged_payload(&archive_part, &staged_dir)?;
+    // The downloaded file is named `update.part` with no extension, so we
+    // determine the archive format from the URL instead of the file extension.
+    let archive_ext = url
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let (payload_path, is_app_bundle) =
+        extract_staged_payload(&archive_part, &staged_dir, &archive_ext)?;
     let _ = fs::remove_file(&archive_part);
 
     let staged = StagedUpdate {
@@ -692,15 +700,17 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
 /// Unpacks a macOS update archive (`.zip` from GitHub releases). `ditto -k`
 /// targets xar/PKG, so `.zip` is extracted without `-k`, with `unzip` as a
 /// fallback, and `.dmg` is mounted via `hdiutil`.
+///
+/// `archive_ext` is the file extension taken from the download URL (e.g.
+/// `"zip"` or `"dmg"`), because the staged file itself is named `update.part`
+/// and has no meaningful extension.
 #[cfg(target_os = "macos")]
-fn extract_staged_payload(archive_path: &Path, staged_dir: &Path) -> Result<(PathBuf, bool), String> {
-    let ext = archive_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    let unpack_ok = if ext == "zip" {
+fn extract_staged_payload(
+    archive_path: &Path,
+    staged_dir: &Path,
+    archive_ext: &str,
+) -> Result<(PathBuf, bool), String> {
+    let unpack_ok = if archive_ext == "zip" {
         let ditto = Command::new("/usr/bin/ditto")
             .arg("-x")
             .arg(archive_path)
@@ -718,7 +728,7 @@ fn extract_staged_payload(archive_path: &Path, staged_dir: &Path) -> Result<(Pat
                 matches!(unzip, Ok(s) if s.success())
             }
         }
-    } else if ext == "dmg" {
+    } else if archive_ext == "dmg" {
         let mount_dir = staged_dir.join("dmg_mount");
         fs::create_dir_all(&mount_dir).map_err(|e| format!("Failed to create dmg mount dir: {e}"))?;
         let attach = Command::new("/usr/bin/hdiutil")

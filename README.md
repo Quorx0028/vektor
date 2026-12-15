@@ -2,13 +2,13 @@
 
 <img src="VektorLogo.png" alt="Vektor" width="104" height="104" />
 
-# Vektor `v0.3.2`
+# Vektor `v0.3.4`
 
 **Fast, quiet cross-platform file manager powered by pure Assembly SIMD search.**  
 *Быстрый кроссплатформенный файловый менеджер с поиском на чистом Assembly SIMD.*
 
-[![Release v0.3.2](https://img.shields.io/badge/release-v0.3.2-3b82f6?style=for-the-badge)](https://github.com/Quorx0028/vektor/releases/tag/v0.3.2)
-[![Platforms](https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux-475569?style=for-the-badge)](https://github.com/Quorx0028/vektor/releases/tag/v0.3.2)
+[![Release v0.3.4](https://img.shields.io/badge/release-v0.3.4-3b82f6?style=for-the-badge)](https://github.com/Quorx0028/vektor/releases/tag/v0.3.4)
+[![Platforms](https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux-475569?style=for-the-badge)](https://github.com/Quorx0028/vektor/releases/tag/v0.3.4)
 [![Rust](https://img.shields.io/badge/Rust-2024-ea580c?style=for-the-badge)](https://www.rust-lang.org/)
 [![Tests](https://img.shields.io/badge/tests-270%20passed-16a34a?style=for-the-badge)](#build-from-source)
 [![i18n](https://img.shields.io/badge/i18n-25%20languages-8b5cf6?style=for-the-badge)](#english)
@@ -16,15 +16,15 @@
 
 <br/>
 
-**[English](#english)** &nbsp;·&nbsp; **[Русский](#%D1%80%D1%83%D1%81%D1%81%D0%BA%D0%B8%D0%B9)** &nbsp;·&nbsp; **[Download v0.3.2](https://github.com/Quorx0028/vektor/releases/tag/v0.3.2)**
+**[English](#english)** &nbsp;·&nbsp; **[Русский](#%D1%80%D1%83%D1%81%D1%81%D0%BA%D0%B8%D0%B9)** &nbsp;·&nbsp; **[Download v0.3.4](https://github.com/Quorx0028/vektor/releases/tag/v0.3.4)**
 
 <br/>
 
-<img src="assets/showcase-workspace.svg" alt="Vektor v0.3.2 Workspace Preview" width="880" />
+<img src="assets/showcase-workspace.svg" alt="Vektor v0.3.4 Workspace Preview" width="880" />
 
 <br/>
 
-<img src="assets/showcase-themes.svg" alt="Vektor v0.3.2 Customization and Hardening" width="880" />
+<img src="assets/showcase-themes.svg" alt="Vektor v0.3.4 Customization and Hardening" width="880" />
 
 </div>
 
@@ -32,28 +32,31 @@
 
 ## English
 
-### Download v0.3.2
+### Download v0.3.4
 
 | Platform | Installer / Package | Portable / Notes |
 |---|---|---|
-| **macOS** (Apple Silicon) | [`vektor-v0.3.2-macos-arm64.dmg`](https://github.com/Quorx0028/vektor/releases/download/v0.3.2/vektor-v0.3.2-macos-arm64.dmg) | [`vektor-v0.3.2-macos-arm64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.2/vektor-v0.3.2-macos-arm64.zip) |
-| **Windows** (`x86_64`) | [`vektor-v0.3.2-windows-x86_64-setup.exe`](https://github.com/Quorx0028/vektor/releases/download/v0.3.2/vektor-v0.3.2-windows-x86_64-setup.exe) | [`vektor-v0.3.2-windows-x86_64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.2/vektor-v0.3.2-windows-x86_64.zip) |
-| **Linux** (`x86_64`) | [`vektor-v0.3.2-linux-x86_64.tar.gz`](https://github.com/Quorx0028/vektor/releases/download/v0.3.2/vektor-v0.3.2-linux-x86_64.tar.gz) | Run `./install_default.sh` after extracting |
+| **macOS** (Apple Silicon) | [`vektor-v0.3.4-macos-arm64.dmg`](https://github.com/Quorx0028/vektor/releases/download/v0.3.4/vektor-v0.3.4-macos-arm64.dmg) | [`vektor-v0.3.4-macos-arm64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.4/vektor-v0.3.4-macos-arm64.zip) |
+| **Windows** (`x86_64`) | [`vektor-v0.3.4-windows-x86_64-setup.exe`](https://github.com/Quorx0028/vektor/releases/download/v0.3.4/vektor-v0.3.4-windows-x86_64-setup.exe) | [`vektor-v0.3.4-windows-x86_64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.4/vektor-v0.3.4-windows-x86_64.zip) |
+| **Linux** (`x86_64`) | [`vektor-v0.3.4-linux-x86_64.tar.gz`](https://github.com/Quorx0028/vektor/releases/download/v0.3.4/vektor-v0.3.4-linux-x86_64.tar.gz) | Run `./install_default.sh` after extracting |
 
 > [!TIP]
 > The built-in updater verifies **HTTPS origin + SHA-256** before staging releases. Dev pre-releases are off by default and can be toggled in **Settings -> Updates**.
 
-### What's New in v0.3.2
+### What's New in v0.3.4
+
+- **Fix auto-update archive extraction (macOS):** the downloaded update file is named `update.part` with no extension, but the extractor tried to detect the format from the file extension, so it always failed on macOS. The format is now detected from the download URL instead, so auto-update can actually unpack and install updates.
+- **Fix data loss on shelf Cut moves:** items are no longer removed from the Drop Shelf before the asynchronous move completes.
+- **Fix settings loss on Windows:** the old `settings.json` is moved aside (`settings.json.old`) before the new file is put in place.
+- **Fix macOS `.dmg` auto-update extraction:** failures are now reported loudly instead of being silently swallowed.
+
+### What's New in v0.3.3
 
 - **Drop Shelf durability:** Settings are now written atomically with `fsync` + parent-dir sync, and a `settings.json.bak` last-known-good copy is kept so the shelf (and all settings) survive hard crashes, force-quits, and OS reboots.
 - **Sidebar context menu:** Right-click any standard folder (Documents, Downloads, etc.) in the sidebar and pin/unpin it to Favorites without opening it first.
-- **Folder preview contents:** Previewing a folder now lists its contents (names, sizes, icons, up to 300 items) instead of only a item count and scanned size.
-- **Settings hardening:** Durable atomic settings writes with backup recovery across all platforms (macOS, Windows, Linux).
-
-### What's New in v0.3.2
-
-- **Auto-update extractor fix (macOS):** the staged `.zip` from GitHub Releases is now extracted with `ditto` (no `-k`, which only handles xar/PKG) plus `unzip` fallback, so auto-update actually unpacks on Apple Silicon.
-- **Auto-update `.dmg` support:** macOS disk images are mounted via `hdiutil` and the app bundle is copied out.
+- **Folder preview contents:** Previewing a folder now lists its contents (names, sizes, icons, up to 300 items).
+- **Settings hardening:** Durable atomic settings writes with backup recovery across all platforms.
+- **Auto-update extractor fix (macOS):** `.zip` extracted with `ditto` plus `unzip` fallback; `.dmg` mounted via `hdiutil`.
 
 ### What's New in v0.3.0
 
@@ -203,31 +206,30 @@ sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev 
 
 ## Русский
 
-### Скачать v0.3.2
+### Скачать v0.3.4
 
 | Платформа | Установщик / Архив | Портативная версия |
 |---|---|---|
-| **macOS** (Apple Silicon) | [`vektor-v0.3.2-macos-arm64.dmg`](https://github.com/Quorx0028/vektor/releases/download/v0.3.2/vektor-v0.3.2-macos-arm64.dmg) | [`vektor-v0.3.2-macos-arm64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.2/vektor-v0.3.2-macos-arm64.zip) |
-| **Windows** (`x86_64`) | [`vektor-v0.3.2-windows-x86_64-setup.exe`](https://github.com/Quorx0028/vektor/releases/download/v0.3.2/vektor-v0.3.2-windows-x86_64-setup.exe) | [`vektor-v0.3.2-windows-x86_64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.2/vektor-v0.3.2-windows-x86_64.zip) |
-| **Linux** (`x86_64`) | [`vektor-v0.3.2-linux-x86_64.tar.gz`](https://github.com/Quorx0028/vektor/releases/download/v0.3.2/vektor-v0.3.2-linux-x86_64.tar.gz) | `./install_default.sh` внутри архива |
+| **macOS** (Apple Silicon) | [`vektor-v0.3.4-macos-arm64.dmg`](https://github.com/Quorx0028/vektor/releases/download/v0.3.4/vektor-v0.3.4-macos-arm64.dmg) | [`vektor-v0.3.4-macos-arm64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.4/vektor-v0.3.4-macos-arm64.zip) |
+| **Windows** (`x86_64`) | [`vektor-v0.3.4-windows-x86_64-setup.exe`](https://github.com/Quorx0028/vektor/releases/download/v0.3.4/vektor-v0.3.4-windows-x86_64-setup.exe) | [`vektor-v0.3.4-windows-x86_64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.4/vektor-v0.3.4-windows-x86_64.zip) |
+| **Linux** (`x86_64`) | [`vektor-v0.3.4-linux-x86_64.tar.gz`](https://github.com/Quorx0028/vektor/releases/download/v0.3.4/vektor-v0.3.4-linux-x86_64.tar.gz) | `./install_default.sh` внутри архива |
 
 > [!TIP]
 > Встроенный апдейтер проверяет **домен HTTPS + SHA-256** перед установкой обновлений. Экспериментальный канал `-dev` выключен по умолчанию и включается в **Настройки -> Обновления**.
 
+### Что нового в v0.3.4
+
+- **Исправление извлечения архива автообновления (macOS):** загруженный файл обновления называется `update.part` без расширения, а экстрактор пытался определить формат по расширению файла, поэтому всегда падал на macOS. Формат теперь определяется по URL скачивания, поэтому автообновление может распаковать и установить обновление.
+- **Исправление потери данных при перемещении с полки:** элементы больше не удаляются с полки до завершения асинхронного перемещения.
+- **Исправление потери настроек на Windows:** старый `settings.json` перемещается в `settings.json.old` перед записью нового файла.
+- **Исправление извлечения `.dmg` при автообновлении на macOS:** ошибки теперь сообщаются явно.
+
 ### Что нового в v0.3.3
-
-- **Исправление потери данных при перемещении с полки:** элементы больше не удаляются с полки до завершения асинхронного перемещения — неудачное перемещение не может сделать файл недоступным и на полке, и в исходном месте.
-- **Исправление потери настроек на Windows:** старый `settings.json` перемещается в `settings.json.old` перед записью нового файла, поэтому неудача атомарного переименования не оставляет вас без настроек.
-- **Исправление извлечения `.dmg` при автообновлении на macOS:** ошибки теперь сообщаются явно, а не подавляются молча.
-- **Все исправления надёжности полки и настроек из v0.3.2.**
-
-### Что нового в v0.3.2
 
 - **Надёжность полки:** настройки пишутся атомарно с `fsync`, плюс резервная копия `settings.json.bak` — переживает аварийный выход и перезагрузку ОС.
 - **Контекстное меню сайдбара:** ПКМ на стандартную папку (Документы, Загрузки и др.) — закрепить/открепить в Избранном.
 - **Превью папок:** список содержимого (имена, размеры, иконки, до 300 элементов).
-- **Исправление автообновления (macOS):** `.zip` с GitHub Releases теперь распаковывается через `ditto` без `-k` (флаг `-k` только для xar/PKG), плюс fallback на `unzip` — автообновление реально распаковывает на Apple Silicon.
-- **Автообновление из `.dmg`:** macOS-образ монтируется через `hdiutil`, приложение копируется из образа.
+- **Исправление автообновления (macOS):** `.zip` с GitHub Releases теперь распаковывается через `ditto` без `-k`, плюс fallback на `unzip`. `.dmg` монтируется через `hdiutil`.
 
 ### Что нового в v0.3.0
 
