@@ -3060,8 +3060,26 @@ impl VektorApp {
                             std_drop_candidate = Some(sf.path.clone());
                         }
                         if row_resp.clicked() {
-                            self.navigate_to(Location::Folder(sf.path));
+                            self.navigate_to(Location::Folder(sf.path.clone()));
                         }
+                        row_resp.context_menu(|ui| {
+                            apply_compact_menu_style(ui, p);
+                            let is_pinned = self.settings.pinned_folders.contains(&sf.path);
+                            if menu_btn(
+                                ui,
+                                p,
+                                if is_pinned {
+                                    self.tr("action-unpin")
+                                } else {
+                                    self.tr("action-pin")
+                                },
+                                None,
+                                false,
+                            ) {
+                                self.toggle_pin(&sf.path);
+                                ui.close();
+                            }
+                        });
                     }
                     if let Some(sd) = std_drop_candidate {
                         self.drop_hover_dir = Some(sd);
@@ -3820,6 +3838,7 @@ impl VektorApp {
                         direct_items,
                         size_bytes,
                         capped,
+                        entries,
                     } => {
                         ui.add_space(10.0);
                         let (icon_rect, _) =
@@ -3858,6 +3877,102 @@ impl VektorApp {
                                 &mut open_path_req,
                                 &mut copy_path_req,
                             );
+                        }
+                        ui.add_space(8.0);
+                        if !entries.is_empty() {
+                            ui.label(
+                                RichText::new(i18n::tr(ui_lang, "preview-contents"))
+                                    .size(12.0)
+                                    .strong()
+                                    .color(p.text_primary),
+                            );
+                            ui.add_space(4.0);
+                            let list_h = (ui.available_height() - 90.0).max(120.0);
+                            ScrollArea::vertical()
+                                .id_salt("preview_dir_contents")
+                                .max_height(list_h)
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::splat(2.0);
+                                    let base_dir = self.preview.target_path.as_deref();
+                                    for e in entries {
+                                        let item_path =
+                                            base_dir.map(|d| d.join(&e.name));
+                                        let mut row_rect = None;
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing =
+                                                Vec2::new(6.0, 2.0);
+                                            let (icon_rect, _) =
+                                                ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                                            if e.is_dir {
+                                                let col = item_path
+                                                    .as_deref()
+                                                    .and_then(|pt| self.settings.folder_color(pt));
+                                                icons::draw_folder_icon_colored(
+                                                    ui.painter(),
+                                                    icon_rect,
+                                                    p,
+                                                    false,
+                                                    col,
+                                                );
+                                            } else {
+                                                let ext = e
+                                                    .name
+                                                    .rsplit('.')
+                                                    .next()
+                                                    .unwrap_or("")
+                                                    .to_ascii_lowercase();
+                                                paint_file_icon_cached(
+                                                    &mut self.os_icons,
+                                                    ui.painter(),
+                                                    icon_rect,
+                                                    p,
+                                                    "",
+                                                    &ext,
+                                                    false,
+                                                );
+                                            }
+                                            ui.add_space(6.0);
+                                            let name_resp = ui.label(
+                                                RichText::new(truncate_text(&e.name, 40))
+                                                    .size(11.5)
+                                                    .color(p.text_primary),
+                                            );
+                                            row_rect = Some(name_resp.rect);
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new(
+                                                            format_bytes_lang(
+                                                                e.size_bytes,
+                                                                ui_lang,
+                                                            ),
+                                                        )
+                                                        .size(10.5)
+                                                        .color(p.text_secondary),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                        if let Some(rect) = row_rect {
+                                            ui.painter().hline(
+                                                rect.x_range(),
+                                                rect.bottom() + 1.0,
+                                                Stroke::new(0.5, p.border),
+                                            );
+                                        }
+                                    }
+                                    if *capped {
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new(
+                                                i18n::tr(ui_lang, "preview-dir-capped"),
+                                            )
+                                            .size(11.0)
+                                            .color(p.text_secondary),
+                                        );
+                                    }
+                                });
                         }
                     }
                     PreviewData::Binary {

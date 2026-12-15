@@ -34,6 +34,14 @@ pub struct PreviewMeta {
 }
 
 #[derive(Debug, Clone)]
+pub struct DirectoryEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    pub modified_secs: i64,
+}
+
+#[derive(Debug, Clone)]
 pub enum PreviewData {
     Image {
         width: u32,
@@ -64,6 +72,7 @@ pub enum PreviewData {
         direct_items: usize,
         size_bytes: u64,
         capped: bool,
+        entries: Vec<DirectoryEntry>,
     },
     Binary {
         size_bytes: u64,
@@ -503,11 +512,33 @@ pub fn load_preview(path: &Path, cancel: &AtomicBool) -> PreviewOutcome {
 fn preview_directory(path: &Path, cancel: &AtomicBool) -> PreviewData {
     let mut direct_items = 0usize;
     let mut stack = Vec::new();
+    let mut entries: Vec<DirectoryEntry> = Vec::new();
+    const MAX_LISTED: usize = 300;
+
     if let Ok(rd) = fs::read_dir(path) {
         for entry in rd.flatten() {
             direct_items += 1;
             let p = entry.path();
             stack.push(p);
+            if entries.len() < MAX_LISTED {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let m = entry.metadata();
+                if let Ok(m) = m {
+                    entries.push(DirectoryEntry {
+                        name,
+                        is_dir: m.is_dir(),
+                        size_bytes: m.len(),
+                        modified_secs: system_time_to_secs(m.modified().ok()),
+                    });
+                } else {
+                    entries.push(DirectoryEntry {
+                        name,
+                        is_dir: false,
+                        size_bytes: 0,
+                        modified_secs: 0,
+                    });
+                }
+            }
         }
     }
 
@@ -543,6 +574,7 @@ fn preview_directory(path: &Path, cancel: &AtomicBool) -> PreviewData {
         direct_items,
         size_bytes,
         capped,
+        entries,
     }
 }
 
@@ -908,10 +940,14 @@ mod tests {
                 direct_items,
                 size_bytes,
                 capped,
+                entries,
             } => {
                 assert_eq!(direct_items, 2);
                 assert_eq!(size_bytes, 8);
                 assert!(!capped);
+                assert_eq!(entries.len(), 2);
+                assert!(entries.iter().any(|e| e.name == "a.txt" && !e.is_dir));
+                assert!(entries.iter().any(|e| e.name == "sub" && e.is_dir));
             }
             other => panic!("Expected Directory preview, got {other:?}"),
         }

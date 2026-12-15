@@ -262,19 +262,105 @@ pub fn set_private_file_perms(path: &std::path::Path) {
     let _ = path;
 }
 
-impl AppSettings {
-    pub fn load() -> Self {
-        use std::io::Read;
-        let path = settings_path();
-        if let Ok(file) = fs::File::open(&path) {
-            let mut raw = String::new();
-            if file.take(2 * 1024 * 1024).read_to_string(&mut raw).is_ok()
-                && let Some(parsed) = Self::from_json_str(&raw)
-            {
-                return parsed;
+fn backup_settings_path(path: &Path) -> PathBuf {
+    path.with_extension("json.bak")
+}
+
+fn load_settings_file(path: &Path) -> Option<AppSettings> {
+    use std::io::Read;
+    let file = fs::File::open(path).ok()?;
+    let mut raw = String::new();
+    file.take(2 * 1024 * 1024).read_to_string(&mut raw).ok()?;
+    AppSettings::from_json_str(&raw)
+}
+
+/// Writes `bytes` to a temporary sibling file, flushes it to disk, and atomically
+/// replaces `path`. Also syncs the parent directory on Unix so the rename survives
+/// an abrupt shutdown or OS reboot.
+fn write_settings_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        ensure_private_dir(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid path"))?;
+    let mut tmp_name = file_name.to_os_string();
+    tmp_name.push(".tmp");
+    let tmp_path = path.with_file_name(tmp_name);
+
+    let write_result = (|| {
+        let mut file = fs::File::create(&tmp_path)?;
+        set_private_file_perms(&tmp_path);
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(first_err) = fs::rename(&tmp_path, path) {
+        #[cfg(windows)]
+        {
+            // std::fs::rename cannot replace an existing file on Windows.
+            if path.exists() {
+                fs::remove_file(path)?;
+                if let Ok(()) = fs::rename(&tmp_path, path) {
+                    set_private_file_perms(path);
+                    return Ok(());
+                }
             }
         }
-        Self::default()
+        let _ = fs::remove_file(&tmp_path);
+        return Err(first_err);
+    }
+    set_private_file_perms(path);
+    #[cfg(unix)]
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
+impl AppSettings {
+    pub fn load() -> Self {
+        let path = settings_path();
+        load_settings_file(&path)
+            .or_else(|| load_settings_file(&backup_settings_path(&path)))
+            .unwrap_or_default()
+    }
+
+    fn save_to_path(&self, path: &Path) -> Result<(), String> {
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("Failed to serialize settings: {e}"))?;
+
+        // Keep a last-known-good backup in case the main file gets truncated or
+        // corrupted by a crash or power loss.
+        if let Ok(file) = fs::File::open(path) {
+            use std::io::Read;
+            let mut raw = String::new();
+            if file.take(2 * 1024 * 1024).read_to_string(&mut raw).is_ok()
+                && Self::from_json_str(&raw).is_some()
+            {
+                let _ = write_settings_atomic(&backup_settings_path(path), raw.as_bytes());
+            }
+        }
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            ensure_private_dir(parent)
+                .map_err(|e| format!("Failed to create config dir: {e}"))?;
+        }
+        write_settings_atomic(path, json.as_bytes())
+            .map_err(|e| format!("Failed to write settings: {e}"))
     }
 
     pub fn from_json_str(raw: &str) -> Option<Self> {
@@ -360,25 +446,7 @@ impl AppSettings {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let path = settings_path();
-        if let Some(parent) = path.parent() {
-            ensure_private_dir(parent)
-                .map_err(|e| format!("Failed to create config dir: {e}"))?;
-        }
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| format!("Failed to serialize settings: {e}"))?;
-        let tmp_path = path.with_extension("json.tmp");
-        if fs::write(&tmp_path, &json).is_ok() {
-            set_private_file_perms(&tmp_path);
-            if fs::rename(&tmp_path, &path).is_ok() {
-                set_private_file_perms(&path);
-                return Ok(());
-            }
-        }
-        let _ = fs::remove_file(&tmp_path);
-        fs::write(&path, json).map_err(|e| format!("Failed to write settings: {e}"))?;
-        set_private_file_perms(&path);
-        Ok(())
+        self.save_to_path(&settings_path())
     }
 }
 
@@ -576,6 +644,49 @@ mod tests {
             AppSettings::from_json_str(&raw_rgb).unwrap().accent,
             AccentPreset::Rgb
         );
+    }
+
+    #[test]
+    fn settings_save_to_disk_is_durable_and_recovers_from_backup() {
+        let dir = std::env::temp_dir().join(format!(
+            "vektor_settings_persist_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+
+        let mut first = AppSettings {
+            shelf_open: true,
+            shelf_items: vec![PathBuf::from("/tmp/shelf_item_one")],
+            ..Default::default()
+        };
+        first.save_to_path(&path).unwrap();
+        assert!(!dir.join("settings.json.tmp").exists());
+        let loaded = load_settings_file(&path).unwrap();
+        assert!(loaded.shelf_open);
+        assert_eq!(loaded.shelf_items, vec![PathBuf::from("/tmp/shelf_item_one")]);
+
+        // Second save must create a valid backup of the previous settings and
+        // retain the newest shelf contents in the main file.
+        first.shelf_items.push(PathBuf::from("/tmp/shelf_item_two"));
+        first.save_to_path(&path).unwrap();
+        let loaded = load_settings_file(&path).unwrap();
+        assert_eq!(loaded.shelf_items.len(), 2);
+        assert!(load_settings_file(&backup_settings_path(&path)).is_some());
+
+        // Simulate a truncated main file after a crash; load() falls back to backup.
+        fs::write(&path, b"{\"shelf_items\": [").unwrap();
+        assert!(load_settings_file(&path).is_none());
+        let recovered = load_settings_file(&path)
+            .or_else(|| load_settings_file(&backup_settings_path(&path)))
+            .unwrap();
+        assert_eq!(recovered.shelf_items, vec![PathBuf::from("/tmp/shelf_item_one")]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
