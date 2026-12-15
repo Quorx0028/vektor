@@ -670,16 +670,89 @@ fn download_and_stage(
     Ok(staged)
 }
 
+/// Recursively copies `src` directory into `dst` (dst must exist as parent).
+#[cfg(target_os = "macos")]
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let file_name = entry.file_name();
+        let dst_path = dst.join(&file_name);
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            fs::create_dir_all(&dst_path)?;
+            copy_dir_recursive(&src_path, &dst_path)?;
+        } else if ft.is_file() || ft.is_symlink() {
+            fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Unpacks a macOS update archive (`.zip` from GitHub releases). `ditto -k`
+/// targets xar/PKG, so `.zip` is extracted without `-k`, with `unzip` as a
+/// fallback, and `.dmg` is mounted via `hdiutil`.
 #[cfg(target_os = "macos")]
 fn extract_staged_payload(archive_path: &Path, staged_dir: &Path) -> Result<(PathBuf, bool), String> {
-    let status = Command::new("/usr/bin/ditto")
-        .arg("-x")
-        .arg("-k")
-        .arg(archive_path)
-        .arg(staged_dir)
-        .status()
-        .map_err(|e| format!("Failed to unpack macOS update: {e}"))?;
-    if !status.success() {
+    let ext = archive_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let unpack_ok = if ext == "zip" {
+        let ditto = Command::new("/usr/bin/ditto")
+            .arg("-x")
+            .arg(archive_path)
+            .arg(staged_dir)
+            .status();
+        match ditto {
+            Ok(s) if s.success() => true,
+            _ => {
+                let unzip = Command::new("/usr/bin/unzip")
+                    .arg("-o")
+                    .arg(archive_path)
+                    .arg("-d")
+                    .arg(staged_dir)
+                    .status();
+                matches!(unzip, Ok(s) if s.success())
+            }
+        }
+    } else if ext == "dmg" {
+        let mount_dir = staged_dir.join("dmg_mount");
+        fs::create_dir_all(&mount_dir).map_err(|e| format!("Failed to create dmg mount dir: {e}"))?;
+        let attach = Command::new("/usr/bin/hdiutil")
+            .args([
+                "attach",
+                "-nobrowse",
+                "-noverify",
+                "-noautoopen",
+                "-mountpoint",
+                mount_dir.to_str().unwrap(),
+                archive_path.to_str().unwrap(),
+            ])
+            .status()
+            .map_err(|e| format!("Failed to attach dmg: {e}"))?;
+        if !attach.success() {
+            return Err(String::from("Failed to attach macOS update disk image"));
+        }
+        let mount_dir_for_detach = mount_dir.clone();
+        let _detach = std::thread::spawn(move || {
+            let _ = Command::new("/usr/bin/hdiutil")
+                .args(["detach", mount_dir_for_detach.to_str().unwrap()])
+                .status();
+        });
+        // Copy the app bundle out of the mounted image.
+        let image_app = mount_dir.join("Vektor.app");
+        if image_app.exists() {
+            copy_dir_recursive(&image_app, staged_dir).ok();
+        }
+        true
+    } else {
+        false
+    };
+
+    if !unpack_ok {
         return Err(String::from("Failed to extract macOS update archive"));
     }
 

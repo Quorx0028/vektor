@@ -2,13 +2,13 @@
 
 <img src="VektorLogo.png" alt="Vektor" width="104" height="104" />
 
-# Vektor `v0.3.1`
+# Vektor `v0.3.2`
 
 **Fast, quiet cross-platform file manager powered by pure Assembly SIMD search.**  
 *Быстрый кроссплатформенный файловый менеджер с поиском на чистом Assembly SIMD.*
 
-[![Release v0.3.1](https://img.shields.io/badge/release-v0.3.1-3b82f6?style=for-the-badge)](https://github.com/Quorx0028/vektor/releases/tag/v0.3.1)
-[![Platforms](https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux-475569?style=for-the-badge)](https://github.com/Quorx0028/vektor/releases/tag/v0.3.1)
+[![Release v0.3.2](https://img.shields.io/badge/release-v0.3.2-3b82f6?style=for-the-badge)](https://github.com/Quorx0028/vektor/releases/tag/v0.3.2)
+[![Platforms](https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux-475569?style=for-the-badge)](https://github.com/Quorx0028/vektor/releases/tag/v0.3.2)
 [![Rust](https://img.shields.io/badge/Rust-2024-ea580c?style=for-the-badge)](https://www.rust-lang.org/)
 [![Tests](https://img.shields.io/badge/tests-270%20passed-16a34a?style=for-the-badge)](#build-from-source)
 [![i18n](https://img.shields.io/badge/i18n-25%20languages-8b5cf6?style=for-the-badge)](#english)
@@ -16,15 +16,15 @@
 
 <br/>
 
-**[English](#english)** &nbsp;·&nbsp; **[Русский](#%D1%80%D1%83%D1%81%D1%81%D0%BA%D0%B8%D0%B9)** &nbsp;·&nbsp; **[Download v0.3.1](https://github.com/Quorx0028/vektor/releases/tag/v0.3.1)**
+**[English](#english)** &nbsp;·&nbsp; **[Русский](#%D1%80%D1%83%D1%81%D1%81%D0%BA%D0%B8%D0%B9)** &nbsp;·&nbsp; **[Download v0.3.2](https://github.com/Quorx0028/vektor/releases/tag/v0.3.2)**
 
 <br/>
 
-<img src="assets/showcase-workspace.svg" alt="Vektor v0.3.1 Workspace Preview" width="880" />
+<img src="assets/showcase-workspace.svg" alt="Vektor v0.3.2 Workspace Preview" width="880" />
 
 <br/>
 
-<img src="assets/showcase-themes.svg" alt="Vektor v0.3.1 Customization and Hardening" width="880" />
+<img src="assets/showcase-themes.svg" alt="Vektor v0.3.2 Customization and Hardening" width="880" />
 
 </div>
 
@@ -32,23 +32,28 @@
 
 ## English
 
-### Download v0.3.1
+### Download v0.3.2
 
 | Platform | Installer / Package | Portable / Notes |
 |---|---|---|
-| **macOS** (Apple Silicon) | [`vektor-v0.3.1-macos-arm64.dmg`](https://github.com/Quorx0028/vektor/releases/download/v0.3.1/vektor-v0.3.1-macos-arm64.dmg) | [`vektor-v0.3.1-macos-arm64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.1/vektor-v0.3.1-macos-arm64.zip) |
-| **Windows** (`x86_64`) | [`vektor-v0.3.1-windows-x86_64-setup.exe`](https://github.com/Quorx0028/vektor/releases/download/v0.3.1/vektor-v0.3.1-windows-x86_64-setup.exe) | [`vektor-v0.3.1-windows-x86_64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.1/vektor-v0.3.1-windows-x86_64.zip) |
-| **Linux** (`x86_64`) | [`vektor-v0.3.1-linux-x86_64.tar.gz`](https://github.com/Quorx0028/vektor/releases/download/v0.3.1/vektor-v0.3.1-linux-x86_64.tar.gz) | Run `./install_default.sh` after extracting |
+| **macOS** (Apple Silicon) | [`vektor-v0.3.2-macos-arm64.dmg`](https://github.com/Quorx0028/vektor/releases/download/v0.3.2/vektor-v0.3.2-macos-arm64.dmg) | [`vektor-v0.3.2-macos-arm64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.2/vektor-v0.3.2-macos-arm64.zip) |
+| **Windows** (`x86_64`) | [`vektor-v0.3.2-windows-x86_64-setup.exe`](https://github.com/Quorx0028/vektor/releases/download/v0.3.2/vektor-v0.3.2-windows-x86_64-setup.exe) | [`vektor-v0.3.2-windows-x86_64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.2/vektor-v0.3.2-windows-x86_64.zip) |
+| **Linux** (`x86_64`) | [`vektor-v0.3.2-linux-x86_64.tar.gz`](https://github.com/Quorx0028/vektor/releases/download/v0.3.2/vektor-v0.3.2-linux-x86_64.tar.gz) | Run `./install_default.sh` after extracting |
 
 > [!TIP]
 > The built-in updater verifies **HTTPS origin + SHA-256** before staging releases. Dev pre-releases are off by default and can be toggled in **Settings -> Updates**.
 
-### What's New in v0.3.1
+### What's New in v0.3.2
 
 - **Drop Shelf durability:** Settings are now written atomically with `fsync` + parent-dir sync, and a `settings.json.bak` last-known-good copy is kept so the shelf (and all settings) survive hard crashes, force-quits, and OS reboots.
 - **Sidebar context menu:** Right-click any standard folder (Documents, Downloads, etc.) in the sidebar and pin/unpin it to Favorites without opening it first.
 - **Folder preview contents:** Previewing a folder now lists its contents (names, sizes, icons, up to 300 items) instead of only a item count and scanned size.
 - **Settings hardening:** Durable atomic settings writes with backup recovery across all platforms (macOS, Windows, Linux).
+
+### What's New in v0.3.2
+
+- **Auto-update extractor fix (macOS):** the staged `.zip` from GitHub Releases is now extracted with `ditto` (no `-k`, which only handles xar/PKG) plus `unzip` fallback, so auto-update actually unpacks on Apple Silicon.
+- **Auto-update `.dmg` support:** macOS disk images are mounted via `hdiutil` and the app bundle is copied out.
 
 ### What's New in v0.3.0
 
@@ -198,30 +203,31 @@ sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev 
 
 ## Русский
 
-### Скачать v0.3.1
+### Скачать v0.3.2
 
 | Платформа | Установщик / Архив | Портативная версия |
 |---|---|---|
-| **macOS** (Apple Silicon) | [`vektor-v0.3.1-macos-arm64.dmg`](https://github.com/Quorx0028/vektor/releases/download/v0.3.1/vektor-v0.3.1-macos-arm64.dmg) | [`vektor-v0.3.1-macos-arm64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.1/vektor-v0.3.1-macos-arm64.zip) |
-| **Windows** (`x86_64`) | [`vektor-v0.3.1-windows-x86_64-setup.exe`](https://github.com/Quorx0028/vektor/releases/download/v0.3.1/vektor-v0.3.1-windows-x86_64-setup.exe) | [`vektor-v0.3.1-windows-x86_64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.1/vektor-v0.3.1-windows-x86_64.zip) |
-| **Linux** (`x86_64`) | [`vektor-v0.3.1-linux-x86_64.tar.gz`](https://github.com/Quorx0028/vektor/releases/download/v0.3.1/vektor-v0.3.1-linux-x86_64.tar.gz) | `./install_default.sh` внутри архива |
+| **macOS** (Apple Silicon) | [`vektor-v0.3.2-macos-arm64.dmg`](https://github.com/Quorx0028/vektor/releases/download/v0.3.2/vektor-v0.3.2-macos-arm64.dmg) | [`vektor-v0.3.2-macos-arm64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.2/vektor-v0.3.2-macos-arm64.zip) |
+| **Windows** (`x86_64`) | [`vektor-v0.3.2-windows-x86_64-setup.exe`](https://github.com/Quorx0028/vektor/releases/download/v0.3.2/vektor-v0.3.2-windows-x86_64-setup.exe) | [`vektor-v0.3.2-windows-x86_64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.2/vektor-v0.3.2-windows-x86_64.zip) |
+| **Linux** (`x86_64`) | [`vektor-v0.3.2-linux-x86_64.tar.gz`](https://github.com/Quorx0028/vektor/releases/download/v0.3.2/vektor-v0.3.2-linux-x86_64.tar.gz) | `./install_default.sh` внутри архива |
 
 > [!TIP]
 > Встроенный апдейтер проверяет **домен HTTPS + SHA-256** перед установкой обновлений. Экспериментальный канал `-dev` выключен по умолчанию и включается в **Настройки -> Обновления**.
 
-### Что нового в v0.3.1
+### Что нового в v0.3.2
 
-- **Надёжность полки:** настройки теперь пишутся атомарно с `fsync` и синхронизацией каталога, плюс хранится резервная копия `settings.json.bak` — полка и все настройки переживают аварийный выход, форсированное закрытие и перезагрузку ОС.
-- **Контекстное меню сайдбара:** правый клик на любую стандартную папку (Документы, Загрузки и др.) в боковом меню — закрепить/открепить в Избранном, не открывая папку.
-- **Превью папок:** при предпросмотре папки теперь показывается список её содержимого (имена, размеры, иконки, до 300 элементов), а не только количество и сканированный размер.
-- **Жёсткость настроек:** атомарная запись с резервной копией на macOS, Windows и Linux.
+- **Исправление автообновления (macOS):** `.zip` с GitHub Releases теперь распаковывается через `ditto` без `-k` (флаг `-k` только для xar/PKG), плюс fallback на `unzip` — автообновление реально распаковывает на Apple Silicon.
+- **Автообновление из `.dmg`:** macOS-образ монтируется через `hdiutil`, приложение копируется из образа.
+- **Надёжность полки:** настройки пишутся атомарно с `fsync`, плюс резервная копия `settings.json.bak` — переживает аварийный выход и перезагрузку ОС.
+- **Контекстное меню сайдбара:** ПКМ на стандартную папку (Документы, Загрузки и др.) — закрепить/открепить в Избранном.
+- **Превью папок:** список содержимого (имена, размеры, иконки, до 300 элементов).
 
 ### Что нового в v0.3.0
 
 - **Постоянная полка (Drop Shelf):** список файлов на полке и её состояние атомарно сохраняются на диск при каждом изменении и при выходе — всё остаётся на месте после перезапуска и перезагрузки ОС.
 - **Умный выход с извлечённых дисков:** при извлечении флешки, внешнего диска или `.dmg` (включая открытые архивы и фоновые вкладки) Vektor обновляет список дисков и спокойно возвращает на **Главную** или в ближайшую доступную папку вместо пустого экрана с ошибкой ОС.
 - **Градиентные и RGB-акценты:** добавлены статичный **двухцветный градиент** и плавный **RGB-режим** с HSV/Hex-палитрой и автоматической контрастностью текста.
-- **Аудит и 269 тестов:** защита от зависаний на FIFO (`O_NONBLOCK`), гонок в `/tmp` (приватные `0o700` temp-каталоги), Zip Slip / TAR-бомб / UTF-8 паник и потерь при циклических переименованиях.
+- **Аудит и 270 тестов:** защита от зависаний на FIFO (`O_NONBLOCK`), гонок в `/tmp` (приватные `0o700` temp-каталоги), Zip Slip / TAR-бомб / UTF-8 паник и потерь при циклических переименованиях.
 
 ### Основные возможности
 
