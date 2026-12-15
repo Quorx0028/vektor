@@ -4,18 +4,188 @@
 
 # Vektor `v0.3.0`
 
-**Быстрый кроссплатформенный файловый менеджер с поиском на чистом Assembly SIMD.**  
-*Fast cross-platform desktop file manager powered by pure Assembly SIMD search.*
+**Fast, quiet cross-platform file manager powered by pure Assembly SIMD search.**  
+*Быстрый кроссплатформенный файловый менеджер с поиском на чистом Assembly SIMD.*
 
 [![Release v0.3.0](https://img.shields.io/badge/release-v0.3.0-3b82f6?style=for-the-badge)](https://github.com/Quorx0028/vektor/releases/tag/v0.3.0)
 [![Platforms](https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux-475569?style=for-the-badge)](https://github.com/Quorx0028/vektor/releases/tag/v0.3.0)
-[![Tests](https://img.shields.io/badge/tests-269%20passed-16a34a?style=for-the-badge)](#%D1%81%D0%B1%D0%BE%D1%80%D0%BA%D0%B0-%D0%B8%D0%B7-%D0%B8%D1%81%D1%85%D0%BE%D0%B4%D0%BD%D0%B8%D0%BA%D0%BE%D0%B2)
-[![Languages](https://img.shields.io/badge/i18n-25%20languages-8b5cf6?style=for-the-badge)](#%D1%80%D1%83%D1%81%D1%81%D0%BA%D0%B8%D0%B9)
-[![MIT](https://img.shields.io/badge/license-MIT-22c55e?style=for-the-badge)](LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-2024-ea580c?style=for-the-badge)](https://www.rust-lang.org/)
+[![Tests](https://img.shields.io/badge/tests-269%20passed-16a34a?style=for-the-badge)](#build-from-source)
+[![i18n](https://img.shields.io/badge/i18n-25%20languages-8b5cf6?style=for-the-badge)](#english)
+[![License: MIT](https://img.shields.io/badge/license-MIT-22c55e?style=for-the-badge)](LICENSE)
 
-[Скачать v0.3.0](#%D1%81%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C-v030) · [Что нового](#%D1%87%D1%82%D0%BE-%D0%BD%D0%BE%D0%B2%D0%BE%D0%B3%D0%BE-%D0%B2-v030) · [Архитектура](#%D0%B0%D1%80%D1%85%D0%B8%D1%82%D0%B5%D0%BA%D1%82%D1%83%D1%80%D0%B0) · [English](#english)
+<br/>
+
+**[English](#english)** &nbsp;·&nbsp; **[Русский](#%D1%80%D1%83%D1%81%D1%81%D0%BA%D0%B8%D0%B9)** &nbsp;·&nbsp; **[Download v0.3.0](https://github.com/Quorx0028/vektor/releases/tag/v0.3.0)**
+
+<br/>
+
+<img src="assets/showcase-workspace.svg" alt="Vektor v0.3.0 Workspace Preview" width="880" />
+
+<br/>
+
+<img src="assets/showcase-themes.svg" alt="Vektor v0.3.0 Customization and Hardening" width="880" />
 
 </div>
+
+---
+
+## English
+
+### Download v0.3.0
+
+| Platform | Installer / Package | Portable / Notes |
+|---|---|---|
+| **macOS** (Apple Silicon) | [`vektor-v0.3.0-macos-arm64.dmg`](https://github.com/Quorx0028/vektor/releases/download/v0.3.0/vektor-v0.3.0-macos-arm64.dmg) | [`vektor-v0.3.0-macos-arm64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.0/vektor-v0.3.0-macos-arm64.zip) |
+| **Windows** (`x86_64`) | [`vektor-v0.3.0-windows-x86_64-setup.exe`](https://github.com/Quorx0028/vektor/releases/download/v0.3.0/vektor-v0.3.0-windows-x86_64-setup.exe) | [`vektor-v0.3.0-windows-x86_64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.0/vektor-v0.3.0-windows-x86_64.zip) |
+| **Linux** (`x86_64`) | [`vektor-v0.3.0-linux-x86_64.tar.gz`](https://github.com/Quorx0028/vektor/releases/download/v0.3.0/vektor-v0.3.0-linux-x86_64.tar.gz) | Run `./install_default.sh` after extracting |
+
+> [!TIP]
+> The built-in updater verifies **HTTPS origin + SHA-256** before staging releases. Dev pre-releases are off by default and can be toggled in **Settings -> Updates**.
+
+### What's New in v0.3.0
+
+- **Persistent Drop Shelf:** Shelf items and open state save atomically on every edit and exit — surviving app restarts and OS reboots.
+- **Graceful Ejected Drive Recovery:** Ejecting a USB stick, external volume, or `.dmg` (including open archives and background tabs) refreshes drives and falls back cleanly to **Home** or the nearest available parent instead of showing a raw OS error.
+- **Gradient & RGB Accents:** Static two-color **Gradient** and smooth **RGB** accents with HSV/Hex color picker and automatic text contrast clamping.
+- **Security Audit & 269 Tests:** Hardened against FIFO blocking (`O_NONBLOCK`), `/tmp` races (`0o700` private temp dirs), Zip Slip / TAR bombs / UTF-8 panics, and cyclic rename swaps.
+
+### Core Capabilities
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+#### Assembly SIMD Search
+- Compact `VKTRIDX2` binary index + live FS watcher
+- AArch64 NEON & x86_64 SSE2 kernels (`find_ascii_ci`)
+- Filename, glob, filter DSL, and full-text content search
+
+</td>
+<td width="50%" valign="top">
+
+#### Dual-Pane Workspace
+- Tabs & side-by-side Split View (<kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>\</kbd>)
+- Persistent side **Drop Shelf** with 1-click `.zip` packing
+- Colored folders preserved across moves and renames
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+#### Quick Preview (<kbd>Space</kbd>)
+- **PDF:** Book, continuous Scroll, and Text modes with zoom
+- **Docs:** `.docx`, `.odt`, `.pptx`, `.odp`, `.rtf`, `.xlsx`, `.ods`, `.csv`
+- **Code & Media:** syntax highlighting, hex dump, paused audio/video
+
+</td>
+<td width="50%" valign="top">
+
+#### Archives & Batch Tools
+- Browse `.zip`, `.tar`, `.tar.gz`/`.tgz` like folders + Zip64
+- Batch rename (`{name}`, `{n}`) with <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Z</kbd> undo
+- Background folder size scanner & native OS drag-and-drop
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+#### UI & Ergonomics
+- Tile icons `24–72 px`, name truncation `12–64 chars`
+- Row density, compact toolbar, `128 px` mipmapped OS icons
+- Opt-in async photo & video thumbnails
+
+</td>
+<td width="50%" valign="top">
+
+#### 25 Languages & Privacy
+- Fluent (`.ftl`) with CLDR plurals + CJK system font fallback
+- Non-blocking `O_NONBLOCK` I/O & isolated temp directories
+- Zero telemetry, zero ads, zero cloud upsells
+
+</td>
+</tr>
+</table>
+
+### Architecture
+
+```mermaid
+flowchart LR
+    UI["egui UI (app.rs / theme.rs / icons.rs)"] --> Nav["FS, Archives & Drives (fs_ops / archive / drives)"]
+    UI --> Search["Instant Search (search.rs)"]
+    Search --> Index["VKTRIDX2 Index + FS Watcher (indexer.rs)"]
+    Index --> SIMD["Assembly SIMD: AArch64 NEON / x86_64 SSE2"]
+    UI --> Preview["Quick Preview (preview / pdf / docs / syntax / media / thumbs)"]
+    UI --> State["Persistent State (settings.rs + Drop Shelf)"]
+    UI --> Updater["HTTPS + SHA-256 Updater (updater.rs)"]
+```
+
+<details>
+<summary><b>Search Filters</b> &nbsp;·&nbsp; <b>Keyboard Shortcuts</b> &nbsp;·&nbsp; <b>Project Layout</b> &nbsp;·&nbsp; <b>Build from Source</b></summary>
+
+#### Search Filters
+| Query | Behavior |
+|---|---|
+| `report` | Substring match ranked by exact -> prefix -> contains |
+| `^report` | Filename starts strictly with `report` |
+| `*.pdf` or `ext:jpg,png` | Glob pattern or extension list |
+| `size:>50mb` / `size:<10kb` | File size filter (`b`, `kb`, `mb`, `gb`, `tb`) |
+| `date:today` / `date:7d` / `date:24h` | Modified within timeframe (or `YYYY-MM-DD`) |
+| `in:"TODO"` | Full-text content search with matching line snippet |
+
+#### Keyboard Shortcuts
+| Shortcut | Action |
+|---|---|
+| <kbd>Space</kbd> | Toggle Quick Preview |
+| <kbd>Ctrl</kbd>/<kbd>Cmd</kbd> + <kbd>\</kbd> | Toggle Split View |
+| <kbd>Ctrl</kbd>/<kbd>Cmd</kbd> + <kbd>T</kbd> / <kbd>W</kbd> | New tab / Close tab |
+| <kbd>Ctrl</kbd>/<kbd>Cmd</kbd> + <kbd>F</kbd> / <kbd>L</kbd> | Focus search / Edit path |
+| <kbd>Ctrl</kbd>/<kbd>Cmd</kbd> + <kbd>C</kbd> / <kbd>X</kbd> / <kbd>V</kbd> | Copy / Cut / Paste |
+| <kbd>F2</kbd> / <kbd>Ctrl</kbd>+<kbd>Z</kbd> | Single or batch rename / Undo rename |
+| <kbd>Ctrl</kbd>/<kbd>Cmd</kbd> + <kbd>Shift</kbd> + <kbd>N</kbd> | New folder |
+| <kbd>Delete</kbd> / <kbd>Shift</kbd>+<kbd>Delete</kbd> | Move to Trash / Delete permanently |
+| <kbd>Ctrl</kbd>/<kbd>Cmd</kbd> + <kbd>H</kbd> or <kbd>.</kbd> | Show / hide hidden files |
+
+#### Project Layout
+```text
+src/
+├── asm/          # AArch64 NEON & x86_64 SSE2 kernels (find_ascii_ci, has_non_ascii, has_nul, BGRA->RGBA)
+├── ui/           # App shell (app.rs), vector icons (icons.rs), theme & gradient engine (theme.rs)
+├── archive.rs    # ZIP / Zip64 / TAR / TAR.GZ browsing, extraction, compression
+├── dnd.rs        # Native macOS / Windows COM / Linux drag-and-drop & clipboard
+├── docs.rs       # DOCX, ODT, PPTX, ODP, RTF, XLSX, ODS, CSV/TSV & PDF text extraction
+├── drives.rs     # Cross-platform volume discovery, byte formatting, disk space checks
+├── fs_ops.rs     # Directory reading, batch rename/undo, copy/move/trash, O_NONBLOCK opens
+├── i18n.rs       # Fluent (.ftl) parser, CLDR plural rules, 25 languages
+├── indexer.rs    # Parallel filesystem scanner, VKTRIDX2 cache, notify watcher
+├── jobs.rs       # Background copy/move/delete/compress/extract & folder size workers
+├── media.rs      # AVFoundation / Win32 MCI / Linux mpv audio & video playback
+├── os_icons.rs   # Native OS file-type icon fetcher with bounded GPU texture cache
+├── pdf.rs        # Multi-threaded PDF page renderer (CoreGraphics / pdftoppm)
+├── preview.rs    # Quick Preview orchestration & bounded RGBA texture decoding
+├── search.rs     # Query DSL parser, incremental candidate narrowing, content search
+├── settings.rs   # JSON settings, Drop Shelf persistence, folder colors, channel preferences
+├── syntax.rs     # Tokenizer, Markdown renderer, hex dump formatter
+├── thumbs.rs     # Opt-in async photo/video thumbnail worker with LRU cache
+└── updater.rs    # GitHub Releases updater with HTTPS + SHA-256 verification
+```
+
+#### Build from Source
+```bash
+git clone https://github.com/Quorx0028/vektor.git
+cd vektor
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo build --release
+```
+Debian/Ubuntu dependencies:
+```bash
+sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libgtk-3-dev libfontconfig1-dev
+```
+
+</details>
 
 ---
 
@@ -29,79 +199,74 @@
 | **Windows** (`x86_64`) | [`vektor-v0.3.0-windows-x86_64-setup.exe`](https://github.com/Quorx0028/vektor/releases/download/v0.3.0/vektor-v0.3.0-windows-x86_64-setup.exe) | [`vektor-v0.3.0-windows-x86_64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.0/vektor-v0.3.0-windows-x86_64.zip) |
 | **Linux** (`x86_64`) | [`vektor-v0.3.0-linux-x86_64.tar.gz`](https://github.com/Quorx0028/vektor/releases/download/v0.3.0/vektor-v0.3.0-linux-x86_64.tar.gz) | `./install_default.sh` внутри архива |
 
-> Встроенный апдейтер проверяет релизы на GitHub с верификацией **HTTPS + SHA-256**. Канал `-dev` выключен по умолчанию и включается в **Настройки -> Обновления**.
-
----
+> [!TIP]
+> Встроенный апдейтер проверяет **домен HTTPS + SHA-256** перед установкой обновлений. Экспериментальный канал `-dev` выключен по умолчанию и включается в **Настройки -> Обновления**.
 
 ### Что нового в v0.3.0
 
-- **Постоянная полка (Drop Shelf):** список файлов на полке и её состояние сохраняются на диск при каждом изменении и при выходе — всё остаётся на месте после перезапуска и перезагрузки ОС.
+- **Постоянная полка (Drop Shelf):** список файлов на полке и её состояние атомарно сохраняются на диск при каждом изменении и при выходе — всё остаётся на месте после перезапуска и перезагрузки ОС.
 - **Умный выход с извлечённых дисков:** при извлечении флешки, внешнего диска или `.dmg` (включая открытые архивы и фоновые вкладки) Vektor обновляет список дисков и спокойно возвращает на **Главную** или в ближайшую доступную папку вместо пустого экрана с ошибкой ОС.
-- **Акцентные темы:** добавлены статичный **двухцветный градиент** и плавный **RGB-режим** с автоматической контрастностью текста и HSV/Hex-палитрой.
-- **Аудит и тесты:** проведена полная проверка безопасности и надёжности (`O_NONBLOCK` против FIFO-зависаний, приватные `0o700` temp-каталоги, защита от Zip Slip / TAR-бомб / UTF-8 паник, двухфазный откат переименований), покрытие доведено до **269 unit-тестов**.
+- **Градиентные и RGB-акценты:** добавлены статичный **двухцветный градиент** и плавный **RGB-режим** с HSV/Hex-палитрой и автоматической контрастностью текста.
+- **Аудит и 269 тестов:** защита от зависаний на FIFO (`O_NONBLOCK`), гонок в `/tmp` (приватные `0o700` temp-каталоги), Zip Slip / TAR-бомб / UTF-8 паник и потерь при циклических переименованиях.
 
----
-
-### Главные возможности
+### Основные возможности
 
 <table>
 <tr>
 <td width="50%" valign="top">
 
-**Поиск на Assembly SIMD**
-- Бинарный индекс `VKTRIDX2` + фоновый FS watcher
+#### Поиск на Assembly SIMD
+- Компактный бинарный индекс `VKTRIDX2` + фоновый FS watcher
 - Ядра AArch64 NEON и x86_64 SSE2 (`find_ascii_ci`)
-- Поиск по имени, шаблонам и содержимому файлов
+- Поиск по имени, маскам, фильтрам и тексту внутри файлов
 
 </td>
 <td width="50%" valign="top">
 
-**Рабочее пространство**
-- Вкладки, две панели рядом (`Ctrl/Cmd + \`)
-- Постоянная боковая полка Drop Shelf (`.zip` в 1 клик)
-- Цветные папки (цвет переносится при move/rename)
+#### Двухпанельное пространство
+- Вкладки и две панели рядом (<kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>\</kbd>)
+- Постоянная боковая **полка Drop Shelf** со сжатием в `.zip`
+- Цветные папки, сохраняющие цвет при переносе и переименовании
 
 </td>
 </tr>
 <tr>
 <td width="50%" valign="top">
 
-**Быстрый просмотр (`Пробел`)**
-- **PDF:** книга, лента или текст с поиском и зумом
+#### Быстрый просмотр (<kbd>Пробел</kbd>)
+- **PDF:** режим книги, лента или извлечённый текст с зумом
 - **Офис:** `.docx`, `.odt`, `.pptx`, `.odp`, `.rtf`, `.xlsx`, `.ods`, `.csv`
-- **Код и медиа:** подсветка синтаксиса, hex-дамп, аудио/видео (всегда на паузе)
+- **Код и медиа:** подсветка синтаксиса, hex-дамп, аудио/видео на паузе
 
 </td>
 <td width="50%" valign="top">
 
-**Архивы и массовые операции**
+#### Архивы и пакетные инструменты
 - Просмотр `.zip`, `.tar`, `.tar.gz`/`.tgz` как папок + Zip64
-- Пакетное переименование (`{name}`, `{n}`) с отменой `Ctrl/Cmd + Z`
-- Фоновый подсчёт размеров подпапок и нативный Drag-and-Drop
+- Пакетное переименование (`{name}`, `{n}`) с отменой <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Z</kbd>
+- Фоновый расчёт размеров папок и нативный Drag-and-Drop
 
 </td>
 </tr>
 <tr>
 <td width="50%" valign="top">
 
-**Тонкая настройка UI**
-- Размер иконок в плитках (`24–72 px`) и длина имён (`12–64`)
-- Плотность строк, компактная панель, чёткие OS-иконки (`128 px`)
-- Опциональные миниатюры для фото и видео
+#### Интерфейс и эргономика
+- Размер иконок в плитках `24–72 px`, длина имён `12–64` символов
+- Плотность строк, компактная панель, чёткие OS-иконки `128 px`
+- Опциональные асинхронные миниатюры для фото и видео
 
 </td>
 <td width="50%" valign="top">
 
-**25 языков и надёжность**
+#### 25 языков и приватность
 - Fluent (`.ftl`) с правилами CLDR + автоподбор CJK-шрифтов
-- Zero-blocking I/O (`O_NONBLOCK`) и изоляция временных папок
-- Ноль телеметрии, ноль рекламы
+- Неблокирующее чтение `O_NONBLOCK` и изолированные temp-папки
+- Ноль телеметрии, ноль рекламы, ноль облачных подписок
 
 </td>
 </tr>
 </table>
-
----
 
 ### Архитектура
 
@@ -116,14 +281,11 @@ flowchart LR
     UI --> Updater["Апдейтер HTTPS + SHA-256 (updater.rs)"]
 ```
 
----
-
-### Справочник (раскрывается по клику)
-
 <details>
-<summary><b>Фильтры поиска</b> — <code>^prefix</code>, <code>ext:</code>, <code>size:</code>, <code>date:</code>, <code>in:</code></summary>
+<summary><b>Фильтры поиска</b> &nbsp;·&nbsp; <b>Горячие клавиши</b> &nbsp;·&nbsp; <b>Структура проекта</b> &nbsp;·&nbsp; <b>Сборка из исходников</b></summary>
 
-| Запрос | Описание |
+#### Фильтры поиска
+| Запрос | Что делает |
 |---|---|
 | `report` | Поиск по подстроке (ранжирование: точное -> префикс -> вхождение) |
 | `^report` | Имя начинается строго с `report` |
@@ -132,28 +294,44 @@ flowchart LR
 | `date:today` / `date:7d` / `date:24h` | Дата изменения (или `YYYY-MM-DD`) |
 | `in:"TODO"` | Поиск текста внутри файлов с предпросмотром строки |
 
-</details>
-
-<details>
-<summary><b>Горячие клавиши</b> — основные комбинации</summary>
-
+#### Горячие клавиши
 | Клавиши | Действие |
 |---|---|
-| `Пробел` | Быстрый просмотр |
-| `Ctrl/Cmd + \` | Две панели рядом |
-| `Ctrl/Cmd + T` / `W` | Новая вкладка / закрыть вкладку |
-| `Ctrl/Cmd + F` / `L` | Поиск / строка пути |
-| `Ctrl/Cmd + C` / `X` / `V` | Копировать / вырезать / вставить |
-| `F2` / `Ctrl/Cmd + Z` | Переименовать (один или группу) / отменить |
-| `Ctrl/Cmd + Shift + N` | Новая папка |
-| `Delete` / `Shift + Delete` | В корзину / удалить навсегда |
-| `Ctrl/Cmd + H` или `Ctrl/Cmd + .` | Скрытые файлы |
+| <kbd>Пробел</kbd> | Открыть / закрыть быстрый просмотр |
+| <kbd>Ctrl</kbd>/<kbd>Cmd</kbd> + <kbd>\</kbd> | Включить / выключить две панели рядом |
+| <kbd>Ctrl</kbd>/<kbd>Cmd</kbd> + <kbd>T</kbd> / <kbd>W</kbd> | Новая вкладка / закрыть вкладку |
+| <kbd>Ctrl</kbd>/<kbd>Cmd</kbd> + <kbd>F</kbd> / <kbd>L</kbd> | Поиск / ввод пути |
+| <kbd>Ctrl</kbd>/<kbd>Cmd</kbd> + <kbd>C</kbd> / <kbd>X</kbd> / <kbd>V</kbd> | Копировать / вырезать / вставить |
+| <kbd>F2</kbd> / <kbd>Ctrl</kbd>+<kbd>Z</kbd> | Переименовать (один или группу) / отменить |
+| <kbd>Ctrl</kbd>/<kbd>Cmd</kbd> + <kbd>Shift</kbd> + <kbd>N</kbd> | Новая папка |
+| <kbd>Delete</kbd> / <kbd>Shift</kbd>+<kbd>Delete</kbd> | В корзину / удалить навсегда |
+| <kbd>Ctrl</kbd>/<kbd>Cmd</kbd> + <kbd>H</kbd> или <kbd>.</kbd> | Показать / скрыть скрытые файлы |
 
-</details>
+#### Структура проекта
+```text
+src/
+├── asm/          # Ядра AArch64 NEON и x86_64 SSE2 (find_ascii_ci, has_non_ascii, has_nul, BGRA->RGBA)
+├── ui/           # Оболочка приложения (app.rs), векторные иконки (icons.rs), темы и градиенты (theme.rs)
+├── archive.rs    # Просмотр, извлечение и создание ZIP / Zip64 / TAR / TAR.GZ
+├── dnd.rs        # Нативный Drag-and-Drop и буфер обмена (macOS / Windows COM / Linux)
+├── docs.rs       # Парсинг DOCX, ODT, PPTX, ODP, RTF, XLSX, ODS, CSV/TSV и текста PDF
+├── drives.rs     # Список дисков, форматирование размеров, проверка свободного места
+├── fs_ops.rs     # Чтение каталогов, пакетное переименование/откат, копирование, O_NONBLOCK
+├── i18n.rs       # Парсер Fluent (.ftl), правила CLDR и 25 языков
+├── indexer.rs    # Параллельный сканер ФС, бинарный кэш VKTRIDX2 и FS watcher
+├── jobs.rs       # Фоновые задачи копирования, переноса, удаления, сжатия и размеров папок
+├── media.rs      # Воспроизведение аудио/видео (AVFoundation / Win32 MCI / Linux mpv)
+├── os_icons.rs   # Системные иконки типов файлов с ограниченным GPU-кэшем
+├── pdf.rs        # Многопоточный рендерер страниц PDF (CoreGraphics / pdftoppm)
+├── preview.rs    # Оркестрация быстрого просмотра и безопасная загрузка текстур
+├── search.rs     # Парсер поисковых фильтров, сужение кандидатов и поиск внутри файлов
+├── settings.rs   # Настройки JSON, сохранение Drop Shelf, цвета папок и канал обновлений
+├── syntax.rs     # Подсветка синтаксиса, рендер Markdown и hex-дамп
+├── thumbs.rs     # Опциональные миниатюры фото/видео с LRU-кэшем
+└── updater.rs    # Обновление через GitHub Releases с проверкой HTTPS и SHA-256
+```
 
-<details id="сборка-из-исходников">
-<summary><b>Сборка из исходников</b> — Rust 2024 + тесты</summary>
-
+#### Сборка из исходников
 ```bash
 git clone https://github.com/Quorx0028/vektor.git
 cd vektor
@@ -161,9 +339,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build --release
 ```
-
-Для Ubuntu/Debian дополнительно:
-
+Зависимости для Debian/Ubuntu:
 ```bash
 sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libgtk-3-dev libfontconfig1-dev
 ```
@@ -172,123 +348,8 @@ sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev 
 
 ---
 
-## English
+<div align="center">
 
-### Download v0.3.0
+MIT License — see [LICENSE](LICENSE)
 
-| Platform | Installer / Package | Portable / Notes |
-|---|---|---|
-| **macOS** (Apple Silicon) | [`vektor-v0.3.0-macos-arm64.dmg`](https://github.com/Quorx0028/vektor/releases/download/v0.3.0/vektor-v0.3.0-macos-arm64.dmg) | [`vektor-v0.3.0-macos-arm64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.0/vektor-v0.3.0-macos-arm64.zip) |
-| **Windows** (`x86_64`) | [`vektor-v0.3.0-windows-x86_64-setup.exe`](https://github.com/Quorx0028/vektor/releases/download/v0.3.0/vektor-v0.3.0-windows-x86_64-setup.exe) | [`vektor-v0.3.0-windows-x86_64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.0/vektor-v0.3.0-windows-x86_64.zip) |
-| **Linux** (`x86_64`) | [`vektor-v0.3.0-linux-x86_64.tar.gz`](https://github.com/Quorx0028/vektor/releases/download/v0.3.0/vektor-v0.3.0-linux-x86_64.tar.gz) | Run `./install_default.sh` after extracting |
-
-> Built-in auto-updater verifies **HTTPS + SHA-256** before staging updates. Dev pre-releases are opt-in under **Settings -> Updates**.
-
----
-
-### What's New in v0.3.0
-
-- **Persistent Drop Shelf:** Shelf items and open state are persisted atomically to disk on every edit and exit — surviving app restarts and OS reboots.
-- **Graceful Ejected Drive Recovery:** Ejecting a USB stick, external volume, or `.dmg` (even while browsing inside an archive or background tab) refreshes drives and falls back cleanly to **Home** or the nearest available parent instead of leaving an OS error message.
-- **Gradient & RGB Accents:** Static two-color **Gradient** and smooth **RGB** theme modes with automatic foreground contrast clamping and HSV/Hex picker.
-- **Security Audit & Test Suite:** Non-blocking file opens (`O_NONBLOCK`) against FIFO hangs, private `0o700` temp subdirs, Zip Slip / TAR-bomb / UTF-8 panic hardening, two-phase cyclic rename undo, and **269 passing unit tests**.
-
----
-
-### Highlights
-
-<table>
-<tr>
-<td width="50%" valign="top">
-
-**Assembly SIMD Search**
-- Compact `VKTRIDX2` binary index + live FS watcher
-- AArch64 NEON & x86_64 SSE2 kernels (`find_ascii_ci`)
-- Filename, glob, filter DSL, and full-text content search
-
-</td>
-<td width="50%" valign="top">
-
-**Fast Dual-Pane Workspace**
-- Tabs & side-by-side Split View (`Ctrl/Cmd + \`)
-- Persistent side Drop Shelf with 1-click `.zip` packing
-- Colored folders that survive moves and renames
-
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
-
-**Quick Preview (`Space`)**
-- **PDF:** Book, continuous Scroll, and Text modes with zoom
-- **Docs:** `.docx`, `.odt`, `.pptx`, `.odp`, `.rtf`, `.xlsx`, `.ods`, `.csv`
-- **Code & Media:** syntax highlighting, hex dump, paused audio/video
-
-</td>
-<td width="50%" valign="top">
-
-**Archives & Batch Tools**
-- Browse `.zip`, `.tar`, `.tar.gz`/`.tgz` as folders + Zip64
-- Batch rename (`{name}`, `{n}`) with `Ctrl/Cmd + Z` undo
-- Background folder size scanner & native OS drag-and-drop
-
-</td>
-</tr>
-</table>
-
----
-
-### Quick Reference
-
-<details>
-<summary><b>Search Filters</b> &nbsp;|&nbsp; <b>Keyboard Shortcuts</b> &nbsp;|&nbsp; <b>Project Layout</b> &nbsp;|&nbsp; <b>Build from Source</b></summary>
-
-#### Search Filters
-- `^report` — prefix match
-- `*.pdf` / `ext:jpg,png` — glob or extension list
-- `size:>50mb` — file size (`b`, `kb`, `mb`, `gb`, `tb`)
-- `date:today` / `date:7d` / `date:24h` — modified timeframe (or `YYYY-MM-DD`)
-- `in:"TODO"` — content search with line snippet
-
-#### Keyboard Shortcuts
-`Space` Quick Preview · `Ctrl/Cmd + \` Split View · `Ctrl/Cmd + T/W` Tabs · `Ctrl/Cmd + F` Search · `Ctrl/Cmd + L` Path · `F2` Rename · `Ctrl/Cmd + Z` Undo Rename · `Ctrl/Cmd + Shift + N` New Folder · `Delete` / `Shift+Delete` Trash / Delete · `Ctrl/Cmd + H` Hidden Files
-
-#### Project Layout
-```text
-src/
-├── asm/          # AArch64 NEON & x86_64 SSE2 kernels
-├── ui/           # app.rs, icons.rs, theme.rs
-├── archive.rs    # ZIP / Zip64 / TAR / TAR.GZ
-├── dnd.rs        # Native macOS / Windows COM / Linux DnD & clipboard
-├── docs.rs       # DOCX / ODT / PPTX / ODP / RTF / XLSX / ODS / CSV / PDF text
-├── drives.rs     # Cross-platform volume discovery & disk-space checks
-├── fs_ops.rs     # Directory reading, batch rename/undo, copy/move, O_NONBLOCK
-├── i18n.rs       # Fluent (.ftl) parser, CLDR plurals, 25 languages
-├── indexer.rs    # Parallel scanner, VKTRIDX2 cache, notify watcher
-├── jobs.rs       # Background copy/move/delete/compress/extract workers
-├── media.rs      # AVFoundation / Win32 MCI / Linux mpv playback
-├── os_icons.rs   # Native OS file-type icon cache
-├── pdf.rs        # CoreGraphics / pdftoppm page renderer
-├── preview.rs    # Quick Preview orchestration
-├── search.rs     # Query DSL & content scanner
-├── settings.rs   # Settings, Drop Shelf persistence, folder colors
-├── syntax.rs     # Syntax highlighter, Markdown, hex dump
-├── thumbs.rs     # Opt-in thumbnail worker with LRU cache
-└── updater.rs    # GitHub Releases updater with HTTPS + SHA-256
-```
-
-#### Build from Source
-```bash
-git clone https://github.com/Quorx0028/vektor.git
-cd vektor
-cargo clippy --all-targets -- -D warnings
-cargo test
-cargo build --release
-```
-Debian/Ubuntu dependencies: `sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libgtk-3-dev libfontconfig1-dev`
-
-</details>
-
-### License
-
-MIT — see [LICENSE](LICENSE).
+</div>
