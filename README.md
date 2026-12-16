@@ -2,13 +2,13 @@
 
 <img src="VektorLogo.png" alt="Vektor" width="104" height="104" />
 
-# Vektor `v0.3.5`
+# Vektor `v0.3.6`
 
 **Fast, quiet cross-platform file manager powered by pure Assembly SIMD search.**  
 *Быстрый кроссплатформенный файловый менеджер с поиском на чистом Assembly SIMD.*
 
-[![Release v0.3.5](https://img.shields.io/badge/release-v0.3.5-3b82f6?style=for-the-badge)](https://github.com/Quorx0028/vektor/releases/tag/v0.3.5)
-[![Platforms](https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux-475569?style=for-the-badge)](https://github.com/Quorx0028/vektor/releases/tag/v0.3.5)
+[![Release v0.3.6](https://img.shields.io/badge/release-v0.3.6-3b82f6?style=for-the-badge)](https://github.com/Quorx0028/vektor/releases/tag/v0.3.6)
+[![Platforms](https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux-475569?style=for-the-badge)](https://github.com/Quorx0028/vektor/releases/tag/v0.3.6)
 [![Rust](https://img.shields.io/badge/Rust-2024-ea580c?style=for-the-badge)](https://www.rust-lang.org/)
 [![Tests](https://img.shields.io/badge/tests-270%20passed-16a34a?style=for-the-badge)](#build-from-source)
 [![i18n](https://img.shields.io/badge/i18n-25%20languages-8b5cf6?style=for-the-badge)](#english)
@@ -16,15 +16,15 @@
 
 <br/>
 
-**[English](#english)** &nbsp;·&nbsp; **[Русский](#%D1%80%D1%83%D1%81%D1%81%D0%BA%D0%B8%D0%B9)** &nbsp;·&nbsp; **[Download v0.3.5](https://github.com/Quorx0028/vektor/releases/tag/v0.3.5)**
+**[English](#english)** &nbsp;·&nbsp; **[Русский](#%D1%80%D1%83%D1%81%D1%81%D0%BA%D0%B8%D0%B9)** &nbsp;·&nbsp; **[Download v0.3.6](https://github.com/Quorx0028/vektor/releases/tag/v0.3.6)**
 
 <br/>
 
-<img src="assets/showcase-workspace.svg" alt="Vektor v0.3.5 Workspace Preview" width="880" />
+<img src="assets/showcase-workspace.svg" alt="Vektor v0.3.6 Workspace Preview" width="880" />
 
 <br/>
 
-<img src="assets/showcase-themes.svg" alt="Vektor v0.3.5 Customization and Hardening" width="880" />
+<img src="assets/showcase-themes.svg" alt="Vektor v0.3.6 Customization and Hardening" width="880" />
 
 </div>
 
@@ -32,19 +32,20 @@
 
 ## English
 
-### Download v0.3.5
+### Download v0.3.6
 
 | Platform | Installer / Package | Portable / Notes |
 |---|---|---|
-| **macOS** (Apple Silicon) | [`vektor-v0.3.5-macos-arm64.dmg`](https://github.com/Quorx0028/vektor/releases/download/v0.3.5/vektor-v0.3.5-macos-arm64.dmg) | [`vektor-v0.3.5-macos-arm64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.5/vektor-v0.3.5-macos-arm64.zip) |
-| **Windows** (`x86_64`) | [`vektor-v0.3.5-windows-x86_64-setup.exe`](https://github.com/Quorx0028/vektor/releases/download/v0.3.5/vektor-v0.3.5-windows-x86_64-setup.exe) | [`vektor-v0.3.5-windows-x86_64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.5/vektor-v0.3.5-windows-x86_64.zip) |
-| **Linux** (`x86_64`) | [`vektor-v0.3.5-linux-x86_64.tar.gz`](https://github.com/Quorx0028/vektor/releases/download/v0.3.5/vektor-v0.3.5-linux-x86_64.tar.gz) | Run `./install_default.sh` after extracting |
+| **macOS** (Apple Silicon) | [`vektor-v0.3.6-macos-arm64.dmg`](https://github.com/Quorx0028/vektor/releases/download/v0.3.6/vektor-v0.3.6-macos-arm64.dmg) | [`vektor-v0.3.6-macos-arm64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.6/vektor-v0.3.6-macos-arm64.zip) |
+| **Windows** (`x86_64`) | [`vektor-v0.3.6-windows-x86_64-setup.exe`](https://github.com/Quorx0028/vektor/releases/download/v0.3.6/vektor-v0.3.6-windows-x86_64-setup.exe) | [`vektor-v0.3.6-windows-x86_64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.6/vektor-v0.3.6-windows-x86_64.zip) |
+| **Linux** (`x86_64`) | [`vektor-v0.3.6-linux-x86_64.tar.gz`](https://github.com/Quorx0028/vektor/releases/download/v0.3.6/vektor-v0.3.6-linux-x86_64.tar.gz) | Run `./install_default.sh` after extracting |
 
 > [!TIP]
 > The built-in updater verifies **HTTPS origin + SHA-256** before staging releases. Dev pre-releases are off by default and can be toggled in **Settings -> Updates**.
 
-### What's New in v0.3.5
+### What's New in v0.3.6
 
+- **Create folder/file from empty space:** right-click on empty space in any folder view and choose "New folder" or "New file" from the context menu — works in both List and Tiles view modes.
 - **Fix auto-update archive extraction (macOS):** the downloaded update file is named `update.part` with no extension, but the extractor tried to detect the format from the file extension, so it always failed on macOS. The format is now detected from the download URL instead, so auto-update can actually unpack and install updates.
 - **Fix data loss on shelf Cut moves:** items are no longer removed from the Drop Shelf before the asynchronous move completes.
 - **Fix settings loss on Windows:** the old `settings.json` is moved aside (`settings.json.old`) before the new file is put in place.
@@ -206,19 +207,20 @@ sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev 
 
 ## Русский
 
-### Скачать v0.3.5
+### Скачать v0.3.6
 
 | Платформа | Установщик / Архив | Портативная версия |
 |---|---|---|
-| **macOS** (Apple Silicon) | [`vektor-v0.3.5-macos-arm64.dmg`](https://github.com/Quorx0028/vektor/releases/download/v0.3.5/vektor-v0.3.5-macos-arm64.dmg) | [`vektor-v0.3.5-macos-arm64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.5/vektor-v0.3.5-macos-arm64.zip) |
-| **Windows** (`x86_64`) | [`vektor-v0.3.5-windows-x86_64-setup.exe`](https://github.com/Quorx0028/vektor/releases/download/v0.3.5/vektor-v0.3.5-windows-x86_64-setup.exe) | [`vektor-v0.3.5-windows-x86_64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.5/vektor-v0.3.5-windows-x86_64.zip) |
-| **Linux** (`x86_64`) | [`vektor-v0.3.5-linux-x86_64.tar.gz`](https://github.com/Quorx0028/vektor/releases/download/v0.3.5/vektor-v0.3.5-linux-x86_64.tar.gz) | `./install_default.sh` внутри архива |
+| **macOS** (Apple Silicon) | [`vektor-v0.3.6-macos-arm64.dmg`](https://github.com/Quorx0028/vektor/releases/download/v0.3.6/vektor-v0.3.6-macos-arm64.dmg) | [`vektor-v0.3.6-macos-arm64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.6/vektor-v0.3.6-macos-arm64.zip) |
+| **Windows** (`x86_64`) | [`vektor-v0.3.6-windows-x86_64-setup.exe`](https://github.com/Quorx0028/vektor/releases/download/v0.3.6/vektor-v0.3.6-windows-x86_64-setup.exe) | [`vektor-v0.3.6-windows-x86_64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.6/vektor-v0.3.6-windows-x86_64.zip) |
+| **Linux** (`x86_64`) | [`vektor-v0.3.6-linux-x86_64.tar.gz`](https://github.com/Quorx0028/vektor/releases/download/v0.3.6/vektor-v0.3.6-linux-x86_64.tar.gz) | `./install_default.sh` внутри архива |
 
 > [!TIP]
 > Встроенный апдейтер проверяет **домен HTTPS + SHA-256** перед установкой обновлений. Экспериментальный канал `-dev` выключен по умолчанию и включается в **Настройки -> Обновления**.
 
-### Что нового в v0.3.5
+### Что нового в v0.3.6
 
+- **Создание папки/файла из пустого места:** правый клик на пустом месте в любой папке — контекстное меню "Новая папка" / "Новый файл" — работает в режимах списка и плиток.
 - **Исправление извлечения архива автообновления (macOS):** загруженный файл обновления называется `update.part` без расширения, а экстрактор пытался определить формат по расширению файла, поэтому всегда падал на macOS. Формат теперь определяется по URL скачивания, поэтому автообновление может распаковать и установить обновление.
 - **Исправление потери данных при перемещении с полки:** элементы больше не удаляются с полки до завершения асинхронного перемещения.
 - **Исправление потери настроек на Windows:** старый `settings.json` перемещается в `settings.json.old` перед записью нового файла.
