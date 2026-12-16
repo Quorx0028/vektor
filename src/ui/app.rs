@@ -6008,9 +6008,15 @@ impl VektorApp {
             }
         }
 
+        // Allocate a background response that covers the remaining pane area so
+        // that right-clicking on empty space (below the file list, between tiles,
+        // or in an empty folder) always opens the context menu.
         let avail = ui.available_size();
-        if avail.x > 10.0 && avail.y > 10.0 {
-            let empty_alloc = Vec2::new(avail.x, avail.y.max(48.0));
+        if avail.x > 10.0 {
+            // Use the full remaining height, but always reserve at least 48px so
+            // there is a clickable area even when the list fills the panel.
+            let empty_height = avail.y.max(48.0);
+            let empty_alloc = Vec2::new(avail.x, empty_height);
             let empty_resp = ui.allocate_response(empty_alloc, Sense::click_and_drag());
             let union_clip = list_clip_rect
                 .map(|c| c.union(empty_resp.rect))
