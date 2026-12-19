@@ -2,29 +2,29 @@
 
 <img src="VektorLogo.png" alt="Vektor" width="104" height="104" />
 
-# Vektor `v0.3.6`
+# Vektor `v0.3.7`
 
 **Fast, quiet cross-platform file manager powered by pure Assembly SIMD search.**  
 *Быстрый кроссплатформенный файловый менеджер с поиском на чистом Assembly SIMD.*
 
-[![Release v0.3.6](https://img.shields.io/badge/release-v0.3.6-3b82f6?style=for-the-badge)](https://github.com/Quorx0028/vektor/releases/tag/v0.3.6)
-[![Platforms](https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux-475569?style=for-the-badge)](https://github.com/Quorx0028/vektor/releases/tag/v0.3.6)
+[![Release v0.3.7](https://img.shields.io/badge/release-v0.3.7-3b82f6?style=for-the-badge)](https://github.com/Quorx0028/vektor/releases/tag/v0.3.7)
+[![Platforms](https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux-475569?style=for-the-badge)](https://github.com/Quorx0028/vektor/releases/tag/v0.3.7)
 [![Rust](https://img.shields.io/badge/Rust-2024-ea580c?style=for-the-badge)](https://www.rust-lang.org/)
-[![Tests](https://img.shields.io/badge/tests-270%20passed-16a34a?style=for-the-badge)](#build-from-source)
+[![Tests](https://img.shields.io/badge/tests-281%20passed-16a34a?style=for-the-badge)](#build-from-source)
 [![i18n](https://img.shields.io/badge/i18n-25%20languages-8b5cf6?style=for-the-badge)](#english)
 [![License: MIT](https://img.shields.io/badge/license-MIT-22c55e?style=for-the-badge)](LICENSE)
 
 <br/>
 
-**[English](#english)** &nbsp;·&nbsp; **[Русский](#%D1%80%D1%83%D1%81%D1%81%D0%BA%D0%B8%D0%B9)** &nbsp;·&nbsp; **[Download v0.3.6](https://github.com/Quorx0028/vektor/releases/tag/v0.3.6)**
+**[English](#english)** &nbsp;·&nbsp; **[Русский](#%D1%80%D1%83%D1%81%D1%81%D0%BA%D0%B8%D0%B9)** &nbsp;·&nbsp; **[Download v0.3.7](https://github.com/Quorx0028/vektor/releases/tag/v0.3.7)**
 
 <br/>
 
-<img src="assets/showcase-workspace.svg" alt="Vektor v0.3.6 Workspace Preview" width="880" />
+<img src="assets/showcase-workspace.svg" alt="Vektor v0.3.7 Workspace Preview" width="880" />
 
 <br/>
 
-<img src="assets/showcase-themes.svg" alt="Vektor v0.3.6 Customization and Hardening" width="880" />
+<img src="assets/showcase-themes.svg" alt="Vektor v0.3.7 Customization and Hardening" width="880" />
 
 </div>
 
@@ -32,16 +32,25 @@
 
 ## English
 
-### Download v0.3.6
+### Download v0.3.7
 
 | Platform | Installer / Package | Portable / Notes |
 |---|---|---|
-| **macOS** (Apple Silicon) | [`vektor-v0.3.6-macos-arm64.dmg`](https://github.com/Quorx0028/vektor/releases/download/v0.3.6/vektor-v0.3.6-macos-arm64.dmg) | [`vektor-v0.3.6-macos-arm64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.6/vektor-v0.3.6-macos-arm64.zip) |
-| **Windows** (`x86_64`) | [`vektor-v0.3.6-windows-x86_64-setup.exe`](https://github.com/Quorx0028/vektor/releases/download/v0.3.6/vektor-v0.3.6-windows-x86_64-setup.exe) | [`vektor-v0.3.6-windows-x86_64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.6/vektor-v0.3.6-windows-x86_64.zip) |
-| **Linux** (`x86_64`) | [`vektor-v0.3.6-linux-x86_64.tar.gz`](https://github.com/Quorx0028/vektor/releases/download/v0.3.6/vektor-v0.3.6-linux-x86_64.tar.gz) | Run `./install_default.sh` after extracting |
+| **macOS** (Apple Silicon) | [`vektor-v0.3.7-macos-arm64.dmg`](https://github.com/Quorx0028/vektor/releases/download/v0.3.7/vektor-v0.3.7-macos-arm64.dmg) | [`vektor-v0.3.7-macos-arm64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.7/vektor-v0.3.7-macos-arm64.zip) |
+| **Windows** (`x86_64`) | [`vektor-v0.3.7-windows-x86_64-setup.exe`](https://github.com/Quorx0028/vektor/releases/download/v0.3.7/vektor-v0.3.7-windows-x86_64-setup.exe) | [`vektor-v0.3.7-windows-x86_64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.7/vektor-v0.3.7-windows-x86_64.zip) |
+| **Linux** (`x86_64`) | [`vektor-v0.3.7-linux-x86_64.tar.gz`](https://github.com/Quorx0028/vektor/releases/download/v0.3.7/vektor-v0.3.7-linux-x86_64.tar.gz) | Run `./install_default.sh` after extracting |
 
 > [!TIP]
 > The built-in updater verifies **HTTPS origin + SHA-256** before staging releases. Dev pre-releases are off by default and can be toggled in **Settings -> Updates**.
+
+### What's New in v0.3.7
+
+- **Fix empty-space right-click menu:** the "New folder / New file" menu now actually opens when you right-click empty space in a folder — below the file list, between tiles, in the gaps between rows, and inside empty folders. The v0.3.6 implementation allocated the click-catcher behind the scroll area, off-screen, so nothing was ever hit.
+- **Hardened auto-update:** the staged update payload is re-verified (SHA-256 over the whole bundle, including its internals) right before install, and the updater state lock now survives poisoned locks instead of silently disabling future update checks.
+- **Archive hardening:** ZIP/TAR browsing is DoS-resistant (rejected unsafe-path entries now count toward the browse limit), duplicate names are de-duplicated in O(1) instead of O(n²), and entry CRC-32 checksums are verified — corrupted archives surface as errors instead of plausible-but-wrong content.
+- **Safer cut & paste:** Cut moves are pre-validated up front (protected system paths, folder-pasted-into-itself), so a move can no longer abort halfway; batch rename previews the exact trimmed name that will be written to disk.
+- **Indexer reliability:** watcher events arriving during a rescan are buffered and re-applied after the index swap, eliminating phantom search hits and missing files.
+- **UI fixes:** toggling split view no longer leaves a stuck marquee selection; arrow keys leave a multi-selection from its edge instead of bouncing inside it; folder previews inside archives stage entries before reading.
 
 ### What's New in v0.3.6
 
@@ -207,16 +216,25 @@ sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev 
 
 ## Русский
 
-### Скачать v0.3.6
+### Скачать v0.3.7
 
 | Платформа | Установщик / Архив | Портативная версия |
 |---|---|---|
-| **macOS** (Apple Silicon) | [`vektor-v0.3.6-macos-arm64.dmg`](https://github.com/Quorx0028/vektor/releases/download/v0.3.6/vektor-v0.3.6-macos-arm64.dmg) | [`vektor-v0.3.6-macos-arm64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.6/vektor-v0.3.6-macos-arm64.zip) |
-| **Windows** (`x86_64`) | [`vektor-v0.3.6-windows-x86_64-setup.exe`](https://github.com/Quorx0028/vektor/releases/download/v0.3.6/vektor-v0.3.6-windows-x86_64-setup.exe) | [`vektor-v0.3.6-windows-x86_64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.6/vektor-v0.3.6-windows-x86_64.zip) |
-| **Linux** (`x86_64`) | [`vektor-v0.3.6-linux-x86_64.tar.gz`](https://github.com/Quorx0028/vektor/releases/download/v0.3.6/vektor-v0.3.6-linux-x86_64.tar.gz) | `./install_default.sh` внутри архива |
+| **macOS** (Apple Silicon) | [`vektor-v0.3.7-macos-arm64.dmg`](https://github.com/Quorx0028/vektor/releases/download/v0.3.7/vektor-v0.3.7-macos-arm64.dmg) | [`vektor-v0.3.7-macos-arm64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.7/vektor-v0.3.7-macos-arm64.zip) |
+| **Windows** (`x86_64`) | [`vektor-v0.3.7-windows-x86_64-setup.exe`](https://github.com/Quorx0028/vektor/releases/download/v0.3.7/vektor-v0.3.7-windows-x86_64-setup.exe) | [`vektor-v0.3.7-windows-x86_64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.7/vektor-v0.3.7-windows-x86_64.zip) |
+| **Linux** (`x86_64`) | [`vektor-v0.3.7-linux-x86_64.tar.gz`](https://github.com/Quorx0028/vektor/releases/download/v0.3.7/vektor-v0.3.7-linux-x86_64.tar.gz) | `./install_default.sh` внутри архива |
 
 > [!TIP]
 > Встроенный апдейтер проверяет **домен HTTPS + SHA-256** перед установкой обновлений. Экспериментальный канал `-dev` выключен по умолчанию и включается в **Настройки -> Обновления**.
+
+### Что нового в v0.3.7
+
+- **Исправлено ПКМ по пустому месту:** меню «Создать папку / Создать файл» теперь реально открывается по правому клику по пустому месту в папке — под списком файлов, между плитками, в зазорах между строками и внутри пустых папок. В v0.3.6 обработчик кликов.allocировался за пределами видимой области, поэтому мимо него никогда ничего не попадало.
+- **Усилено автообновление:** пакет обновления перепроверяется (SHA-256 по всему бандлу, включая внутренности) прямо перед установкой, а блокировка состояния апдейтера переживает «отравленные» блокировки вместо тихой отключения всех проверок обновлений.
+- **Защита архивов:** просмотр ZIP/TAR устойчив к DoS (отклонённые записи с небезопасными путями теперь учитываются в лимите просмотра), дубликаты имён проверяются за O(1) вместо O(n²), контрольные суммы CRC-32 записей проверяются — повреждённые архивы показывают ошибку вместо правдоподобного, но неверного содержимого.
+- **Безопасные вырезание и вставка:** Cut-операции проверяются заранее (защищённые системные пути, папка в саму себя), поэтому перемещение больше не может оборваться на середине; пакетное переименование показывает точное обрезанное имя, которое будет записано на диск.
+- **Надёжный индексатор:** события файлового наблюдателя, пришедшие во время пересканирования, буферизуются и применяются после подмены индекса — фантомные результаты поиска и пропавшие файлы исчезли.
+- **Исправления UI:** переключение split-вида больше не оставляет «залипшее» выделение рамкой; стрелки выходят из мультивыделения с его края, а не прыгают внутри него; превью папок внутри архивов сначала извлекает записи.
 
 ### Что нового в v0.3.6
 
