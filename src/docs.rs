@@ -262,6 +262,7 @@ struct ZipEntryMeta {
     method: u16,
     compressed_size: u64,
     uncompressed_size: u64,
+    crc32: u32,
     local_header_offset: u64,
     is_dir: bool,
 }
@@ -335,6 +336,7 @@ fn parse_zip_index(file: &mut File, cancel: &AtomicBool) -> Option<ZipIndex> {
             break;
         }
         let method = read_u16_le(&cd[pos + 10..pos + 12]);
+        let crc32 = read_u32_le(&cd[pos + 16..pos + 20]);
         let comp_sz = read_u32_le(&cd[pos + 20..pos + 24]) as u64;
         let uncomp_sz = read_u32_le(&cd[pos + 24..pos + 28]) as u64;
         let name_len = read_u16_le(&cd[pos + 28..pos + 30]) as usize;
@@ -361,6 +363,7 @@ fn parse_zip_index(file: &mut File, cancel: &AtomicBool) -> Option<ZipIndex> {
                 method,
                 compressed_size: comp_sz,
                 uncompressed_size: uncomp_sz,
+                crc32,
                 local_header_offset: local_off,
                 is_dir,
             });
@@ -416,6 +419,16 @@ fn read_zip_entry_bytes(file: &mut File, entry: &ZipEntryMeta) -> Option<Vec<u8>
                 .ok()?;
         }
         _ => return None,
+    }
+    // Verify the entry CRC-32 so a corrupted archive surfaces as a preview
+    // error instead of plausible-but-wrong content. A zero CRC is only
+    // tolerated for empty entries (same rule as archive.rs).
+    if entry.crc32 != 0 || entry.uncompressed_size != 0 {
+        let mut crc = flate2::Crc::new();
+        crc.update(&out);
+        if crc.sum() != entry.crc32 {
+            return None;
+        }
     }
     Some(out)
 }
@@ -1810,8 +1823,13 @@ fn parse_bfrange_block(block: &str, cmap: &mut PdfCMap) {
                 let uni = decode_utf16be_hex(dst);
                 if !uni.is_empty() {
                     if start_hex.len() <= 2 {
-                        cmap.one_byte.insert(code as u8, uni);
-                    } else {
+                        // Ranges may cross 0xFF (they can be up to 4096
+                        // wide); truncating with `as u8` would corrupt the
+                        // mapping, so out-of-range codes are skipped.
+                        if code <= u8::MAX as u32 {
+                            cmap.one_byte.insert(code as u8, uni);
+                        }
+                    } else if code <= u16::MAX as u32 {
                         cmap.two_byte.insert(code as u16, uni);
                     }
                 }
@@ -1828,9 +1846,13 @@ fn parse_bfrange_block(block: &str, cmap: &mut PdfCMap) {
                     chars[last_idx] = base_last.wrapping_add(offset as u16);
                     let uni = String::from_utf16_lossy(&chars);
                     let code = start_code + offset;
+                    // Skip codes that do not fit the target map width
+                    // instead of truncating them (see the array form above).
                     if start_hex.len() <= 2 {
-                        cmap.one_byte.insert(code as u8, uni);
-                    } else {
+                        if code <= u8::MAX as u32 {
+                            cmap.one_byte.insert(code as u8, uni);
+                        }
+                    } else if code <= u16::MAX as u32 {
                         cmap.two_byte.insert(code as u16, uni);
                     }
                 }
@@ -2301,6 +2323,11 @@ mod tests {
             enc.write_all(data).unwrap();
             let comp = enc.finish().unwrap();
             let nb = name.as_bytes();
+            // Real CRC-32: the reader verifies entry integrity, so a zeroed
+            // CRC on non-empty data would (correctly) reject the archive.
+            let mut crc = flate2::Crc::new();
+            crc.update(data);
+            let crc32 = crc.sum();
 
             // Local header
             out.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
@@ -2309,7 +2336,7 @@ mod tests {
             out.extend_from_slice(&8u16.to_le_bytes()); // Deflate
             out.extend_from_slice(&0u16.to_le_bytes());
             out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&crc32.to_le_bytes());
             out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
             out.extend_from_slice(&(data.len() as u32).to_le_bytes());
             out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
@@ -2325,7 +2352,7 @@ mod tests {
             cd.extend_from_slice(&8u16.to_le_bytes());
             cd.extend_from_slice(&0u16.to_le_bytes());
             cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&crc32.to_le_bytes());
             cd.extend_from_slice(&(comp.len() as u32).to_le_bytes());
             cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
             cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());

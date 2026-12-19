@@ -785,6 +785,13 @@ impl VektorApp {
     }
 
     fn toggle_split_view(&mut self) {
+        // Toggling the split can remove the pane a marquee/drag is attached
+        // to; that pane would never render again to clear the state, so drop
+        // it here (same as open_new_tab/close_tab). Otherwise the marquee
+        // stays active forever, blocking auto-refresh and new selections.
+        self.marquee = None;
+        self.marquee_candidate = None;
+        self.internal_drag = None;
         let tab = &mut self.tabs[self.active_tab];
         if tab.right.is_some() {
             if tab.active_pane == ActivePane::Right
@@ -1046,16 +1053,47 @@ impl VektorApp {
         tab.active().items.first().map(|it| it.path.clone())
     }
 
+    /// Requests a preview for a pane item path. Inside an archive the item
+    /// paths are virtual names relative to the archive, so they must be
+    /// staged first — exactly like the mouse-click path does — otherwise the
+    /// preview tries to read them relative to the process CWD and fails.
+    fn request_preview_for_item(&mut self, path: &Path) {
+        if !self.preview.open {
+            return;
+        }
+        let archive = if path.is_relative() {
+            match &self.tabs[self.active_tab].active().location {
+                Location::Archive { archive, .. } => Some(archive.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        match archive {
+            Some(archive) => {
+                // Directories are not previewed inside archives, matching
+                // the mouse-click path.
+                let is_dir = self.tabs[self.active_tab]
+                    .active()
+                    .items
+                    .iter()
+                    .any(|it| it.path == *path && it.is_dir);
+                if !is_dir {
+                    self.preview_archive_entry(&archive, &path.to_string_lossy());
+                }
+            }
+            None => self.preview.request_for(path.to_path_buf()),
+        }
+    }
+
     fn toggle_preview(&mut self) {
         if self.preview.open {
             self.preview.close();
             return;
         }
+        self.preview.open = true;
         if let Some(path) = self.current_preview_candidate() {
-            self.preview.open = true;
-            self.preview.request_for(path);
-        } else {
-            self.preview.open = true;
+            self.request_preview_for_item(&path);
         }
     }
 
@@ -1202,10 +1240,29 @@ impl VektorApp {
             if let Some(ref resp) = tab.search_response
                 && !resp.hits.is_empty()
             {
-                let cur_idx = tab
+                let mut cur_idx = tab
                     .search_selected
                     .as_ref()
                     .and_then(|p| resp.hits.iter().position(|h| &h.full_path == p));
+                // Move from the edge of the multi-selection in the travel
+                // direction, so arrows leave the selection instead of
+                // landing back inside it.
+                if !tab.search_multi.is_empty() {
+                    let multi_idx: Vec<usize> = resp
+                        .hits
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, h)| tab.search_multi.contains(&h.full_path))
+                        .map(|(i, _)| i)
+                        .collect();
+                    if !multi_idx.is_empty() {
+                        cur_idx = Some(if delta >= 0 {
+                            multi_idx[multi_idx.len() - 1]
+                        } else {
+                            multi_idx[0]
+                        });
+                    }
+                }
                 let next_idx = match cur_idx {
                     Some(i) => (i as isize + delta).clamp(0, resp.hits.len() as isize - 1) as usize,
                     None => if delta >= 0 { 0 } else { resp.hits.len() - 1 },
@@ -1220,10 +1277,21 @@ impl VektorApp {
         } else {
             let pane = tab.active_mut();
             if !pane.items.is_empty() {
-                let cur_idx = pane
+                // Move from the edge of the selection in the travel
+                // direction, so arrows leave a multi-selection instead of
+                // landing back inside it.
+                let selected_idx: Vec<usize> = pane
                     .items
                     .iter()
-                    .position(|it| pane.selected.contains(&it.path));
+                    .enumerate()
+                    .filter(|(_, it)| pane.selected.contains(&it.path))
+                    .map(|(i, _)| i)
+                    .collect();
+                let cur_idx = if delta >= 0 {
+                    selected_idx.last().copied()
+                } else {
+                    selected_idx.first().copied()
+                };
                 let next_idx = match cur_idx {
                     Some(i) => (i as isize + delta).clamp(0, pane.items.len() as isize - 1) as usize,
                     None => if delta >= 0 { 0 } else { pane.items.len() - 1 },
@@ -1238,9 +1306,7 @@ impl VektorApp {
 
         if let Some(p) = newly_selected {
             self.scroll_to_selected_next = true;
-            if self.preview.open {
-                self.preview.request_for(p);
-            }
+            self.request_preview_for_item(&p);
         }
     }
 
@@ -1425,6 +1491,18 @@ impl VektorApp {
                         self.tabs[self.active_tab].active_mut().selected =
                             created.iter().cloned().collect();
                     }
+                    // A move that ended up transferring nothing (every item
+                    // was already inside the destination folder and got
+                    // skipped there) must not announce success.
+                    if job.kind == JobKind::Move
+                        && !job
+                            .created_paths
+                            .lock()
+                            .map(|c| !c.is_empty())
+                            .unwrap_or(false)
+                    {
+                        continue;
+                    }
                     let verb_key = match job.kind {
                         JobKind::Copy => "job-done-copy",
                         JobKind::Move => "job-done-move",
@@ -1468,7 +1546,7 @@ impl VektorApp {
                         .is_some_and(|p| std::fs::symlink_metadata(p).is_err())
                 {
                     if let Some(next_p) = self.current_preview_candidate() {
-                        self.preview.request_for(next_p);
+                        self.request_preview_for_item(&next_p);
                     } else {
                         self.preview.clear_content();
                     }
@@ -1485,7 +1563,7 @@ impl VektorApp {
                 .is_some_and(|pt| std::fs::symlink_metadata(pt).is_err())
         {
             if let Some(next_p) = self.current_preview_candidate() {
-                self.preview.request_for(next_p);
+                self.request_preview_for_item(&next_p);
             } else {
                 self.preview.clear_content();
             }
@@ -1692,18 +1770,31 @@ impl VektorApp {
         let result = Arc::new(Mutex::new(None));
 
         let idx_arc = Arc::clone(&self.index_mgr.index);
+        let gen_arc = Arc::clone(&self.index_mgr.generation);
         let cancel_c = Arc::clone(&cancel);
         let done_c = Arc::clone(&done);
         let res_c = Arc::clone(&result);
+        let expected_gen = current_gen;
 
         std::thread::spawn(move || {
             if let Ok(guard) = idx_arc.read()
                 && !cancel_c.load(Ordering::Relaxed)
             {
+                // Cached candidate indices are only valid for the index
+                // generation they were collected against. A watcher event
+                // or a rescan publish between spawn and lock acquisition
+                // shifts entry indices, so re-run the full search instead
+                // of reading stale candidates against a mutated index.
+                let cands: Option<&[usize]> =
+                    if gen_arc.load(Ordering::Acquire) == expected_gen {
+                        candidates_arc.as_deref().map(|v| v.as_slice())
+                    } else {
+                        None
+                    };
                 let outcome = search::execute_search_with_candidates(
                     &guard,
                     &query,
-                    candidates_arc.as_deref().map(|v| v.as_slice()),
+                    cands,
                     Some(&cancel_c),
                 );
                 if !cancel_c.load(Ordering::Relaxed)
@@ -5329,11 +5420,32 @@ impl VektorApp {
         let mod_shift = mods.shift;
         let mut any_item_hovered_on_press = false;
 
+        // Empty-space background. This is registered BEFORE the file list /
+        // ScrollArea below, so the items are added later and stay "on top": egui's
+        // hit-test gives a click to the top-most (last-added) widget under the
+        // pointer. The ScrollArea itself only senses drag, so in empty areas
+        // (below the list, between tiles, or an empty folder) this background is
+        // the click target — which is what makes right-click → "New Folder / New
+        // File" work there. (Allocating it after the ScrollArea, as before, placed
+        // it off-screen: the ScrollArea consumes all the remaining vertical space.)
+        let empty_bg_resp = ui.interact(
+            ui.available_rect_before_wrap(),
+            ui.make_persistent_id("folder_empty_space_bg"),
+            Sense::click_and_drag(),
+        );
+
         if items.is_empty() {
-            ui.label(
-                RichText::new(i18n::tr(ui_lang, "folder-empty"))
-                    .size(13.5)
-                    .color(p.text_secondary),
+            // `selectable(false)`: egui's default style makes labels sense
+            // clicks (text selection), which would make this label swallow
+            // right-clicks meant for the empty-space background behind it —
+            // the "New Folder / New File" menu must open there too.
+            ui.add(
+                egui::Label::new(
+                    RichText::new(i18n::tr(ui_lang, "folder-empty"))
+                        .size(13.5)
+                        .color(p.text_secondary),
+                )
+                .selectable(false),
             );
         } else {
             match self.settings.view_mode {
@@ -6008,16 +6120,15 @@ impl VektorApp {
             }
         }
 
-        // Allocate a background response that covers the remaining pane area so
-        // that right-clicking on empty space (below the file list, between tiles,
-        // or in an empty folder) always opens the context menu.
-        let avail = ui.available_size();
-        if avail.x > 10.0 {
-            // Use the full remaining height, but always reserve at least 48px so
-            // there is a clickable area even when the list fills the panel.
-            let empty_height = avail.y.max(48.0);
-            let empty_alloc = Vec2::new(avail.x, empty_height);
-            let empty_resp = ui.allocate_response(empty_alloc, Sense::click_and_drag());
+        // Consume the empty-space background registered before the file list (see
+        // the comment there). It sits behind the items, so a click that doesn't land
+        // on a file reaches it. Use it to deselect on empty clicks and to show the
+        // right-click context menu (New Folder / New File / ...) in empty areas.
+        // NOTE: we must NOT gate on `ui.available_size()` here — the ScrollArea above
+        // has already consumed all remaining space, so available_size can be ~0 and the
+        // menu would never be attached. Gate on the background rect instead.
+        if empty_bg_resp.rect.is_positive() {
+            let empty_resp = empty_bg_resp;
             let union_clip = list_clip_rect
                 .map(|c| c.union(empty_resp.rect))
                 .unwrap_or(empty_resp.rect);

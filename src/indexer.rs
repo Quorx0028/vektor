@@ -453,6 +453,55 @@ pub struct DirtyDirBatch {
 
 type WakeCallback = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
 
+/// Buffers FS watcher events while a rescan rebuilds the index.
+///
+/// The scan replaces the whole index when it publishes (`*guard = built`),
+/// so any watcher update applied to the old index during the scan would be
+/// silently discarded, leaving phantom hits and missing files forever.
+/// While buffering is active the watcher callback records events here
+/// instead; `scan_and_publish` re-applies them after publishing.
+#[derive(Debug, Default)]
+struct ScanEventBuffer {
+    /// (buffering, collected (is_remove, path)) events.
+    inner: Mutex<(bool, Vec<(bool, PathBuf)>)>,
+}
+
+impl ScanEventBuffer {
+    fn begin(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.0 = true;
+        }
+    }
+
+    /// Records one event if buffering is active. Returns `true` when the
+    /// event was buffered (the caller must then skip the live index);
+    /// `false` means "apply it to the index directly".
+    fn record(&self, is_remove: bool, path: &Path) -> bool {
+        const MAX_BUFFERED: usize = 100_000;
+        if let Ok(mut g) = self.inner.lock()
+            && g.0
+        {
+            if g.1.len() < MAX_BUFFERED {
+                g.1.push((is_remove, path.to_path_buf()));
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Atomically stops buffering and returns the collected events, so no
+    /// event can be lost between the drain and the flag flip.
+    fn drain(&self) -> Vec<(bool, PathBuf)> {
+        self.inner
+            .lock()
+            .map(|mut g| {
+                g.0 = false;
+                std::mem::take(&mut g.1)
+            })
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Clone, Default)]
 struct WatcherNotifySink {
     dirty_dirs: Arc<Mutex<DirtyDirBatch>>,
@@ -506,6 +555,7 @@ pub struct IndexManager {
     pub watcher_warning: Arc<RwLock<Option<String>>>,
     watcher: Arc<RwLock<Option<RecommendedWatcher>>>,
     notify_sink: WatcherNotifySink,
+    scan_events: Arc<ScanEventBuffer>,
 }
 
 impl IndexManager {
@@ -521,6 +571,7 @@ impl IndexManager {
             watcher_warning: Arc::new(RwLock::new(None)),
             watcher: Arc::new(RwLock::new(None)),
             notify_sink: WatcherNotifySink::default(),
+            scan_events: Arc::new(ScanEventBuffer::default()),
         };
 
         let index_arc = Arc::clone(&mgr.index);
@@ -533,6 +584,7 @@ impl IndexManager {
         let watcher_arc = Arc::clone(&mgr.watcher);
         let warn_arc = Arc::clone(&mgr.watcher_warning);
         let notify_sink = mgr.notify_sink.clone();
+        let scan_events = Arc::clone(&mgr.scan_events);
 
         std::thread::spawn(move || {
             let start_epoch = epoch_counter.load(Ordering::Acquire);
@@ -544,9 +596,10 @@ impl IndexManager {
                     let count = loaded.entries.len();
                     if let Ok(mut guard) = index_arc.write() {
                         *guard = loaded;
+                        // Under the lock: see scan_and_publish.
+                        gen_counter.fetch_add(1, Ordering::Relaxed);
                     }
                     total_counter.store(count, Ordering::Relaxed);
-                    gen_counter.fetch_add(1, Ordering::Relaxed);
                     install_watcher(
                         &watcher_arc,
                         &index_arc,
@@ -554,6 +607,7 @@ impl IndexManager {
                         &gen_counter,
                         &warn_arc,
                         &notify_sink,
+                        &scan_events,
                         &roots,
                     );
                 }
@@ -575,6 +629,7 @@ impl IndexManager {
                     &watcher_arc,
                     &warn_arc,
                     &notify_sink,
+                    &scan_events,
                 );
             }
         });
@@ -617,6 +672,7 @@ impl IndexManager {
         let watcher_arc = Arc::clone(&self.watcher);
         let warn_arc = Arc::clone(&self.watcher_warning);
         let notify_sink = self.notify_sink.clone();
+        let scan_events = Arc::clone(&self.scan_events);
 
         std::thread::spawn(move || {
             scan_and_publish(
@@ -629,6 +685,7 @@ impl IndexManager {
                 &watcher_arc,
                 &warn_arc,
                 &notify_sink,
+                &scan_events,
             );
         });
     }
@@ -641,6 +698,7 @@ impl IndexManager {
             &self.generation,
             &self.watcher_warning,
             &self.notify_sink,
+            &self.scan_events,
             roots,
         );
     }
@@ -657,7 +715,13 @@ fn scan_and_publish(
     watcher_arc: &Arc<RwLock<Option<RecommendedWatcher>>>,
     warn_arc: &Arc<RwLock<Option<String>>>,
     notify_sink: &WatcherNotifySink,
+    scan_buf: &Arc<ScanEventBuffer>,
 ) {
+    // Start buffering watcher events *before* the first directory read: any
+    // change that happened earlier is already visible to the scan itself,
+    // while anything after must be re-applied on top of the fresh index.
+    scan_buf.begin();
+
     let started = Instant::now();
     let mut built = build_index_parallel(roots, scanned_counter);
     let count = built.entries.len();
@@ -665,11 +729,37 @@ fn scan_and_publish(
 
     let _ = built.save_to_disk(&index_cache_path());
 
+    let mut final_count = count;
     if let Ok(mut guard) = index_arc.write() {
         *guard = built;
+        final_count = guard.entries.len();
+        // Bump the generation *under* the write lock: search threads
+        // validate cached candidate indices against it right after taking
+        // the read lock, so bumping after the lock is released would leave
+        // a window where the index changed but the generation still looks
+        // current.
+        gen_counter.fetch_add(1, Ordering::Relaxed);
     }
-    total_counter.store(count, Ordering::Relaxed);
-    gen_counter.fetch_add(1, Ordering::Relaxed);
+
+    // Re-apply the events the watcher recorded during the scan. Dropping
+    // them (the old behavior) left phantoms of deleted files and hid newly
+    // created ones until the next unrelated event touched those exact paths.
+    let buffered = scan_buf.drain();
+    if !buffered.is_empty()
+        && let Ok(mut guard) = index_arc.write()
+    {
+        for (is_remove, p) in &buffered {
+            if *is_remove {
+                guard.remove_path(p);
+            } else {
+                guard.upsert_path(p);
+            }
+        }
+        final_count = guard.entries.len();
+        gen_counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    total_counter.store(final_count, Ordering::Relaxed);
     scanning_flag.store(false, Ordering::SeqCst);
 
     install_watcher(
@@ -679,10 +769,12 @@ fn scan_and_publish(
         gen_counter,
         warn_arc,
         notify_sink,
+        scan_buf,
         roots,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn install_watcher(
     watcher_arc: &Arc<RwLock<Option<RecommendedWatcher>>>,
     index_arc: &Arc<RwLock<FileIndex>>,
@@ -690,12 +782,14 @@ fn install_watcher(
     gen_counter: &Arc<AtomicU64>,
     warn_arc: &Arc<RwLock<Option<String>>>,
     notify_sink: &WatcherNotifySink,
+    scan_buf: &Arc<ScanEventBuffer>,
     roots: &[PathBuf],
 ) {
     let idx_cb = Arc::clone(index_arc);
     let tot_cb = Arc::clone(total_counter);
     let gen_cb = Arc::clone(gen_counter);
     let sink_cb = notify_sink.clone();
+    let buf_cb = Arc::clone(scan_buf);
 
     let mut w = match notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
         let Ok(ev) = res else {
@@ -707,30 +801,46 @@ fn install_watcher(
         let Ok(mut guard) = idx_cb.write() else {
             return;
         };
+        // While a rescan is rebuilding the index, record events into the
+        // buffer instead of applying them to the index that is about to be
+        // replaced; scan_and_publish re-applies them after publishing.
+        let mut applied_any = false;
         match ev.kind {
             EventKind::Create(_) => {
                 for p in &ev.paths {
-                    guard.upsert_path(p);
+                    if !buf_cb.record(false, p) {
+                        applied_any = true;
+                        guard.upsert_path(p);
+                    }
                 }
             }
             EventKind::Remove(_) => {
                 for p in &ev.paths {
-                    guard.remove_path(p);
+                    if !buf_cb.record(true, p) {
+                        applied_any = true;
+                        guard.remove_path(p);
+                    }
                 }
             }
             EventKind::Modify(_) => {
                 for p in &ev.paths {
                     if fs::symlink_metadata(p).is_ok() {
-                        guard.upsert_path(p);
-                    } else {
+                        if !buf_cb.record(false, p) {
+                            applied_any = true;
+                            guard.upsert_path(p);
+                        }
+                    } else if !buf_cb.record(true, p) {
+                        applied_any = true;
                         guard.remove_path(p);
                     }
                 }
             }
             _ => return,
         }
-        tot_cb.store(guard.entries.len(), Ordering::Relaxed);
-        gen_cb.fetch_add(1, Ordering::Relaxed);
+        if applied_any {
+            tot_cb.store(guard.entries.len(), Ordering::Relaxed);
+            gen_cb.fetch_add(1, Ordering::Relaxed);
+        }
         drop(guard);
         sink_cb.record_paths(&ev.paths);
     }) {

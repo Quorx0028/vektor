@@ -416,8 +416,12 @@ mod platform {
                 let rate: f32 = msg_send![&*self.player, rate];
                 let mut playing = rate > 0.0;
 
+                // kCMTimeFlagsValid is bit 0. The old `& 0x1D == 1` mask also
+                // tested undefined bits and rejected perfectly valid times
+                // carrying kCMTimeFlagsHasBounds (bit 2), silently reporting
+                // 0:00 position/duration and disabling end-of-playback pause.
                 let cur_cm: CMTime = msg_send![&*self.player, currentTime];
-                let cur_secs = if (cur_cm.flags & 0x1D) == 1 {
+                let cur_secs = if (cur_cm.flags & 0x1) != 0 {
                     let s = CMTimeGetSeconds(cur_cm);
                     if s.is_finite() { s.max(0.0) } else { 0.0 }
                 } else {
@@ -425,7 +429,7 @@ mod platform {
                 };
 
                 let dur_cm: CMTime = msg_send![&*self.item, duration];
-                let dur_secs = if (dur_cm.flags & 0x1D) == 1 {
+                let dur_secs = if (dur_cm.flags & 0x1) != 0 {
                     let s = CMTimeGetSeconds(dur_cm);
                     if s.is_finite() { s.max(0.0) } else { 0.0 }
                 } else {

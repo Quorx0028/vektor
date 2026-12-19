@@ -560,10 +560,15 @@ fn collect_records(archive_path: &Path) -> Result<(ArchiveKind, Vec<RawArchiveRe
             let buf = BufReader::new(file);
             let mut records = Vec::new();
             let mut count = 0usize;
+            // Rejected (unsafe-path) entries must also count toward the
+            // stop condition: otherwise a hostile tar.gz full of traversal
+            // names never trips MAX_BROWSE_ENTRIES and gets fully
+            // decompressed through the skip loops with no way to cancel.
+            let mut rejected = 0usize;
             if kind == ArchiveKind::TarGz {
                 let mut gz = GzDecoder::new(buf);
                 for_each_tar_entry(&mut gz, None, |raw_name, typeflag, size, mtime, _| {
-                    if count >= MAX_BROWSE_ENTRIES {
+                    if count >= MAX_BROWSE_ENTRIES || rejected >= MAX_BROWSE_ENTRIES {
                         return Ok(false);
                     }
                     if !matches!(typeflag, 0 | b'0' | b'5') {
@@ -578,13 +583,15 @@ fn collect_records(archive_path: &Path) -> Result<(ArchiveKind, Vec<RawArchiveRe
                             modified_secs: mtime,
                         });
                         count += 1;
+                    } else {
+                        rejected += 1;
                     }
                     Ok(true)
                 })?;
             } else {
                 let mut r = buf;
                 for_each_tar_entry(&mut r, None, |raw_name, typeflag, size, mtime, _| {
-                    if count >= MAX_BROWSE_ENTRIES {
+                    if count >= MAX_BROWSE_ENTRIES || rejected >= MAX_BROWSE_ENTRIES {
                         return Ok(false);
                     }
                     if !matches!(typeflag, 0 | b'0' | b'5') {
@@ -599,6 +606,8 @@ fn collect_records(archive_path: &Path) -> Result<(ArchiveKind, Vec<RawArchiveRe
                             modified_secs: mtime,
                         });
                         count += 1;
+                    } else {
+                        rejected += 1;
                     }
                     Ok(true)
                 })?;
@@ -672,9 +681,16 @@ pub fn list_archive_dir(
             kind_label,
         });
     }
+    // O(1) duplicate check instead of a linear scan per file entry, which
+    // was O(n²) on hostile archives with tens of thousands of entries and
+    // froze the UI thread while browsing.
+    let mut out_names: HashSet<String> = HashSet::with_capacity(out.len() + files.len());
+    for existing in &out {
+        out_names.insert(existing.name.clone());
+    }
     for (name, (size, modified_secs)) in files {
         // Skip duplicate name if somehow recorded both as folder and file.
-        if out.iter().any(|existing| existing.name == name) {
+        if !out_names.insert(name.clone()) {
             continue;
         }
         let inner_path = if prefix_slash.is_empty() {
@@ -910,7 +926,11 @@ fn copy_zip_entry_to_file(
         let _ = fs::remove_file(dest_file);
         return Err(format!("ZIP size mismatch extracting {}", entry.clean_path));
     }
-    if entry.crc32 != 0 && crc.sum() != entry.crc32 {
+    // A zero CRC in the central directory is only tolerated for empty
+    // entries; for non-empty streams it would silently skip the integrity
+    // check on corrupted or deliberately crafted data. (Spec-compliant
+    // writers always record the CRC, including for streamed entries.)
+    if (entry.crc32 != 0 || entry.uncompressed_size != 0) && crc.sum() != entry.crc32 {
         let _ = fs::remove_file(dest_file);
         return Err(format!("CRC mismatch extracting {}", entry.clean_path));
     }

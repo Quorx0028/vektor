@@ -780,7 +780,7 @@ pub fn execute_search_with_candidates(
     if let Some(ref needle) = parsed.content_needle {
         let explicit_exts = !parsed.exts.is_empty();
         let cand_limit = matched.len().min(MAX_CONTENT_HITS_SCAN_CAP);
-        let content_matched: Vec<(u8, usize, String)> = matched[..cand_limit]
+        let mut content_matched: Vec<(u8, usize, String)> = matched[..cand_limit]
             .par_iter()
             .filter_map(|&(rank, idx)| {
                 if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -805,6 +805,21 @@ pub fn execute_search_with_candidates(
         }
 
         let total_matches = content_matched.len();
+        // Sort content matches exactly like name matches (rank -> shorter
+        // name -> folders first -> alphabetical). Rayon's collect order is
+        // nondeterministic, so without this the result order would shuffle
+        // between identical queries.
+        content_matched.sort_unstable_by(|a, b| {
+            let ea: &IndexedEntry = &index.entries[a.1];
+            let eb: &IndexedEntry = &index.entries[b.1];
+            let na = index.entry_name(ea);
+            let nb = index.entry_name(eb);
+            a.0
+                .cmp(&b.0)
+                .then_with(|| na.len().cmp(&nb.len()))
+                .then_with(|| eb.is_dir().cmp(&ea.is_dir()))
+                .then_with(|| na.to_ascii_lowercase().cmp(&nb.to_ascii_lowercase()))
+        });
         let hits = content_matched
             .into_iter()
             .take(limit)

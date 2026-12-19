@@ -287,8 +287,13 @@ fn write_settings_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let file_name = path
         .file_name()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid path"))?;
+    // Unique per write: a fixed ".tmp" name lets two concurrent Vektor
+    // instances interleave into the same file, and the first rename then
+    // publishes a half-written blob as the real settings.
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut tmp_name = file_name.to_os_string();
-    tmp_name.push(".tmp");
+    tmp_name.push(format!(".{}.{}.tmp", std::process::id(), seq));
     let tmp_path = path.with_file_name(tmp_name);
 
     let write_result = (|| {

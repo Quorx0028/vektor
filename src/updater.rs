@@ -42,6 +42,13 @@ pub struct StagedUpdate {
     pub sha256: String,
     pub payload_path: PathBuf,
     pub is_app_bundle: bool,
+    /// Deterministic digest of the *extracted payload* (see
+    /// `payload_digest`). `sha256` only proves the downloaded archive was
+    /// intact at download time; this closes the window where anything with
+    /// user-level write access swaps the staged payload before install.
+    /// Optional so staged.json files written by older versions still load.
+    #[serde(default)]
+    pub payload_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +79,18 @@ struct SharedUpdateState {
     in_flight: bool,
     applied_on_this_run: bool,
     checked_secs_to_persist: Option<u64>,
+}
+
+/// Poison-tolerant lock for the updater's shared state.
+///
+/// The state holds only plain data (status enum, staged metadata), so
+/// recovering from a poisoned mutex is safe — and necessary: bailing out on
+/// poison would strand `in_flight = true` on every early-return path and
+/// silently disable all future update checks for the rest of the session.
+fn lock_state(
+    shared: &Arc<Mutex<SharedUpdateState>>,
+) -> std::sync::MutexGuard<'_, SharedUpdateState> {
+    shared.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub struct UpdateManager {
@@ -135,9 +154,7 @@ impl UpdateManager {
 
     pub fn download_available(&self) {
         let available = {
-            let Ok(mut guard) = self.shared.lock() else {
-                return;
-            };
+            let mut guard = lock_state(&self.shared);
             if guard.in_flight {
                 return;
             }
@@ -162,30 +179,24 @@ impl UpdateManager {
         thread::spawn(move || {
             let (version, url, sha256, size) = available;
             let res = download_and_stage(&updates_dir, &version, &url, &sha256, size);
-            if let Ok(mut guard) = shared.lock() {
-                guard.in_flight = false;
-                match res {
-                    Ok(staged) => {
-                        guard.status = UpdateStatus::ReadyToInstall {
-                            version: staged.version.clone(),
-                        };
-                        guard.staged = Some(staged);
-                    }
-                    Err(err) => {
-                        guard.status = UpdateStatus::Error(err);
-                    }
+            let mut guard = lock_state(&shared);
+            guard.in_flight = false;
+            match res {
+                Ok(staged) => {
+                    guard.status = UpdateStatus::ReadyToInstall {
+                        version: staged.version.clone(),
+                    };
+                    guard.staged = Some(staged);
+                }
+                Err(err) => {
+                    guard.status = UpdateStatus::Error(err);
                 }
             }
         });
     }
 
     pub fn poll(&self) -> UpdatePollResult {
-        let Ok(mut guard) = self.shared.lock() else {
-            return UpdatePollResult {
-                status: UpdateStatus::Idle,
-                checked_secs: None,
-            };
-        };
+        let mut guard = lock_state(&self.shared);
         UpdatePollResult {
             status: guard.status.clone(),
             checked_secs: guard.checked_secs_to_persist.take(),
@@ -193,17 +204,12 @@ impl UpdateManager {
     }
 
     pub fn status(&self) -> UpdateStatus {
-        self.shared
-            .lock()
-            .map(|g| g.status.clone())
-            .unwrap_or(UpdateStatus::Idle)
+        lock_state(&self.shared).status.clone()
     }
 
     pub fn apply_ready_update(&self, relaunch: bool) -> Result<bool, String> {
         let staged = {
-            let Ok(mut guard) = self.shared.lock() else {
-                return Ok(false);
-            };
+            let mut guard = lock_state(&self.shared);
             if guard.applied_on_this_run {
                 return Ok(false);
             }
@@ -219,9 +225,8 @@ impl UpdateManager {
         }
 
         let res = install_staged_payload(&staged, &self.updates_dir, relaunch);
-        if res.is_err()
-            && let Ok(mut guard) = self.shared.lock()
-        {
+        if res.is_err() {
+            let mut guard = lock_state(&self.shared);
             guard.applied_on_this_run = false;
             guard.staged = Some(staged);
         }
@@ -230,9 +235,7 @@ impl UpdateManager {
 
     fn spawn_check(&self, auto_download: bool, initial_delay: bool, include_dev: bool) {
         {
-            let Ok(mut guard) = self.shared.lock() else {
-                return;
-            };
+            let mut guard = lock_state(&self.shared);
             if guard.in_flight {
                 return;
             }
@@ -252,68 +255,58 @@ impl UpdateManager {
             let now = unix_now_secs();
             match manifest_res {
                 Err(err) => {
-                    if let Ok(mut guard) = shared.lock() {
-                        guard.in_flight = false;
-                        if let Some(ref s) = guard.staged {
-                            guard.status = UpdateStatus::ReadyToInstall {
-                                version: s.version.clone(),
-                            };
-                        } else if !initial_delay {
-                            guard.status = UpdateStatus::Error(err);
-                        } else {
-                            guard.status = UpdateStatus::Idle;
-                        }
+                    let mut guard = lock_state(&shared);
+                    guard.in_flight = false;
+                    if let Some(ref s) = guard.staged {
+                        guard.status = UpdateStatus::ReadyToInstall {
+                            version: s.version.clone(),
+                        };
+                    } else if !initial_delay {
+                        guard.status = UpdateStatus::Error(err);
+                    } else {
+                        guard.status = UpdateStatus::Idle;
                     }
                 }
                 Ok(manifest) => {
-                    if let Ok(mut guard) = shared.lock() {
-                        guard.checked_secs_to_persist = Some(now);
-                    }
+                    lock_state(&shared).checked_secs_to_persist = Some(now);
                     let clean_ver = manifest.version.trim_start_matches(['v', 'V']).to_string();
                     if !is_newer_for_channel(CURRENT_VERSION, &clean_ver, include_dev) {
                         let _ = clear_staged(&updates_dir);
-                        if let Ok(mut guard) = shared.lock() {
-                            guard.in_flight = false;
-                            guard.staged = None;
-                            guard.status = UpdateStatus::UpToDate {
-                                version: CURRENT_VERSION.to_string(),
-                            };
-                        }
+                        let mut guard = lock_state(&shared);
+                        guard.in_flight = false;
+                        guard.staged = None;
+                        guard.status = UpdateStatus::UpToDate {
+                            version: CURRENT_VERSION.to_string(),
+                        };
                         return;
                     }
 
                     let Some(target_key) = current_platform_key() else {
-                        if let Ok(mut guard) = shared.lock() {
-                            guard.in_flight = false;
-                            guard.status = UpdateStatus::Error(String::from(
-                                "Unsupported platform for auto-update",
-                            ));
-                        }
+                        let mut guard = lock_state(&shared);
+                        guard.in_flight = false;
+                        guard.status =
+                            UpdateStatus::Error(String::from("Unsupported platform for auto-update"));
                         return;
                     };
 
                     let Some(target) = manifest.targets.get(target_key).cloned() else {
-                        if let Ok(mut guard) = shared.lock() {
-                            guard.in_flight = false;
-                            guard.status = UpdateStatus::Error(format!(
-                                "No release target for {target_key}"
-                            ));
-                        }
+                        let mut guard = lock_state(&shared);
+                        guard.in_flight = false;
+                        guard.status = UpdateStatus::Error(format!(
+                            "No release target for {target_key}"
+                        ));
                         return;
                     };
 
                     if let Err(err) = validate_target(&target) {
-                        if let Ok(mut guard) = shared.lock() {
-                            guard.in_flight = false;
-                            guard.status = UpdateStatus::Error(err);
-                        }
+                        let mut guard = lock_state(&shared);
+                        guard.in_flight = false;
+                        guard.status = UpdateStatus::Error(err);
                         return;
                     }
 
                     let already_staged = {
-                        let Ok(guard) = shared.lock() else {
-                            return;
-                        };
+                        let guard = lock_state(&shared);
                         guard.staged.as_ref().is_some_and(|s| {
                             s.version == clean_ver
                                 && s.sha256.eq_ignore_ascii_case(&target.sha256)
@@ -322,31 +315,27 @@ impl UpdateManager {
                     };
 
                     if already_staged {
-                        if let Ok(mut guard) = shared.lock() {
-                            guard.in_flight = false;
-                            guard.status = UpdateStatus::ReadyToInstall { version: clean_ver };
-                        }
+                        let mut guard = lock_state(&shared);
+                        guard.in_flight = false;
+                        guard.status = UpdateStatus::ReadyToInstall { version: clean_ver };
                         return;
                     }
 
                     if !auto_download {
-                        if let Ok(mut guard) = shared.lock() {
-                            guard.in_flight = false;
-                            guard.status = UpdateStatus::Available {
-                                version: clean_ver,
-                                url: target.url,
-                                sha256: target.sha256,
-                                size: target.size,
-                            };
-                        }
+                        let mut guard = lock_state(&shared);
+                        guard.in_flight = false;
+                        guard.status = UpdateStatus::Available {
+                            version: clean_ver,
+                            url: target.url,
+                            sha256: target.sha256,
+                            size: target.size,
+                        };
                         return;
                     }
 
-                    if let Ok(mut guard) = shared.lock() {
-                        guard.status = UpdateStatus::Downloading {
-                            version: clean_ver.clone(),
-                        };
-                    }
+                    lock_state(&shared).status = UpdateStatus::Downloading {
+                        version: clean_ver.clone(),
+                    };
 
                     let stage_res = download_and_stage(
                         &updates_dir,
@@ -355,18 +344,17 @@ impl UpdateManager {
                         &target.sha256,
                         target.size,
                     );
-                    if let Ok(mut guard) = shared.lock() {
-                        guard.in_flight = false;
-                        match stage_res {
-                            Ok(staged) => {
-                                guard.status = UpdateStatus::ReadyToInstall {
-                                    version: staged.version.clone(),
-                                };
-                                guard.staged = Some(staged);
-                            }
-                            Err(err) => {
-                                guard.status = UpdateStatus::Error(err);
-                            }
+                    let mut guard = lock_state(&shared);
+                    guard.in_flight = false;
+                    match stage_res {
+                        Ok(staged) => {
+                            guard.status = UpdateStatus::ReadyToInstall {
+                                version: staged.version.clone(),
+                            };
+                            guard.staged = Some(staged);
+                        }
+                        Err(err) => {
+                            guard.status = UpdateStatus::Error(err);
                         }
                     }
                 }
@@ -534,6 +522,18 @@ fn load_valid_staged(updates_dir: &Path) -> Option<StagedUpdate> {
         let _ = clear_staged(updates_dir);
         return None;
     }
+    // Re-verify the payload digest: the recorded archive hash only proved
+    // integrity at download time, but anything with user-level write access
+    // could have swapped the staged payload before this point.
+    if let Some(expected) = staged.payload_sha256.as_deref()
+        && payload_digest(&staged.payload_path, staged.is_app_bundle)
+            .ok()
+            .as_deref()
+            != Some(expected)
+    {
+        let _ = clear_staged(updates_dir);
+        return None;
+    }
     Some(staged)
 }
 
@@ -663,6 +663,7 @@ fn download_and_stage(
         .to_ascii_lowercase();
     let (payload_path, is_app_bundle) =
         extract_staged_payload(&archive_part, &staged_dir, &archive_ext)?;
+    let payload_sha = payload_digest(&payload_path, is_app_bundle)?;
     let _ = fs::remove_file(&archive_part);
 
     let staged = StagedUpdate {
@@ -670,6 +671,7 @@ fn download_and_stage(
         sha256: actual_sha,
         payload_path,
         is_app_bundle,
+        payload_sha256: Some(payload_sha),
     };
     let json = serde_json::to_string_pretty(&staged)
         .map_err(|e| format!("Failed to encode staged metadata: {e}"))?;
@@ -687,10 +689,15 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
         let file_name = entry.file_name();
         let dst_path = dst.join(&file_name);
         let ft = entry.file_type()?;
-        if ft.is_dir() {
+        if ft.is_symlink() {
+            // Recreate the link itself; `fs::copy` would follow it and
+            // flatten (or fail on) symlinks inside app bundle frameworks.
+            let target = fs::read_link(&src_path)?;
+            std::os::unix::fs::symlink(target, &dst_path)?;
+        } else if ft.is_dir() {
             fs::create_dir_all(&dst_path)?;
             copy_dir_recursive(&src_path, &dst_path)?;
-        } else if ft.is_file() || ft.is_symlink() {
+        } else if ft.is_file() {
             fs::copy(&src_path, &dst_path)?;
         }
     }
@@ -746,19 +753,27 @@ fn extract_staged_payload(
         if !attach.success() {
             return Err(String::from("Failed to attach macOS update disk image"));
         }
-        let mount_dir_for_detach = mount_dir.clone();
-        let _detach = std::thread::spawn(move || {
-            let _ = Command::new("/usr/bin/hdiutil")
-                .args(["detach", mount_dir_for_detach.to_str().unwrap()])
-                .status();
-        });
-        // Copy the app bundle out of the mounted image.
+        // Copy the app bundle out of the mounted image into its own
+        // `Vektor.app` directory inside the staging area, so the payload
+        // discovery below finds a real bundle instead of flattened contents.
         let image_app = mount_dir.join("Vektor.app");
-        if !image_app.exists() {
-            return Err(String::from("Vektor.app not found inside disk image"));
-        }
-        copy_dir_recursive(&image_app, staged_dir)
-            .map_err(|e| format!("Failed to copy app from disk image: {e}"))?;
+        let copy_result = if image_app.exists() {
+            let staged_app = staged_dir.join("Vektor.app");
+            fs::create_dir_all(&staged_app)
+                .and_then(|()| copy_dir_recursive(&image_app, &staged_app))
+                .map_err(|e| format!("Failed to copy app from disk image: {e}"))
+        } else {
+            Err(String::from("Vektor.app not found inside disk image"))
+        };
+        // Detach the image synchronously before leaving this branch (even on
+        // copy failure): a background detach would race the copy and could
+        // unmount the volume mid-read, and an early return would leak the
+        // mounted image.
+        let _ = Command::new("/usr/bin/hdiutil")
+            .args(["detach", mount_dir.to_str().unwrap()])
+            .status();
+        let _ = fs::remove_dir(&mount_dir);
+        copy_result?;
         true
     } else {
         false
@@ -836,6 +851,28 @@ fn install_staged_payload(
     updates_dir: &Path,
     relaunch: bool,
 ) -> Result<(), String> {
+    verify_staged_payload_integrity(staged)?;
+    // Defense in depth: every release bundle is code-signed by CI
+    // (Developer ID or ad-hoc), so a bundle failing verification here was
+    // tampered with after signing. Standalone binaries are not checked —
+    // unsigned x86_64 builds are legitimate there — the payload digest
+    // still covers them.
+    if staged.is_app_bundle {
+        let verify = Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict"])
+            .arg(&staged.payload_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| format!("Failed to verify code signature: {e}"))?;
+        if !verify.success() {
+            return Err(String::from(
+                "Staged update failed macOS code signature verification",
+            ));
+        }
+    }
+
     if staged.is_app_bundle
         && let Some(app_bundle) = current_macos_app_bundle()
     {
@@ -889,6 +926,7 @@ fn install_staged_payload(
     updates_dir: &Path,
     relaunch: bool,
 ) -> Result<(), String> {
+    verify_staged_payload_integrity(staged)?;
     replace_unix_binary(&staged.payload_path, updates_dir, relaunch)
 }
 
@@ -957,6 +995,7 @@ fn install_staged_payload(
     updates_dir: &Path,
     relaunch: bool,
 ) -> Result<(), String> {
+    verify_staged_payload_integrity(staged)?;
     let current_exe =
         std::env::current_exe().map_err(|e| format!("Cannot resolve current executable: {e}"))?;
     let parent = current_exe
@@ -1140,6 +1179,48 @@ fn http_download_file(url: &str, dest: &Path, max_bytes: usize) -> Result<(), St
         "curl"
     };
     let ua = format!("Vektor/{CURRENT_VERSION}");
+
+    // `--max-filesize` is only enforced when the server declares
+    // Content-Length, so probe the headers first: an oversized payload is
+    // rejected before a single byte hits the disk. Probes that fail or omit
+    // Content-Length (chunked responses) fall through to the download, which
+    // still enforces the cap after the fact.
+    let head = Command::new(curl_bin)
+        .args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--head",
+            "--location",
+            "--max-redirs",
+            "5",
+            "--proto",
+            "=https",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "30",
+            "--user-agent",
+            &ua,
+        ])
+        .arg(url)
+        .output();
+    if let Ok(out) = &head
+        && out.status.success()
+    {
+        let headers = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+        for line in headers.lines() {
+            if let Some(val) = line.strip_prefix("content-length:")
+                && let Ok(len) = val.trim().parse::<u64>()
+            {
+                if len > max_bytes as u64 {
+                    return Err(String::from("Downloaded payload exceeds size limit"));
+                }
+                break;
+            }
+        }
+    }
+
     let curl_attempt = Command::new(curl_bin)
         .args([
             "--fail",
@@ -1819,6 +1900,81 @@ pub fn sha256_bytes_hex(data: &[u8]) -> String {
     hasher.finish_hex()
 }
 
+/// Computes a deterministic SHA-256 over a staged payload. For a single
+/// file it is the plain file hash; for an app bundle it covers the sorted
+/// relative paths, entry types, symlink targets and file contents, so any
+/// post-staging swap of bundle internals changes the digest.
+fn payload_digest(payload: &Path, is_app_bundle: bool) -> Result<String, String> {
+    if !is_app_bundle {
+        return sha256_file_hex(payload);
+    }
+    let mut records: Vec<String> = Vec::new();
+    let mut stack: Vec<(PathBuf, String)> = vec![(payload.to_path_buf(), String::new())];
+    while let Some((dir, rel_prefix)) = stack.pop() {
+        let rd =
+            fs::read_dir(&dir).map_err(|e| format!("Failed reading payload dir for hash: {e}"))?;
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = if rel_prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            let path = entry.path();
+            if ft.is_symlink() {
+                let target = fs::read_link(&path)
+                    .map_err(|e| format!("Failed reading symlink for hash: {e}"))?;
+                records.push(format!("l\0{rel}\0{}\0", target.to_string_lossy()));
+            } else if ft.is_dir() {
+                records.push(format!("d\0{rel}\0"));
+                stack.push((path, rel));
+            } else if ft.is_file() {
+                let mut file = File::open(&path)
+                    .map_err(|e| format!("Failed opening payload file for hash: {e}"))?;
+                let mut file_hasher = Sha256::new();
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    let n = file
+                        .read(&mut buf)
+                        .map_err(|e| format!("Failed reading payload file for hash: {e}"))?;
+                    if n == 0 {
+                        break;
+                    }
+                    file_hasher.update(&buf[..n]);
+                }
+                records.push(format!("h\0{rel}\0{}\0", file_hasher.finish_hex()));
+            }
+        }
+    }
+    // Sorting the flattened records makes the digest independent of the
+    // traversal order.
+    records.sort();
+    let mut hasher = Sha256::new();
+    for r in &records {
+        hasher.update(r.as_bytes());
+    }
+    Ok(hasher.finish_hex())
+}
+
+/// Re-verifies the staged payload digest before installation so a payload
+/// swapped after staging is never installed.
+fn verify_staged_payload_integrity(staged: &StagedUpdate) -> Result<(), String> {
+    if let Some(expected) = staged.payload_sha256.as_deref() {
+        let actual = payload_digest(&staged.payload_path, staged.is_app_bundle)?;
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(String::from(
+                "Staged update payload failed integrity re-verification",
+            ));
+        }
+    }
+    Ok(())
+}
+
 struct Sha256 {
     state: [u32; 8],
     block: [u8; 64],
@@ -2387,6 +2543,7 @@ mod tests {
                 sha256: "a".repeat(64),
                 payload_path: sym_payload,
                 is_app_bundle: false,
+                payload_sha256: None,
             };
             fs::write(staged_meta_path(dir.path()), serde_json::to_string(&meta).unwrap()).unwrap();
             assert!(load_valid_staged(dir.path()).is_none());
@@ -2402,8 +2559,57 @@ mod tests {
             sha256: "a".repeat(64),
             payload_path: downgraded_payload,
             is_app_bundle: false,
+            payload_sha256: None,
         };
         fs::write(staged_meta_path(dir.path()), serde_json::to_string(&old_meta).unwrap()).unwrap();
+        assert!(load_valid_staged(dir.path()).is_none());
+    }
+
+    #[test]
+    fn staged_payload_digest_is_reverified_on_load() {
+        let dir = TempDirGuard::new("staged_digest");
+        let staged_dir = dir.path().join("staged");
+        fs::create_dir_all(&staged_dir).unwrap();
+        let payload = staged_dir.join("vektor");
+        fs::write(&payload, b"genuine").unwrap();
+
+        let good = StagedUpdate {
+            version: String::from("99.0.0"),
+            sha256: "a".repeat(64),
+            payload_path: payload.clone(),
+            is_app_bundle: false,
+            payload_sha256: Some(sha256_bytes_hex(b"genuine")),
+        };
+        fs::write(
+            staged_meta_path(dir.path()),
+            serde_json::to_string(&good).unwrap(),
+        )
+        .unwrap();
+        assert!(load_valid_staged(dir.path()).is_some());
+
+        // Swap the payload after staging: the recorded digest must reject it.
+        fs::write(&payload, b"swapped").unwrap();
+        assert!(load_valid_staged(dir.path()).is_none());
+        assert!(!staged_dir.exists());
+
+        // Bundle payloads are digested over their sorted tree contents.
+        let bundle = staged_dir.join("Vektor.app");
+        fs::create_dir_all(bundle.join("Contents/MacOS")).unwrap();
+        fs::write(bundle.join("Contents/MacOS/Vektor"), b"bin").unwrap();
+        let bundle_meta = StagedUpdate {
+            version: String::from("99.0.0"),
+            sha256: "a".repeat(64),
+            payload_path: bundle.clone(),
+            is_app_bundle: true,
+            payload_sha256: Some(payload_digest(&bundle, true).unwrap()),
+        };
+        fs::write(
+            staged_meta_path(dir.path()),
+            serde_json::to_string(&bundle_meta).unwrap(),
+        )
+        .unwrap();
+        assert!(load_valid_staged(dir.path()).is_some());
+        fs::write(bundle.join("Contents/MacOS/Vektor"), b"evil!").unwrap();
         assert!(load_valid_staged(dir.path()).is_none());
     }
 

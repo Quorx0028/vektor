@@ -703,7 +703,7 @@ pub fn compute_batch_rename_plan(
             BatchCaseMode::TitleCase => to_title_case(&base),
         };
 
-        let new_name = if opts.include_ext || is_dir || orig_ext.is_empty() || opts.template.contains("{ext}") {
+        let mut new_name = if opts.include_ext || is_dir || orig_ext.is_empty() || opts.template.contains("{ext}") {
             base
         } else {
             format!("{base}.{orig_ext}")
@@ -714,6 +714,16 @@ pub fn compute_batch_rename_plan(
         } else {
             validate_single_name(&new_name).err()
         };
+
+        if conflict.is_none()
+            && let Ok(valid) = validate_single_name(&new_name)
+        {
+            // The executor renames to the validated (trimmed) name, so the
+            // plan must preview and disk-check the very same target string;
+            // otherwise a name with leading/trailing spaces makes the
+            // conflict check and the actual rename disagree.
+            new_name = valid.to_string();
+        }
 
         let changed = new_name != old_name;
         if let Some(parent) = src.parent() {
@@ -972,28 +982,20 @@ pub fn paste_items_tracked_with_progress(
         crate::drives::check_dest_disk_space(dest_dir, est_bytes)?;
     }
     let mut created = Vec::new();
+
+    // Pre-validate move safety for every item before moving anything: a
+    // protected path or a folder-pasted-into-itself cycle discovered late in
+    // the list must not abort a Cut after earlier items were already moved.
+    // Inaccessible paths are intentionally tolerated here; they still fail in
+    // the move loop below, after earlier valid items were processed.
     for src in &clipboard.paths {
-        if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return Err(String::from("Cancelled"));
+        if clipboard.op == ClipboardOp::Cut && is_protected_system_path(src) {
+            return Err(format!("Protected system path cannot be moved: {}", src.display()));
         }
-        let Some(file_name) = src.file_name() else {
-            continue;
-        };
-        if clipboard.op == ClipboardOp::Cut {
-            if is_protected_system_path(src) {
-                return Err(format!("Protected system path cannot be moved: {}", src.display()));
-            }
-            if let Some(src_parent) = src.parent() {
-                let src_parent_canon =
-                    fs::canonicalize(src_parent).unwrap_or_else(|_| src_parent.to_path_buf());
-                if src_parent_canon == dest_canon {
-                    continue;
-                }
-            }
-        }
-        let src_meta = fs::symlink_metadata(src)
-            .map_err(|e| format!("Cannot access {}: {e}", src.display()))?;
-        if !src_meta.file_type().is_symlink() && src_meta.is_dir() {
+        if let Ok(src_meta) = fs::symlink_metadata(src)
+            && !src_meta.file_type().is_symlink()
+            && src_meta.is_dir()
+        {
             let src_canon = fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
             if dest_canon == src_canon || dest_canon.starts_with(&src_canon) {
                 return Err(format!(
@@ -1002,6 +1004,26 @@ pub fn paste_items_tracked_with_progress(
                 ));
             }
         }
+    }
+
+    for src in &clipboard.paths {
+        if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(String::from("Cancelled"));
+        }
+        let Some(file_name) = src.file_name() else {
+            continue;
+        };
+        if clipboard.op == ClipboardOp::Cut
+            && let Some(src_parent) = src.parent()
+        {
+            let src_parent_canon =
+                fs::canonicalize(src_parent).unwrap_or_else(|_| src_parent.to_path_buf());
+            if src_parent_canon == dest_canon {
+                continue;
+            }
+        }
+        let src_meta = fs::symlink_metadata(src)
+            .map_err(|e| format!("Cannot access {}: {e}", src.display()))?;
         let mut target = dest_dir.join(file_name);
         if fs::symlink_metadata(&target).is_ok() {
             target = unique_target_path(dest_dir, &file_name.to_string_lossy());
@@ -1009,53 +1031,59 @@ pub fn paste_items_tracked_with_progress(
 
         match clipboard.op {
             ClipboardOp::Copy => {
-                if let Err(e) = copy_recursive_with_progress(
-                    src,
-                    &target,
-                    bytes_done,
-                    items_done,
-                    cancelled,
-                ) {
-                    cleanup_incomplete_target(&target);
-                    return Err(e);
-                }
+                copy_recursive_with_progress(src, &target, bytes_done, items_done, cancelled)?;
             }
             ClipboardOp::Cut => {
-                if fs::rename(src, &target).is_err() {
-                    let (_, item_bytes) = estimate_workload(std::slice::from_ref(src), cancelled);
-                    if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                        return Err(String::from("Cancelled"));
+                // `rename` silently replaces an existing target on Unix, so
+                // re-check right before the move: a destination that appeared
+                // since the unique name was chosen must never be clobbered.
+                if fs::symlink_metadata(&target).is_ok() {
+                    target = unique_target_path(dest_dir, &file_name.to_string_lossy());
+                    if fs::symlink_metadata(&target).is_ok() {
+                        return Err(format!("Target already exists: {}", target.display()));
                     }
-                    crate::drives::check_dest_disk_space(dest_dir, item_bytes)?;
-                    if let Err(e) = copy_recursive_with_progress(
-                        src,
-                        &target,
-                        bytes_done,
-                        items_done,
-                        cancelled,
-                    ) {
-                        cleanup_incomplete_target(&target);
-                        return Err(e);
-                    }
-                    if src_meta.file_type().is_symlink() {
-                        #[cfg(windows)]
-                        if fs::remove_file(src).is_err() {
-                            fs::remove_dir(src).map_err(|e| {
-                                format!("Copied, but failed to remove source: {e}")
-                            })?;
+                }
+                match fs::rename(src, &target) {
+                    Ok(()) => {
+                        if let Some(it) = items_done {
+                            it.fetch_add(1, Ordering::Relaxed);
                         }
-                        #[cfg(not(windows))]
-                        fs::remove_file(src)
-                            .map_err(|e| format!("Copied, but failed to remove source: {e}"))?;
-                    } else if src_meta.is_dir() {
-                        fs::remove_dir_all(src)
-                            .map_err(|e| format!("Copied, but failed to remove source: {e}"))?;
-                    } else {
-                        fs::remove_file(src)
-                            .map_err(|e| format!("Copied, but failed to remove source: {e}"))?;
                     }
-                } else if let Some(it) = items_done {
-                    it.fetch_add(1, Ordering::Relaxed);
+                    Err(e) if is_cross_device_error(&e) => {
+                        // Only a cross-device rename may fall back to
+                        // copy+delete; any other failure (permissions, busy
+                        // file, ...) is a real error, not a different device.
+                        let (_, item_bytes) = estimate_workload(std::slice::from_ref(src), cancelled);
+                        if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                            return Err(String::from("Cancelled"));
+                        }
+                        crate::drives::check_dest_disk_space(dest_dir, item_bytes)?;
+                        copy_recursive_with_progress(
+                            src,
+                            &target,
+                            bytes_done,
+                            items_done,
+                            cancelled,
+                        )?;
+                        // Record the completed copy before deleting the
+                        // source: if the deletion fails, the app must still
+                        // know the duplicate exists instead of silently
+                        // losing track of it and creating more on retry.
+                        let pair = (src.clone(), target.clone());
+                        if let Some(sink) = transferred_sink
+                            && let Ok(mut guard) = sink.lock()
+                        {
+                            guard.push(pair.clone());
+                        }
+                        created.push(pair);
+                        remove_cut_source(src, &src_meta).map_err(|e| {
+                            format!("Copied, but failed to remove source: {e}")
+                        })?;
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(format!("Cannot move {}: {e}", src.display()));
+                    }
                 }
             }
         }
@@ -1070,14 +1098,29 @@ pub fn paste_items_tracked_with_progress(
     Ok(created)
 }
 
-fn cleanup_incomplete_target(target: &Path) {
-    if let Ok(m) = fs::symlink_metadata(target) {
-        if !m.file_type().is_symlink() && m.is_dir() {
-            let _ = fs::remove_dir_all(target);
-        } else {
-            let _ = fs::remove_file(target);
+/// True when a rename failed because source and target live on different
+/// devices (EXDEV on Unix, ERROR_NOT_SAME_DEVICE / ERROR_PRIVILEGE_NOT_HELD
+/// on Windows) — the only case where a copy+delete fallback is safe.
+fn is_cross_device_error(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(18) | Some(17) | Some(1314))
+}
+
+/// Deletes the source of a cross-device cut after its copy completed.
+fn remove_cut_source(src: &Path, meta: &fs::Metadata) -> std::io::Result<()> {
+    if meta.file_type().is_symlink() {
+        #[cfg(windows)]
+        {
+            return fs::remove_file(src).or_else(|_| fs::remove_dir(src));
+        }
+        #[cfg(not(windows))]
+        {
+            return fs::remove_file(src);
         }
     }
+    if meta.is_dir() {
+        return fs::remove_dir_all(src);
+    }
+    fs::remove_file(src)
 }
 
 pub fn unique_target_path(dir: &Path, orig_name: &str) -> PathBuf {
@@ -1118,6 +1161,58 @@ fn copy_recursive_with_progress(
     items_done: Option<&std::sync::atomic::AtomicUsize>,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), String> {
+    // Track the root destination we created exclusively so a failed copy can
+    // remove exactly what it created and never touch a pre-existing target.
+    let mut owned_root: Option<PathBuf> = None;
+    let mut dir_perms: Vec<(PathBuf, std::fs::Permissions)> = Vec::new();
+    let result = copy_recursive_inner(
+        root_src,
+        root_dst,
+        bytes_done,
+        items_done,
+        cancelled,
+        &mut owned_root,
+        &mut dir_perms,
+    );
+    match result {
+        Ok(()) => {
+            // Restore directory modes only after every child was copied, so
+            // a read-only source directory never blocks writes into it.
+            for (dir, perms) in dir_perms {
+                let _ = fs::set_permissions(&dir, perms);
+            }
+            Ok(())
+        }
+        Err(e) => {
+            if let Some(root) = owned_root {
+                remove_tree_quiet(&root);
+            }
+            Err(e)
+        }
+    }
+}
+
+fn remove_tree_quiet(path: &Path) {
+    let Ok(m) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if m.file_type().is_symlink() || !m.is_dir() {
+        let _ = fs::remove_file(path);
+    } else {
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_recursive_inner(
+    root_src: &Path,
+    root_dst: &Path,
+    bytes_done: Option<&std::sync::atomic::AtomicU64>,
+    items_done: Option<&std::sync::atomic::AtomicUsize>,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+    owned_root: &mut Option<PathBuf>,
+    dir_perms: &mut Vec<(PathBuf, std::fs::Permissions)>,
+) -> Result<(), String> {
     use std::io::{Read, Write};
     use std::sync::atomic::Ordering;
 
@@ -1142,6 +1237,9 @@ fn copy_recursive_with_progress(
                     .map_err(|e| format!("Cannot read symlink {}: {e}", src.display()))?;
                 std::os::unix::fs::symlink(target, &dst)
                     .map_err(|e| format!("Cannot copy symlink {}: {e}", dst.display()))?;
+                if depth == 0 {
+                    *owned_root = Some(dst.clone());
+                }
                 if let Some(it) = items_done {
                     it.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1153,8 +1251,19 @@ fn copy_recursive_with_progress(
             }
         }
         if meta.is_dir() {
-            fs::create_dir_all(&dst)
-                .map_err(|e| format!("Cannot create dir {}: {e}", dst.display()))?;
+            if depth == 0 {
+                // Create the root exclusively: silently merging into a
+                // pre-existing destination (or writing through a symlink
+                // planted at the target path) could corrupt foreign data,
+                // and a later cleanup must never delete it.
+                fs::create_dir(&dst)
+                    .map_err(|e| format!("Cannot create dir {}: {e}", dst.display()))?;
+                *owned_root = Some(dst.clone());
+            } else {
+                fs::create_dir_all(&dst)
+                    .map_err(|e| format!("Cannot create dir {}: {e}", dst.display()))?;
+            }
+            dir_perms.push((dst.clone(), meta.permissions()));
             if let Some(it) = items_done {
                 it.fetch_add(1, Ordering::Relaxed);
             }
@@ -1172,11 +1281,23 @@ fn copy_recursive_with_progress(
         } else {
             let mut reader = open_regular_file_no_block(&src, false)
                 .map_err(|e| format!("Cannot open {}: {e}", src.display()))?;
-            let mut writer = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
+            let mut open_opts = fs::OpenOptions::new();
+            open_opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                // Create with the source mode from the start so a private
+                // file is never world-readable while it is being written
+                // (umask still applies; set_permissions below restores the
+                // exact mode afterwards).
+                open_opts.mode(meta.permissions().mode() & 0o7777);
+            }
+            let mut writer = open_opts
                 .open(&dst)
                 .map_err(|e| format!("Cannot create {}: {e}", dst.display()))?;
+            if depth == 0 {
+                *owned_root = Some(dst.clone());
+            }
             loop {
                 if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
                     drop(writer);
@@ -1222,9 +1343,10 @@ pub fn estimate_workload(
         if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
             break;
         }
-        if crate::indexer::should_skip_path(&p) {
-            continue;
-        }
+        // NOTE: deliberately no indexer skip-list filter here — the actual
+        // copy walks every path, so the estimate must count every path too;
+        // skipping would understate the disk-space precheck and the
+        // progress denominator.
         let Ok(m) = fs::symlink_metadata(&p) else {
             continue;
         };
@@ -1623,6 +1745,97 @@ mod tests {
         let cancel = std::sync::atomic::AtomicBool::new(true);
         assert!(paste_items_with_progress(&clip, &dst_dir, None, None, Some(&cancel)).is_err());
         assert!(!dst_dir.join("big.bin").exists());
+    }
+
+    #[test]
+    fn copy_into_existing_directory_fails_without_touching_it() {
+        let dir = TempDirGuard::new("copy_excl_root");
+        let src_dir = create_folder(dir.path(), "src").unwrap();
+        create_empty_file(&src_dir, "inner.txt").unwrap();
+        let dst_root = create_folder(dir.path(), "dst").unwrap();
+        // A pre-existing destination directory holding foreign data.
+        let existing = create_folder(&dst_root, "src").unwrap();
+        let foreign = create_empty_file(&existing, "foreign.txt").unwrap();
+
+        // The root must be created exclusively: merging into (or later
+        // deleting) a foreign directory is not allowed.
+        let target = dst_root.join("src");
+        let err = copy_recursive_with_progress(&src_dir, &target, None, None, None).unwrap_err();
+        assert!(err.contains("Cannot create dir"));
+        assert!(foreign.exists());
+        assert!(!existing.join("inner.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_copy_cleans_up_only_its_own_tree() {
+        let dir = TempDirGuard::new("copy_fail_clean");
+        let src_dir = create_folder(dir.path(), "src").unwrap();
+        create_empty_file(&src_dir, "a.txt").unwrap();
+        let fifo = src_dir.join("pipe.fifo");
+        let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        let rc = unsafe { libc_mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0);
+
+        let dst_root = create_folder(dir.path(), "dst").unwrap();
+        let target = dst_root.join("src");
+        // The FIFO aborts the copy after the root directory was created;
+        // cleanup must remove exactly the partially copied root tree.
+        let err = copy_recursive_with_progress(&src_dir, &target, None, None, None).unwrap_err();
+        assert!(err.contains("Refusing"));
+        assert!(!target.exists());
+        assert!(dst_root.exists());
+        assert!(src_dir.join("a.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_restores_file_and_directory_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDirGuard::new("copy_perms");
+        let src_dir = create_folder(dir.path(), "src").unwrap();
+        let f = create_empty_file(&src_dir, "secret.txt").unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&src_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let dst_root = create_folder(dir.path(), "dst").unwrap();
+        let clip = FileClipboard {
+            op: ClipboardOp::Copy,
+            paths: vec![src_dir],
+        };
+        let created = paste_items(&clip, &dst_root).unwrap();
+        assert_eq!(created.len(), 1);
+        let copied = &created[0];
+        let dir_mode = fs::metadata(copied).unwrap().permissions().mode() & 0o777;
+        let file_mode =
+            fs::metadata(copied.join("secret.txt")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+    }
+
+    #[test]
+    fn batch_rename_plan_checks_trimmed_target_like_executor() {
+        let dir = TempDirGuard::new("br_trim");
+        let a = create_empty_file(dir.path(), "a.txt").unwrap();
+        // A file already occupying the *trimmed* target name.
+        create_empty_file(dir.path(), "b .txt").unwrap();
+
+        // find/replace yields " b " -> raw new name " b .txt", executor
+        // renames to the validated (trimmed) "b .txt".
+        let opts = BatchRenameOptions {
+            find: String::from("a"),
+            replace: String::from(" b "),
+            case_sensitive: true,
+            template: String::new(),
+            start_num: 1,
+            pad_digits: 1,
+            case_mode: BatchCaseMode::Unchanged,
+            include_ext: false,
+        };
+        let plan = compute_batch_rename_plan(&[a], &opts);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].new_name, "b .txt");
+        assert_eq!(plan[0].conflict.as_deref(), Some("Already exists on disk"));
     }
 
     #[test]
