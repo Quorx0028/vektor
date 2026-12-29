@@ -13,6 +13,7 @@ pub mod pdf;
 pub mod preview;
 pub mod search;
 pub mod settings;
+pub mod system;
 pub mod syntax;
 pub mod thumbs;
 pub mod ui;

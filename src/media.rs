@@ -908,7 +908,7 @@ mod platform {
     }
 
     impl PlatformMedia {
-        pub fn open(path: &Path, _is_video: bool, volume: f32, muted: bool) -> Option<Self> {
+        pub fn open(path: &Path, is_video: bool, volume: f32, muted: bool) -> Option<Self> {
             static SEQ: AtomicU64 = AtomicU64::new(1);
             // Prefer $XDG_RUNTIME_DIR (shorter path within Unix 107-byte sun_path limit and user-private).
             let sock_base = dirs::runtime_dir()
@@ -929,10 +929,14 @@ mod platform {
             let abs_path = ensure_absolute_for_exec(path);
             let vol_pct = (volume.clamp(0.0, 1.0) * 100.0).round() as u32;
             let mute_arg = if muted { "yes" } else { "no" };
+            // Audio-only playback keeps `--no-video`; for video files actually
+            // render the picture (in mpv's own window) instead of silently
+            // playing audio behind Vektor's video controls.
+            let video_arg: &str = if is_video { "--force-window=yes" } else { "--no-video" };
             let child = Command::new("mpv")
                 .args([
                     "--no-terminal",
-                    "--no-video",
+                    video_arg,
                     "--pause=yes",
                     "--keep-open=yes",
                     &format!("--volume={vol_pct}"),

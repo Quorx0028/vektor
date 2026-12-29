@@ -619,18 +619,26 @@ impl IndexManager {
                 .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
             {
-                scan_and_publish(
-                    &roots,
-                    &index_arc,
-                    &scanning_flag,
-                    &scanned_counter,
-                    &total_counter,
-                    &gen_counter,
-                    &watcher_arc,
-                    &warn_arc,
-                    &notify_sink,
-                    &scan_events,
-                );
+                // Catch a panic inside the scan so `is_scanning` is always
+                // cleared; a stuck flag would block rescans and drive a repaint
+                // loop. The scan logic itself is unchanged.
+                let scanned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    scan_and_publish(
+                        &roots,
+                        &index_arc,
+                        &scanning_flag,
+                        &scanned_counter,
+                        &total_counter,
+                        &gen_counter,
+                        &watcher_arc,
+                        &warn_arc,
+                        &notify_sink,
+                        &scan_events,
+                    );
+                }));
+                if scanned.is_err() {
+                    scanning_flag.store(false, Ordering::SeqCst);
+                }
             }
         });
 
@@ -675,18 +683,26 @@ impl IndexManager {
         let scan_events = Arc::clone(&self.scan_events);
 
         std::thread::spawn(move || {
-            scan_and_publish(
-                &roots,
-                &index_arc,
-                &scanning_flag,
-                &scanned_counter,
-                &total_counter,
-                &gen_counter,
-                &watcher_arc,
-                &warn_arc,
-                &notify_sink,
-                &scan_events,
-            );
+            // Catch a panic inside the scan so `is_scanning` is always cleared;
+            // a stuck flag would block every future rescan and drive a repaint
+            // loop. The scan logic itself is unchanged.
+            let scanned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                scan_and_publish(
+                    &roots,
+                    &index_arc,
+                    &scanning_flag,
+                    &scanned_counter,
+                    &total_counter,
+                    &gen_counter,
+                    &watcher_arc,
+                    &warn_arc,
+                    &notify_sink,
+                    &scan_events,
+                );
+            }));
+            if scanned.is_err() {
+                scanning_flag.store(false, Ordering::SeqCst);
+            }
         });
     }
 

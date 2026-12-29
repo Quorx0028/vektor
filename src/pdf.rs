@@ -409,9 +409,16 @@ fn run_page_worker(path: PathBuf, expected_gen: u64, shared: Arc<(Mutex<WorkerQu
             continue;
         };
 
-        let thumb = renderer
-            .as_ref()
-            .and_then(|r| r.render_page(page_idx, MAX_PAGE_RENDER_EDGE));
+        // Catch panics from the page renderer (CoreGraphics / pdftoppm on
+        // corrupt inputs) so the worker survives and still reports the page
+        // (with no image). An unwrapped panic would kill the worker thread and
+        // leave every subsequent page request unanswered.
+        let thumb = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            renderer
+                .as_ref()
+                .and_then(|r| r.render_page(page_idx, MAX_PAGE_RENDER_EDGE))
+        }))
+        .unwrap_or(None);
         if let Ok(mut guard) = shared.0.lock()
             && !guard.shutdown
             && guard.generation == expected_gen

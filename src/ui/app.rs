@@ -114,9 +114,33 @@ enum SettingsTab {
     Appearance,
     Files,
     Indexing,
+    System,
     #[cfg(target_os = "macos")]
     Permissions,
     Updates,
+}
+
+/// Live state of the "default file manager" integration. Linux only — macOS and
+/// Windows builds do not compile this type or its field at all, so the System
+/// settings tab simply shows an informational note there.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DefaultFileManager {
+    /// Vektor is already the default handler for directories.
+    IsDefault,
+    /// Some other application is the current default (empty string when the
+    /// current default could not be read, e.g. `xdg-mime` missing).
+    Other(String),
+}
+
+/// Reads the current default handler for directories on Linux.
+#[cfg(target_os = "linux")]
+fn detect_default_file_manager() -> DefaultFileManager {
+    match crate::system::query_default_mime() {
+        Some(name) if name == "vektor.desktop" => DefaultFileManager::IsDefault,
+        Some(name) => DefaultFileManager::Other(name),
+        None => DefaultFileManager::Other(String::new()),
+    }
 }
 
 struct PaneState {
@@ -459,6 +483,8 @@ pub struct VektorApp {
     last_dir_auto_refresh: Instant,
     popup_open_on_entry: bool,
     settings_tab: SettingsTab,
+    #[cfg(target_os = "linux")]
+    default_fm: DefaultFileManager,
     editing_gradient_end: bool,
     #[cfg(target_os = "macos")]
     full_disk_access: FullDiskAccessState,
@@ -610,6 +636,8 @@ impl VektorApp {
             last_dir_auto_refresh: Instant::now(),
             popup_open_on_entry: false,
             settings_tab: SettingsTab::Appearance,
+            #[cfg(target_os = "linux")]
+            default_fm: detect_default_file_manager(),
             editing_gradient_end: false,
             #[cfg(target_os = "macos")]
             full_disk_access: detect_macos_full_disk_access(),
@@ -1791,14 +1819,15 @@ impl VektorApp {
                     } else {
                         None
                     };
-                let outcome = search::execute_search_with_candidates(
-                    &guard,
-                    &query,
-                    cands,
-                    Some(&cancel_c),
-                );
+                // Catch panics from the search itself so `done` is always set
+                // below; an unwrapped panic would leave the search pending
+                // forever and drive a 60fps repaint loop.
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    search::execute_search_with_candidates(&guard, &query, cands, Some(&cancel_c))
+                }));
                 if !cancel_c.load(Ordering::Relaxed)
                     && let Ok(mut out) = res_c.lock()
+                    && let Ok(outcome) = outcome
                 {
                     *out = Some(outcome);
                 }
@@ -3023,6 +3052,26 @@ impl VektorApp {
                     .clicked()
                     {
                         self.navigate_to(Location::Home);
+                    }
+
+                    #[cfg(target_os = "macos")]
+                    {
+                        let apps_path = PathBuf::from("/Applications");
+                        let apps_active =
+                            matches!(&active_loc, Location::Folder(cur) if cur == &apps_path);
+                        let apps_label = self.tr("sidebar-applications");
+                        if sidebar_row(
+                            ui,
+                            p,
+                            apps_active,
+                            false,
+                            apps_label,
+                            |painter, rect| icons::draw_apps_icon(painter, rect, p.accent),
+                        )
+                        .clicked()
+                        {
+                            self.navigate_to(Location::Folder(apps_path));
+                        }
                     }
 
                     let pinned_clone = self.settings.pinned_folders.clone();
@@ -5572,17 +5621,31 @@ impl VektorApp {
                                 Vec2::splat(icon_sz),
                             );
                             if it.is_dir {
-                                icons::draw_folder_icon_colored(
-                                    ui.painter(),
-                                    icon_rect,
-                                    p,
-                                    it.is_hidden,
-                                    if in_archive {
-                                        None
-                                    } else {
-                                        self.settings.folder_color(&it.path)
-                                    },
-                                );
+                                #[cfg(target_os = "macos")]
+                                let app_drawn = !in_archive
+                                    && paint_app_icon(
+                                        &mut self.os_icons,
+                                        ui.painter(),
+                                        icon_rect,
+                                        p,
+                                        &it.path,
+                                        it.is_hidden,
+                                    );
+                                #[cfg(not(target_os = "macos"))]
+                                let app_drawn = false;
+                                if !app_drawn {
+                                    icons::draw_folder_icon_colored(
+                                        ui.painter(),
+                                        icon_rect,
+                                        p,
+                                        it.is_hidden,
+                                        if in_archive {
+                                            None
+                                        } else {
+                                            self.settings.folder_color(&it.path)
+                                        },
+                                    );
+                                }
                             } else {
                                 let thumb_box = if self.settings.show_media_thumbnails && !in_archive
                                 {
@@ -5911,17 +5974,31 @@ impl VektorApp {
                                     Vec2::splat(tm.icon_size),
                                 );
                                 if it.is_dir {
-                                    icons::draw_folder_icon_colored(
-                                        ui.painter(),
-                                        icon_rect,
-                                        p,
-                                        it.is_hidden,
-                                        if in_archive {
-                                            None
-                                        } else {
-                                            self.settings.folder_color(&it.path)
-                                        },
-                                    );
+                                    #[cfg(target_os = "macos")]
+                                    let app_drawn = !in_archive
+                                        && paint_app_icon(
+                                            &mut self.os_icons,
+                                            ui.painter(),
+                                            icon_rect,
+                                            p,
+                                            &it.path,
+                                            it.is_hidden,
+                                        );
+                                    #[cfg(not(target_os = "macos"))]
+                                    let app_drawn = false;
+                                    if !app_drawn {
+                                        icons::draw_folder_icon_colored(
+                                            ui.painter(),
+                                            icon_rect,
+                                            p,
+                                            it.is_hidden,
+                                            if in_archive {
+                                                None
+                                            } else {
+                                                self.settings.folder_color(&it.path)
+                                            },
+                                        );
+                                    }
                                 } else {
                                     let thumb_box = if self.settings.show_media_thumbnails
                                         && !in_archive
@@ -7321,6 +7398,22 @@ impl VektorApp {
                                         ) {
                                             self.settings_tab = SettingsTab::Indexing;
                                         }
+                                        if settings_nav_item(
+                                            ui,
+                                            p,
+                                            self.settings_tab == SettingsTab::System,
+                                            i18n::tr(ui_lang, "settings-system"),
+                                            None,
+                                            |painter, r, col| {
+                                                icons::draw_system_icon(painter, r, col);
+                                            },
+                                        ) {
+                                            #[cfg(target_os = "linux")]
+                                            {
+                                                self.default_fm = detect_default_file_manager();
+                                            }
+                                            self.settings_tab = SettingsTab::System;
+                                        }
                                         #[cfg(target_os = "macos")]
                                         {
                                             let perm_dot = match self.full_disk_access {
@@ -8269,6 +8362,100 @@ impl VektorApp {
                                                                 RichText::new(warn)
                                                                     .size(11.5)
                                                                     .color(p.danger),
+                                                            );
+                                                        }
+                                                    });
+                                                }
+                                                SettingsTab::System => {
+                                                    ui.label(
+                                                        RichText::new(i18n::tr(
+                                                            ui_lang,
+                                                            "settings-system",
+                                                        ))
+                                                        .size(16.0)
+                                                        .strong()
+                                                        .color(p.text_primary),
+                                                    );
+
+                                                    settings_card(ui, p, None, |ui| {
+                                                        ui.label(
+                                                            RichText::new(i18n::tr(
+                                                                ui_lang,
+                                                                "settings-default-fm-title",
+                                                            ))
+                                                            .size(12.5)
+                                                            .strong()
+                                                            .color(p.text_primary),
+                                                        );
+
+                                                        #[cfg(target_os = "linux")]
+                                                        {
+                                                            ui.label(
+                                                                RichText::new(i18n::tr(
+                                                                    ui_lang,
+                                                                    "settings-default-fm-hint",
+                                                                ))
+                                                                .size(12.0)
+                                                                .color(p.text_secondary),
+                                                            );
+
+                                                            let (status_key, status_color) = match &self.default_fm {
+                                                                DefaultFileManager::IsDefault => (
+                                                                    "settings-default-fm-is-default",
+                                                                    Color32::from_rgb(46, 160, 67),
+                                                                ),
+                                                                DefaultFileManager::Other(_) => (
+                                                                    "settings-default-fm-not-default",
+                                                                    p.text_secondary,
+                                                                ),
+                                                            };
+                                                            ui.horizontal(|ui| {
+                                                                let (dot_r, _) =
+                                                                    ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                                                                ui.painter().circle_filled(dot_r.center(), 4.5, status_color);
+                                                                ui.label(
+                                                                    RichText::new(i18n::tr(ui_lang, status_key))
+                                                                        .size(13.5)
+                                                                        .color(status_color)
+                                                                        .strong(),
+                                                                );
+                                                            });
+
+                                                            ui.add_space(4.0);
+                                                            if ui
+                                                                .button(i18n::tr(ui_lang, "settings-default-fm-set"))
+                                                                .clicked()
+                                                            {
+                                                                match crate::system::set_default_file_manager() {
+                                                                    Ok(()) => {
+                                                                        self.default_fm = detect_default_file_manager();
+                                                                        self.set_notice(
+                                                                            i18n::tr(ui_lang, "settings-default-fm-done"),
+                                                                            false,
+                                                                        );
+                                                                    }
+                                                                    Err(err) => {
+                                                                        self.set_notice(
+                                                                            format!(
+                                                                                "{}: {err}",
+                                                                                i18n::tr(ui_lang, "settings-default-fm-failed")
+                                                                            ),
+                                                                            true,
+                                                                        );
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+
+                                                        #[cfg(not(target_os = "linux"))]
+                                                        {
+                                                            ui.label(
+                                                                RichText::new(i18n::tr(
+                                                                    ui_lang,
+                                                                    "settings-default-fm-unsupported",
+                                                                ))
+                                                                .size(12.0)
+                                                                .color(p.text_secondary),
                                                             );
                                                         }
                                                     });
@@ -11076,6 +11263,42 @@ fn paint_file_icon_cached(
     } else {
         icons::draw_file_icon(painter, rect, p, kind_label, ext, is_hidden);
     }
+}
+
+/// Draws the real application icon for a `.app` bundle (macOS), fetched by path
+/// so each app shows its own artwork instead of a folder icon. Returns `true`
+/// when `path` is an `.app` bundle (its icon was drawn or requested), so the
+/// caller can skip the generic folder icon.
+#[cfg(target_os = "macos")]
+fn paint_app_icon(
+    os_icons: &mut OsIconCache,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    p: &Palette,
+    path: &Path,
+    is_hidden: bool,
+) -> bool {
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("app")) {
+        return false;
+    }
+    let key = path.to_string_lossy().to_string();
+    if let Some(tex) = os_icons.get_or_request_path(&key) {
+        let tint = if is_hidden {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 130)
+        } else {
+            Color32::WHITE
+        };
+        painter.image(
+            tex.id(),
+            rect,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
+            tint,
+        );
+    } else {
+        // Still loading: a generic app glyph so it never looks like a folder.
+        icons::draw_apps_icon(painter, rect, p.accent);
+    }
+    true
 }
 
 fn configure_fonts(ctx: &Context, include_cjk: bool) {

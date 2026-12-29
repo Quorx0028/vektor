@@ -732,6 +732,52 @@ pub fn draw_gear_icon(painter: &Painter, rect: Rect, color: Color32) {
     painter.circle_stroke(c, r_hole, s);
 }
 
+/// A 2x2 grid of rounded squares — the "applications / programs" glyph used in
+/// the macOS sidebar (mirrors Finder's Applications entry).
+pub fn draw_apps_icon(painter: &Painter, rect: Rect, color: Color32) {
+    let r = rect.shrink(1.4);
+    let gap = r.width() * 0.18;
+    let cell = ((r.width() - gap) * 0.5).max(2.5);
+    let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 215);
+    let s = Stroke::new(1.1, color);
+    for dx in [0.0_f32, cell + gap] {
+        for dy in [0.0_f32, cell + gap] {
+            let box_r = Rect::from_min_size(r.min + Vec2::new(dx, dy), Vec2::splat(cell));
+            painter.rect_filled(box_r, CornerRadius::same(2), fill);
+            painter.rect_stroke(box_r, CornerRadius::same(2), s, egui::StrokeKind::Inside);
+        }
+    }
+}
+
+/// A monitor with a stand — the "system / OS integration" glyph for settings.
+pub fn draw_system_icon(painter: &Painter, rect: Rect, color: Color32) {
+    let r = rect.shrink(1.2);
+    let s = Stroke::new(1.3, color);
+    let screen_h = (r.height() * 0.64).max(4.0);
+    let screen = Rect::from_min_size(r.min, Vec2::new(r.width(), screen_h));
+    let fill = Color32::from_rgba_unmultiplied(
+        color.r(),
+        color.g(),
+        color.b(),
+        ((u16::from(color.a()) * 40) / 255) as u8,
+    );
+    painter.rect_filled(screen, CornerRadius::same(2), fill);
+    painter.rect_stroke(screen, CornerRadius::same(2), s, egui::StrokeKind::Inside);
+    let cx = r.center().x;
+    painter.line_segment(
+        [Pos2::new(cx, screen.bottom()), Pos2::new(cx, r.bottom())],
+        s,
+    );
+    let base_w = r.width() * 0.42;
+    painter.line_segment(
+        [
+            Pos2::new(cx - base_w * 0.5, r.bottom()),
+            Pos2::new(cx + base_w * 0.5, r.bottom()),
+        ],
+        s,
+    );
+}
+
 pub fn draw_chevron_right(painter: &Painter, rect: Rect, color: Color32) {
     let c = rect.center();
     let d = rect.width().min(rect.height()) * 0.28;

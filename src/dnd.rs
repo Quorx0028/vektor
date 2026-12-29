@@ -85,6 +85,12 @@ fn parse_file_uri_list(raw: &str) -> Vec<PathBuf> {
         } else {
             continue;
         };
+        // A bare "file:///" / "file://localhost/" carries no path; decoding it
+        // would yield the filesystem root ("/"), which a paste would then try
+        // to copy in full. Treat an empty path as "nothing to import".
+        if rest.is_empty() {
+            continue;
+        }
         let bytes = rest.as_bytes();
         let mut decoded = Vec::with_capacity(bytes.len() + 1);
         #[cfg(not(windows))]
@@ -711,7 +717,8 @@ mod platform {
         if trimmed.is_empty() || trimmed.contains('\0') {
             return Err(String::from("Invalid application command"));
         }
-        if Path::new(trimmed).exists() {
+        // An explicit path (containing a separator) that exists is used directly.
+        if trimmed.contains(['\\', '/']) && Path::new(trimmed).is_file() {
             Command::new(trimmed)
                 .arg(&abs)
                 .spawn()
@@ -722,7 +729,11 @@ mod platform {
         let Some((prog, args)) = tokens.split_first() else {
             return Err(String::from("Empty application command"));
         };
-        Command::new(prog)
+        // Bare names are resolved to an absolute path that never consults the
+        // current directory, so a planted binary in the CWD cannot be run
+        // instead of the real System32/PATH program.
+        let prog_path = crate::fs_ops::resolve_windows_program(prog);
+        Command::new(&prog_path)
             .args(args)
             .arg(&abs)
             .spawn()

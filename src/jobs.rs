@@ -87,30 +87,44 @@ impl JobManager {
         let j = job.clone();
 
         std::thread::spawn(move || {
-            let (items, bytes) = fs_ops::estimate_workload(&clipboard.paths, Some(&j.cancelled));
-            j.items_total.store(items, Ordering::Relaxed);
-            j.bytes_total.store(bytes, Ordering::Relaxed);
+            // Catch panics so the job's `done` flag is always set; an unwrapped
+            // panic would otherwise leave the job stuck in the progress bar and
+            // keep the UI in a repaint loop. On panic we record an error so the
+            // user sees the operation failed instead of it silently vanishing.
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let (items, bytes) =
+                    fs_ops::estimate_workload(&clipboard.paths, Some(&j.cancelled));
+                j.items_total.store(items, Ordering::Relaxed);
+                j.bytes_total.store(bytes, Ordering::Relaxed);
 
-            match fs_ops::paste_items_tracked_with_progress(
-                &clipboard,
-                &dest_dir,
-                Some(&j.bytes_done),
-                Some(&j.items_done),
-                Some(&j.cancelled),
-                Some(&j.transferred_pairs),
-            ) {
-                Ok(pairs) => {
-                    let created: Vec<PathBuf> =
-                        pairs.iter().map(|(_, dst)| dst.clone()).collect();
-                    if let Ok(mut guard) = j.created_paths.lock() {
-                        *guard = created;
+                match fs_ops::paste_items_tracked_with_progress(
+                    &clipboard,
+                    &dest_dir,
+                    Some(&j.bytes_done),
+                    Some(&j.items_done),
+                    Some(&j.cancelled),
+                    Some(&j.transferred_pairs),
+                ) {
+                    Ok(pairs) => {
+                        let created: Vec<PathBuf> =
+                            pairs.iter().map(|(_, dst)| dst.clone()).collect();
+                        if let Ok(mut guard) = j.created_paths.lock() {
+                            *guard = created;
+                        }
+                    }
+                    Err(e) => {
+                        if let Ok(mut guard) = j.error.lock() {
+                            *guard = Some(e);
+                        }
                     }
                 }
-                Err(e) => {
-                    if let Ok(mut guard) = j.error.lock() {
-                        *guard = Some(e);
-                    }
-                }
+            }))
+            .is_err();
+            if panicked
+                && let Ok(mut guard) = j.error.lock()
+                && guard.is_none()
+            {
+                *guard = Some(String::from("The operation failed unexpectedly"));
             }
             j.done.store(true, Ordering::Release);
         });
@@ -132,25 +146,37 @@ impl JobManager {
         let j = job.clone();
 
         std::thread::spawn(move || {
-            match archive::compress_to_zip_with_progress(
-                &sources,
-                &dest_zip,
-                Some(&j.bytes_done),
-                Some(&j.bytes_total),
-                Some(&j.items_done),
-                Some(&j.items_total),
-                Some(&j.cancelled),
-            ) {
-                Ok(()) => {
-                    if let Ok(mut guard) = j.created_paths.lock() {
-                        *guard = vec![dest_zip];
+            // Catch panics so the job's `done` flag is always set; an unwrapped
+            // panic would otherwise leave the job stuck in the progress bar and
+            // keep the UI in a repaint loop.
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                match archive::compress_to_zip_with_progress(
+                    &sources,
+                    &dest_zip,
+                    Some(&j.bytes_done),
+                    Some(&j.bytes_total),
+                    Some(&j.items_done),
+                    Some(&j.items_total),
+                    Some(&j.cancelled),
+                ) {
+                    Ok(()) => {
+                        if let Ok(mut guard) = j.created_paths.lock() {
+                            *guard = vec![dest_zip.clone()];
+                        }
+                    }
+                    Err(e) => {
+                        if let Ok(mut guard) = j.error.lock() {
+                            *guard = Some(e);
+                        }
                     }
                 }
-                Err(e) => {
-                    if let Ok(mut guard) = j.error.lock() {
-                        *guard = Some(e);
-                    }
-                }
+            }))
+            .is_err();
+            if panicked
+                && let Ok(mut guard) = j.error.lock()
+                && guard.is_none()
+            {
+                *guard = Some(String::from("The operation failed unexpectedly"));
             }
             j.done.store(true, Ordering::Release);
         });
@@ -168,25 +194,37 @@ impl JobManager {
         let j = job.clone();
 
         std::thread::spawn(move || {
-            match archive::extract_archive_with_progress(
-                &archive_path,
-                &dest_dir,
-                Some(&j.bytes_done),
-                Some(&j.bytes_total),
-                Some(&j.items_done),
-                Some(&j.items_total),
-                Some(&j.cancelled),
-            ) {
-                Ok(created) => {
-                    if let Ok(mut guard) = j.created_paths.lock() {
-                        *guard = created;
+            // Catch panics so the job's `done` flag is always set; an unwrapped
+            // panic would otherwise leave the job stuck in the progress bar and
+            // keep the UI in a repaint loop.
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                match archive::extract_archive_with_progress(
+                    &archive_path,
+                    &dest_dir,
+                    Some(&j.bytes_done),
+                    Some(&j.bytes_total),
+                    Some(&j.items_done),
+                    Some(&j.items_total),
+                    Some(&j.cancelled),
+                ) {
+                    Ok(created) => {
+                        if let Ok(mut guard) = j.created_paths.lock() {
+                            *guard = created;
+                        }
+                    }
+                    Err(e) => {
+                        if let Ok(mut guard) = j.error.lock() {
+                            *guard = Some(e);
+                        }
                     }
                 }
-                Err(e) => {
-                    if let Ok(mut guard) = j.error.lock() {
-                        *guard = Some(e);
-                    }
-                }
+            }))
+            .is_err();
+            if panicked
+                && let Ok(mut guard) = j.error.lock()
+                && guard.is_none()
+            {
+                *guard = Some(String::from("The operation failed unexpectedly"));
             }
             j.done.store(true, Ordering::Release);
         });
@@ -209,36 +247,48 @@ impl JobManager {
         let j = job.clone();
 
         std::thread::spawn(move || {
-            j.items_total.store(paths.len(), Ordering::Relaxed);
-            let res = if permanent {
-                let mut err_msg = None;
-                for p in &paths {
-                    if j.cancelled.load(Ordering::Relaxed) {
-                        err_msg = Some(String::from("Cancelled"));
-                        break;
+            // Catch panics so the job's `done` flag is always set; an unwrapped
+            // panic would otherwise leave the job stuck in the progress bar and
+            // keep the UI in a repaint loop.
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                j.items_total.store(paths.len(), Ordering::Relaxed);
+                let res = if permanent {
+                    let mut err_msg = None;
+                    for p in &paths {
+                        if j.cancelled.load(Ordering::Relaxed) {
+                            err_msg = Some(String::from("Cancelled"));
+                            break;
+                        }
+                        if let Err(e) = fs_ops::delete_permanently(std::slice::from_ref(p)) {
+                            err_msg = Some(e);
+                            break;
+                        }
+                        j.items_done.fetch_add(1, Ordering::Relaxed);
                     }
-                    if let Err(e) = fs_ops::delete_permanently(std::slice::from_ref(p)) {
-                        err_msg = Some(e);
-                        break;
+                    match err_msg {
+                        Some(e) => Err(e),
+                        None => Ok(()),
                     }
-                    j.items_done.fetch_add(1, Ordering::Relaxed);
-                }
-                match err_msg {
-                    Some(e) => Err(e),
-                    None => Ok(()),
-                }
-            } else {
-                let r = fs_ops::move_to_trash(&paths);
-                if r.is_ok() {
-                    j.items_done.store(paths.len(), Ordering::Relaxed);
-                }
-                r
-            };
+                } else {
+                    let r = fs_ops::move_to_trash(&paths);
+                    if r.is_ok() {
+                        j.items_done.store(paths.len(), Ordering::Relaxed);
+                    }
+                    r
+                };
 
-            if let Err(e) = res
+                if let Err(e) = res
+                    && let Ok(mut guard) = j.error.lock()
+                {
+                    *guard = Some(e);
+                }
+            }))
+            .is_err();
+            if panicked
                 && let Ok(mut guard) = j.error.lock()
+                && guard.is_none()
             {
-                *guard = Some(e);
+                *guard = Some(String::from("The operation failed unexpectedly"));
             }
             j.done.store(true, Ordering::Release);
         });
@@ -277,7 +327,13 @@ pub fn spawn_inspect_properties(path: PathBuf) -> PendingProperties {
     let res_c = Arc::clone(&result);
 
     std::thread::spawn(move || {
-        let r = fs_ops::inspect_properties(&path);
+        // Catch panics so `done` is always set: an uncaught panic here would
+        // leave the properties request pending forever and keep the UI in a
+        // 60fps repaint loop (the pending flag never clears).
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fs_ops::inspect_properties(&path)
+        }))
+        .unwrap_or_else(|_| Err(String::from("Failed to read item properties")));
         if let Ok(mut guard) = res_c.lock() {
             *guard = Some(r);
         }
@@ -360,7 +416,13 @@ fn spawn_read_directory_with_mode(
     let res_c = Arc::clone(&result);
 
     std::thread::spawn(move || {
-        let r = fs_ops::read_directory(&path_c, show_hidden, sort_by, sort_asc, folders_first);
+        // Catch panics so `done` is always set: an uncaught panic here would
+        // leave the folder stuck on "Loading..." forever and keep the UI in a
+        // 60fps repaint loop (the pending flag never clears).
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fs_ops::read_directory(&path_c, show_hidden, sort_by, sort_asc, folders_first)
+        }))
+        .unwrap_or_else(|_| Err(String::from("Failed to read the folder")));
         if let Ok(mut guard) = res_c.lock() {
             *guard = Some(r);
         }
@@ -448,18 +510,23 @@ pub fn spawn_calculate_folder_sizes(dir: PathBuf, subdirs: Vec<PathBuf>) -> Pend
     let done_c = Arc::clone(&done);
 
     std::thread::spawn(move || {
-        subdirs.into_par_iter().for_each(|sd| {
-            if cancel_c.load(Ordering::Relaxed) {
-                return;
-            }
-            let bytes = dir_recursive_bytes(&sd, &cancel_c);
-            if !cancel_c.load(Ordering::Relaxed)
-                && let Ok(mut map) = sizes_c.lock()
-            {
-                map.insert(sd, bytes);
-            }
-            comp_c.fetch_add(1, Ordering::Relaxed);
-        });
+        // Catch panics from the parallel size scan so `done` is always set;
+        // otherwise a panic would leave folder sizes pending forever and keep
+        // the UI in a 60fps repaint loop.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            subdirs.into_par_iter().for_each(|sd| {
+                if cancel_c.load(Ordering::Relaxed) {
+                    return;
+                }
+                let bytes = dir_recursive_bytes(&sd, &cancel_c);
+                if !cancel_c.load(Ordering::Relaxed)
+                    && let Ok(mut map) = sizes_c.lock()
+                {
+                    map.insert(sd, bytes);
+                }
+                comp_c.fetch_add(1, Ordering::Relaxed);
+            });
+        }));
         done_c.store(true, Ordering::Release);
     });
 

@@ -76,6 +76,18 @@ impl OsIconCache {
     /// one-time background fetch if not yet requested.
     pub fn get_or_request(&mut self, ext: &str) -> Option<&egui::TextureHandle> {
         let key = normalize_ext_key(ext);
+        self.cached_or_request(key)
+    }
+
+    /// Returns the OS icon for a specific file/bundle *path* (e.g. a `.app`),
+    /// fetched once in the background. Keyed by the full path so each
+    /// application shows its own icon instead of a generic type icon. The
+    /// worker treats keys starting with `/` as paths (see `run_icon_worker`).
+    pub fn get_or_request_path(&mut self, path: &str) -> Option<&egui::TextureHandle> {
+        self.cached_or_request(path.to_string())
+    }
+
+    fn cached_or_request(&mut self, key: String) -> Option<&egui::TextureHandle> {
         if let Some(entry) = self.textures.get(&key) {
             return entry.as_ref();
         }
@@ -146,6 +158,19 @@ fn normalize_ext_key(ext: &str) -> String {
     }
 }
 
+/// Fetches an icon for a specific path key. Only macOS has per-path bundle
+/// icons (`.app`); other platforms return `None` (path keys are only ever
+/// enqueued from macOS-gated UI code).
+#[cfg(target_os = "macos")]
+fn fetch_path_icon(key: &str) -> Option<DecodedOsIcon> {
+    platform::fetch_icon_for_path(key)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn fetch_path_icon(_key: &str) -> Option<DecodedOsIcon> {
+    None
+}
+
 fn run_icon_worker(shared: Arc<(Mutex<WorkerState>, Condvar)>) {
     let _platform_guard = platform::WorkerGuard::enter();
 
@@ -168,8 +193,24 @@ fn run_icon_worker(shared: Arc<(Mutex<WorkerState>, Condvar)>) {
             }
         };
 
-        let raw_ext = if ext_key == "_noext" { "" } else { &ext_key };
-        let icon = platform::fetch_icon_for_extension(raw_ext);
+        // Keys starting with '/' are file/bundle paths (e.g. a `.app`), fetched
+        // per-path so each app shows its own icon; anything else is a file
+        // extension. Catch panics from the fetcher so the worker survives and
+        // `in_flight` still drains (via a `None` result) — an unwrapped panic
+        // would kill the worker and leave `poll()` returning true forever (a
+        // 60fps repaint loop with the icon never resolving).
+        let icon = if ext_key.starts_with('/') {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                fetch_path_icon(&ext_key)
+            }))
+            .unwrap_or(None)
+        } else {
+            let raw_ext = if ext_key == "_noext" { "" } else { &ext_key };
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                platform::fetch_icon_for_extension(raw_ext)
+            }))
+            .unwrap_or(None)
+        };
 
         if let Ok(mut guard) = shared.0.lock()
             && !guard.shutdown
@@ -308,6 +349,36 @@ mod platform {
             }
 
             let img = ns_image?;
+            nsimage_to_rgba(&img)
+        })
+    }
+
+    /// Fetches the icon for a specific file/bundle path (e.g. a `.app`).
+    /// Unlike `fetch_icon_for_extension` — which returns a generic icon for a
+    /// file *type* — this returns the *actual* per-app icon via
+    /// `NSWorkspace iconForFile:`, so each application shows its own artwork.
+    pub fn fetch_icon_for_path(path: &str) -> Option<DecodedOsIcon> {
+        autoreleasepool(|_| unsafe {
+            let ws_cls = cls(c"NSWorkspace")?;
+            let ns_str_cls = cls(c"NSString")?;
+            let ws: Option<Retained<AnyObject>> = msg_send![ws_cls, sharedWorkspace];
+            let ws = ws?;
+            let c_path = CString::new(path).ok()?;
+            let ns_path: Option<Retained<AnyObject>> =
+                msg_send![ns_str_cls, stringWithUTF8String: c_path.as_ptr()];
+            let ns_path = ns_path?;
+            let ns_image: Option<Retained<AnyObject>> = msg_send![&*ws, iconForFile: &*ns_path];
+            let img = ns_image?;
+            nsimage_to_rgba(&img)
+        })
+    }
+
+    /// Renders an `NSImage` into a `TARGET_ICON_PX` RGBA buffer for egui.
+    fn nsimage_to_rgba(img: &AnyObject) -> Option<DecodedOsIcon> {
+        // SAFETY: `img` is a valid retained NSImage and the CoreGraphics calls
+        // below follow standard create/draw/release ownership; the bitmap
+        // context is released on every path after creation.
+        unsafe {
             let dim = TARGET_ICON_PX;
             let mut proposed = CGRect {
                 origin: CGPoint { x: 0.0, y: 0.0 },
@@ -319,7 +390,7 @@ mod platform {
             let nil_ctx: *const AnyObject = std::ptr::null();
             let nil_hints: *const AnyObject = std::ptr::null();
             let cg_img: *mut CGImageOpaque = msg_send![
-                &*img,
+                img,
                 CGImageForProposedRect: &mut proposed,
                 context: nil_ctx,
                 hints: nil_hints
@@ -377,7 +448,7 @@ mod platform {
                 height: dim as u32,
                 rgba,
             })
-        })
+        }
     }
 }
 

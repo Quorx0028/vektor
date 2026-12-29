@@ -214,11 +214,19 @@ impl PreviewManager {
                 }
             }
             let _slot = PreviewSlotGuard;
-            let loaded = load_preview(&path_c, &cancel_c);
+            // Catch panics from the preview decoder (image/PDF/docs on exotic
+            // inputs) so `done` is always set. An unwrapped panic would leave the
+            // preview pending forever and drive a 60fps repaint loop; on panic we
+            // leave the result empty and poll() still clears the pending entry, so
+            // the panel degrades gracefully instead of hanging.
+            let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                load_preview(&path_c, &cancel_c)
+            }));
             if !cancel_c.load(Ordering::Relaxed)
                 && let Ok(mut guard) = res_c.lock()
+                && let Ok(outcome) = loaded
             {
-                *guard = Some(loaded);
+                *guard = Some(outcome);
             }
             done_c.store(true, Ordering::Release);
         });

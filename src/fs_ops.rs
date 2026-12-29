@@ -385,6 +385,15 @@ pub fn is_protected_system_path(path: &Path) -> bool {
         if PROTECTED.iter().any(|&p| s == p) {
             return true;
         }
+        // A direct child of /Users is a user home directory (including other
+        // users' profiles, Shared, Public, Default) — never deletable/trashable/
+        // renamable/cut-movable. The current user's own home is already covered
+        // above; this closes the gap for sibling profiles.
+        if let Some(parent) = canon.parent()
+            && parent.to_string_lossy() == "/Users"
+        {
+            return true;
+        }
     }
     #[cfg(target_os = "linux")]
     {
@@ -393,6 +402,13 @@ pub fn is_protected_system_path(path: &Path) -> bool {
             "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr", "/var",
         ];
         if PROTECTED.iter().any(|&p| s == p) {
+            return true;
+        }
+        // A direct child of /home is a user home directory (including other
+        // users' profiles) — never deletable/trashable/renamable/cut-movable.
+        if let Some(parent) = canon.parent()
+            && parent.to_string_lossy() == "/home"
+        {
             return true;
         }
     }
@@ -412,6 +428,13 @@ pub fn is_protected_system_path(path: &Path) -> bool {
             ":\\users",
         ];
         if PROTECTED_SUFFIXES.iter().any(|suf| trimmed.ends_with(suf)) {
+            return true;
+        }
+        // A direct child of any ":\users" is a user profile directory (including
+        // other users') — never deletable/trashable/renamable/cut-movable.
+        if let Some(parent) = canon.parent()
+            && parent.to_string_lossy().to_ascii_lowercase().ends_with(":\\users")
+        {
             return true;
         }
     }
@@ -860,7 +883,13 @@ pub fn undo_rename(current_path: &Path, original_path: &Path) -> Result<PathBuf,
             current_path.display()
         ));
     }
-    if fs::symlink_metadata(original_path).is_ok() {
+    // On case-insensitive filesystems (macOS/Windows) the original path still
+    // resolves to the same file after a case-only rename, so it is not a real
+    // conflict — mirror `rename_item` and allow the undo (a direct rename
+    // updates the case there).
+    if fs::symlink_metadata(original_path).is_ok()
+        && !is_same_case_only_target(original_path, current_path)
+    {
         return Err(format!(
             "Cannot undo rename: '{}' already exists",
             original_path.display()
@@ -1386,6 +1415,52 @@ fn windows_system32_exe(rel: &str) -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
     root.join("System32").join(rel)
+}
+
+/// Resolves a bare program name to an absolute path without consulting the
+/// current working directory.
+///
+/// `CreateProcess` searches the *current directory* before System32/PATH when
+/// given a bare name, so spawning `notepad.exe` / `code` from a Vektor instance
+/// started inside an attacker-controlled folder (e.g. a portable run from an
+/// extracted archive) could execute a planted binary. Resolving up front —
+/// System32 first, then PATH while skipping empty entries (an empty PATH entry
+/// means the CWD on Windows) — removes that hijack vector. Names that already
+/// contain a path separator are returned unchanged.
+#[cfg(target_os = "windows")]
+pub fn resolve_windows_program(name: &str) -> PathBuf {
+    if name.contains(['\\', '/']) {
+        return PathBuf::from(name);
+    }
+    let sys = windows_system32_exe(name);
+    if sys.is_file() {
+        return sys;
+    }
+    let needs_exe = !name.to_ascii_lowercase().ends_with(".exe");
+    if needs_exe {
+        let sys_exe = windows_system32_exe(&format!("{name}.exe"));
+        if sys_exe.is_file() {
+            return sys_exe;
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return candidate;
+            }
+            if needs_exe {
+                let candidate_exe = dir.join(format!("{name}.exe"));
+                if candidate_exe.is_file() {
+                    return candidate_exe;
+                }
+            }
+        }
+    }
+    PathBuf::from(name)
 }
 
 pub fn open_with_system(path: &Path) -> Result<(), String> {

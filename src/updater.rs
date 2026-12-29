@@ -178,7 +178,13 @@ impl UpdateManager {
         let updates_dir = self.updates_dir.clone();
         thread::spawn(move || {
             let (version, url, sha256, size) = available;
-            let res = download_and_stage(&updates_dir, &version, &url, &sha256, size);
+            // Catch a panic inside download/stage so `in_flight` is always
+            // cleared below; a stuck flag would silently disable all future
+            // update checks until restart. The update logic itself is unchanged.
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                download_and_stage(&updates_dir, &version, &url, &sha256, size)
+            }))
+            .unwrap_or_else(|_| Err(String::from("Update download failed unexpectedly")));
             let mut guard = lock_state(&shared);
             guard.in_flight = false;
             match res {
@@ -251,7 +257,13 @@ impl UpdateManager {
             if initial_delay {
                 thread::sleep(Duration::from_secs(3));
             }
-            let manifest_res = fetch_manifest_for_channel(include_dev);
+            // Catch a panic inside the manifest fetch so `in_flight` is always
+            // cleared by the error branch below; a stuck flag would silently
+            // disable future update checks. Update logic itself is unchanged.
+            let manifest_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                fetch_manifest_for_channel(include_dev)
+            }))
+            .unwrap_or_else(|_| Err(String::from("Update check failed unexpectedly")));
             let now = unix_now_secs();
             match manifest_res {
                 Err(err) => {
@@ -337,13 +349,16 @@ impl UpdateManager {
                         version: clean_ver.clone(),
                     };
 
-                    let stage_res = download_and_stage(
-                        &updates_dir,
-                        &clean_ver,
-                        &target.url,
-                        &target.sha256,
-                        target.size,
-                    );
+                    let stage_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        download_and_stage(
+                            &updates_dir,
+                            &clean_ver,
+                            &target.url,
+                            &target.sha256,
+                            target.size,
+                        )
+                    }))
+                    .unwrap_or_else(|_| Err(String::from("Update download failed unexpectedly")));
                     let mut guard = lock_state(&shared);
                     guard.in_flight = false;
                     match stage_res {

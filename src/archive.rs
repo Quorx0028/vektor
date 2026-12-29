@@ -157,6 +157,25 @@ fn safe_prepare_dest(dest_root: &Path, clean_rel: &str, is_dir: bool) -> Result<
     Ok(cur)
 }
 
+/// Returns a write target that will not clobber pre-existing user data.
+///
+/// Bulk extraction must never silently overwrite a file that is already in the
+/// destination directory — a very common way to lose data. Directory entries
+/// keep their prepared path; a file entry whose target already exists gets a
+/// unique, non-colliding name in the same directory, matching the behaviour
+/// paste and single-entry extraction already use.
+fn avoid_clobber(dest: PathBuf, is_dir: bool) -> PathBuf {
+    if is_dir {
+        return dest;
+    }
+    if fs::symlink_metadata(&dest).is_ok()
+        && let (Some(parent), Some(name)) = (dest.parent(), dest.file_name())
+    {
+        return fs_ops::unique_target_path(parent, &name.to_string_lossy());
+    }
+    dest
+}
+
 #[derive(Clone)]
 struct RawArchiveRecord {
     clean_path: String,
@@ -980,7 +999,10 @@ pub fn extract_archive_with_progress(
                 if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
                     return Err(String::from("Cancelled"));
                 }
-                let dest_path = safe_prepare_dest(dest_dir, &entry.clean_path, entry.is_dir)?;
+                let dest_path = avoid_clobber(
+                    safe_prepare_dest(dest_dir, &entry.clean_path, entry.is_dir)?,
+                    entry.is_dir,
+                );
                 if let Some(first_seg) = entry.clean_path.split('/').next() {
                     let top = dest_dir.join(first_seg);
                     if top_seen.insert(top.clone()) {
@@ -1013,6 +1035,7 @@ pub fn extract_archive_with_progress(
             let buf = BufReader::new(file);
 
             let mut total_extracted_bytes = 0u64;
+            let mut extract_entry_count = 0usize;
             let mut extract_entry = |raw_name: &str,
                                      typeflag: u8,
                                      size: u64,
@@ -1021,6 +1044,16 @@ pub fn extract_archive_with_progress(
              -> Result<bool, String> {
                 if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
                     return Err(String::from("Cancelled"));
+                }
+                // Count every header (including skipped symlink/hardlink/FIFO
+                // entries) against the entry limit so a crafted tar with millions
+                // of tiny or special entries cannot exhaust inodes or run
+                // unbounded — mirroring the ZIP branch's MAX_EXTRACT_ENTRIES.
+                extract_entry_count += 1;
+                if extract_entry_count > MAX_EXTRACT_ENTRIES {
+                    return Err(format!(
+                        "Archive exceeds the {MAX_EXTRACT_ENTRIES}-entry safety limit"
+                    ));
                 }
                 // Strictly accept regular files ('0'/0) and directories ('5'); skip symlinks, hardlinks, FIFOs, devices.
                 if !matches!(typeflag, 0 | b'0' | b'5') {
@@ -1033,7 +1066,7 @@ pub fn extract_archive_with_progress(
                 if !is_dir && size > MAX_EXTRACT_ENTRY_BYTES {
                     return Err(format!("{clean} exceeds maximum allowed extracted size"));
                 }
-                let dest_path = safe_prepare_dest(dest_dir, &clean, is_dir)?;
+                let dest_path = avoid_clobber(safe_prepare_dest(dest_dir, &clean, is_dir)?, is_dir);
                 if let Some(first_seg) = clean.split('/').next() {
                     let top = dest_dir.join(first_seg);
                     if top_seen.insert(top.clone()) {

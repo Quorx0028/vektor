@@ -279,7 +279,14 @@ fn worker_loop(shared: Arc<(Mutex<WorkerState>, Condvar)>) {
         let thumb = if cancel.load(Ordering::Acquire) {
             None
         } else {
-            decode_media_thumb_with_cancel(&job.key.path, &job.ext, &cancel)
+            // Catch panics from the thumbnail decoder so the worker survives and
+            // still marks the job ready (with no thumb). An unwrapped panic would
+            // kill the worker thread and leave `in_flight` non-empty forever — a
+            // 60fps repaint loop with thumbnails never resolving.
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                decode_media_thumb_with_cancel(&job.key.path, &job.ext, &cancel)
+            }))
+            .unwrap_or(None)
         };
         let wakeup_ctx = if let Ok(mut st) = shared.0.lock()
             && !st.stop
