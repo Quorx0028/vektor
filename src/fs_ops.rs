@@ -382,7 +382,10 @@ pub fn is_protected_system_path(path: &Path) -> bool {
             "/dev",
             "/Volumes",
         ];
-        if PROTECTED.iter().any(|&p| s == p) {
+        // Case-insensitive: APFS is case-insensitive by default and
+        // `canonicalize` does not normalize case, so "/USERS" or "/users/…"
+        // must not slip past the protected list.
+        if PROTECTED.iter().any(|&p| s.eq_ignore_ascii_case(p)) {
             return true;
         }
         // A direct child of /Users is a user home directory (including other
@@ -390,7 +393,7 @@ pub fn is_protected_system_path(path: &Path) -> bool {
         // renamable/cut-movable. The current user's own home is already covered
         // above; this closes the gap for sibling profiles.
         if let Some(parent) = canon.parent()
-            && parent.to_string_lossy() == "/Users"
+            && parent.to_string_lossy().eq_ignore_ascii_case("/Users")
         {
             return true;
         }
@@ -1131,7 +1134,18 @@ pub fn paste_items_tracked_with_progress(
 /// devices (EXDEV on Unix, ERROR_NOT_SAME_DEVICE / ERROR_PRIVILEGE_NOT_HELD
 /// on Windows) — the only case where a copy+delete fallback is safe.
 fn is_cross_device_error(e: &std::io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(18) | Some(17) | Some(1314))
+    #[cfg(windows)]
+    {
+        // ERROR_NOT_SAME_DEVICE (17) or ERROR_PRIVILEGE_NOT_HELD (1314).
+        matches!(e.raw_os_error(), Some(17) | Some(1314))
+    }
+    #[cfg(not(windows))]
+    {
+        // EXDEV (18). Unix uses 17 for EEXIST, which is *not* a cross-device
+        // condition, so it must not be matched here (doing so would turn a
+        // rename race into a silent copy+delete and leave duplicates).
+        matches!(e.raw_os_error(), Some(18))
+    }
 }
 
 /// Deletes the source of a cross-device cut after its copy completed.
@@ -1409,7 +1423,7 @@ pub fn ensure_absolute_for_exec(path: &Path) -> PathBuf {
 }
 
 #[cfg(target_os = "windows")]
-fn windows_system32_exe(rel: &str) -> PathBuf {
+pub fn windows_system32_exe(rel: &str) -> PathBuf {
     let root = std::env::var_os("SystemRoot")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -1427,20 +1441,24 @@ fn windows_system32_exe(rel: &str) -> PathBuf {
 /// System32 first, then PATH while skipping empty entries (an empty PATH entry
 /// means the CWD on Windows) — removes that hijack vector. Names that already
 /// contain a path separator are returned unchanged.
+///
+/// Returns `Err` when a bare name cannot be found in System32 or PATH: falling
+/// back to the bare name would let `CreateProcess` consult the CWD, re-opening
+/// the hijack vector this resolver exists to close.
 #[cfg(target_os = "windows")]
-pub fn resolve_windows_program(name: &str) -> PathBuf {
+pub fn resolve_windows_program(name: &str) -> Result<PathBuf, String> {
     if name.contains(['\\', '/']) {
-        return PathBuf::from(name);
+        return Ok(PathBuf::from(name));
     }
     let sys = windows_system32_exe(name);
     if sys.is_file() {
-        return sys;
+        return Ok(sys);
     }
     let needs_exe = !name.to_ascii_lowercase().ends_with(".exe");
     if needs_exe {
         let sys_exe = windows_system32_exe(&format!("{name}.exe"));
         if sys_exe.is_file() {
-            return sys_exe;
+            return Ok(sys_exe);
         }
     }
     if let Some(path_var) = std::env::var_os("PATH") {
@@ -1450,17 +1468,17 @@ pub fn resolve_windows_program(name: &str) -> PathBuf {
             }
             let candidate = dir.join(name);
             if candidate.is_file() {
-                return candidate;
+                return Ok(candidate);
             }
             if needs_exe {
                 let candidate_exe = dir.join(format!("{name}.exe"));
                 if candidate_exe.is_file() {
-                    return candidate_exe;
+                    return Ok(candidate_exe);
                 }
             }
         }
     }
-    PathBuf::from(name)
+    Err(format!("Program not found: {name}"))
 }
 
 pub fn open_with_system(path: &Path) -> Result<(), String> {

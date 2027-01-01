@@ -127,6 +127,7 @@ ctx-open-with = Открыть с помощью
 ctx-no-suggested-apps = Нет готового списка
 ctx-choose-app = Выбрать программу...
 ctx-reveal = Показать в папке
+ctx-eject = Извлечь
 ctx-pin-fav = В избранное
 ctx-unpin-fav = Убрать из избранного
 ctx-copy-n = Копировать ({ $count })
@@ -287,6 +288,12 @@ modal-prop-modified = Изменен:
 modal-prop-created = Создан:
 modal-prop-hidden = Скрытый:
 modal-prop-permissions = Права:
+modal-prop-filesystem = Файловая система:
+modal-prop-capacity = Объём:
+modal-prop-free = Свободно:
+modal-prop-removable = Съёмный:
+modal-prop-used = Занято:
+modal-prop-used-percent = Заполнено:
 
 # Settings & Updates
 settings-title = Настройки Vektor
@@ -383,4 +390,5 @@ shelf-add-selected = + Выбранные
 shelf-clear = Очистить
 notice-shelf-added = Добавлено на полку: { $count }
 notice-location-unavailable = Диск или папка больше недоступны
+notice-ejected = Извлечено
 error-folder-open-title = Не удалось открыть папку

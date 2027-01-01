@@ -127,6 +127,7 @@ ctx-open-with = Open with
 ctx-no-suggested-apps = No suggested apps
 ctx-choose-app = Choose application...
 ctx-reveal = Reveal in folder
+ctx-eject = Eject
 ctx-pin-fav = Pin to Favorites
 ctx-unpin-fav = Unpin from Favorites
 ctx-copy-n = Copy ({ $count })
@@ -283,6 +284,12 @@ modal-prop-modified = Modified:
 modal-prop-created = Created:
 modal-prop-hidden = Hidden:
 modal-prop-permissions = Permissions:
+modal-prop-filesystem = Filesystem:
+modal-prop-capacity = Capacity:
+modal-prop-free = Free:
+modal-prop-removable = Removable:
+modal-prop-used = Used:
+modal-prop-used-percent = Usage:
 
 # Settings & Updates
 settings-title = Vektor Settings
@@ -379,4 +386,5 @@ shelf-add-selected = + Selected
 shelf-clear = Clear
 notice-shelf-added = Added to Drop Shelf: { $count }
 notice-location-unavailable = Drive or folder is no longer available
+notice-ejected = Ejected
 error-folder-open-title = Cannot open folder

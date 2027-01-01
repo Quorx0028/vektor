@@ -431,6 +431,7 @@ enum ModalState {
     OpenWith { target: PathBuf, cmd: String },
     ConfirmDelete { paths: Vec<PathBuf>, permanent: bool },
     Properties(ItemProperties),
+    DiskProperties(DriveInfo),
     Settings,
 }
 
@@ -452,6 +453,11 @@ pub struct VektorApp {
     drives: Vec<DriveInfo>,
     standard_folders: Vec<StandardFolder>,
     last_drive_refresh: Instant,
+    /// Receiver for the result of an in-flight async volume eject. `None` when
+    /// no eject is running. Eject shells out to a blocking platform tool, so it
+    /// runs on a worker thread and the result is polled here (see
+    /// `poll_eject_result`) to keep the UI responsive.
+    eject_rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     clipboard: Option<FileClipboard>,
     clipboard_os_snapshot: Vec<PathBuf>,
     os_clipboard_has_files: bool,
@@ -603,6 +609,7 @@ impl VektorApp {
             drives: drives::list_drives(),
             standard_folders: drives::standard_folders(),
             last_drive_refresh: Instant::now(),
+            eject_rx: None,
             clipboard: None,
             clipboard_os_snapshot: Vec::new(),
             os_clipboard_has_files: !initial_os_clip.is_empty(),
@@ -881,6 +888,55 @@ impl VektorApp {
         if let Some(ref mut right) = tab.right {
             reload_pane_dir(right, &self.settings);
         }
+    }
+
+    /// Kick off a volume eject on a worker thread so the blocking platform tool
+    /// call (`diskutil`/`eject`/PowerShell) doesn't freeze the UI frame. The
+    /// result is delivered over a channel and picked up by `poll_eject_result`.
+    /// A no-op if an eject is already in flight, so rapid clicks can't stack.
+    fn spawn_eject(&mut self, mount: PathBuf) {
+        if self.eject_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // catch_unwind so a panic still delivers a result; otherwise the
+            // channel would disconnect and the notice would never appear.
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    drives::eject_volume(&mount)
+                }));
+            let result = result.unwrap_or_else(|_| {
+                Err(String::from("The eject operation failed unexpectedly"))
+            });
+            let _ = tx.send(result);
+        });
+        self.eject_rx = Some(rx);
+    }
+
+    /// Poll the in-flight eject result. On completion show the notice and
+    /// refresh the drive list (which also recovers panes that lived on the
+    /// ejected volume).
+    fn poll_eject_result(&mut self) {
+        let result = {
+            let Some(rx) = self.eject_rx.as_ref() else {
+                return;
+            };
+            match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(String::from(
+                    "The eject operation failed unexpectedly",
+                ))),
+            }
+        };
+        self.eject_rx = None;
+        let Some(result) = result else { return };
+        match result {
+            Ok(()) => self.set_notice(self.tr("notice-ejected"), false),
+            Err(e) => self.set_notice(e, true),
+        }
+        self.refresh_drives_and_check_ejected();
     }
 
     fn refresh_drives_and_check_ejected(&mut self) {
@@ -1372,19 +1428,34 @@ impl VektorApp {
             if let Some(ref ps) = tab.pending_search {
                 if !ps.done.load(Ordering::Acquire) {
                     any_pending = true;
-                } else if let Some(finished) = tab.pending_search.take()
-                    && finished.generation == tab.search_gen
-                    && !finished.cancel.load(Ordering::Relaxed)
-                    && let Ok(mut guard) = finished.result.lock()
-                    && let Some((resp, new_cands)) = guard.take()
-                {
-                    tab.search_response = Some(resp);
-                    tab.last_search_key = finished.key;
-                    tab.last_index_gen = finished.index_gen;
-                    tab.cached_candidates_raw = finished.raw_query;
-                    tab.cached_candidates_filter_key = finished.base_filter_key;
-                    tab.cached_candidates = Arc::new(new_cands);
-                    tab.cached_content_mode = tab.search_content_mode;
+                } else if let Some(finished) = tab.pending_search.take() {
+                    let is_current = finished.generation == tab.search_gen
+                        && !finished.cancel.load(Ordering::Relaxed);
+                    let outcome = if is_current {
+                        match finished.result.lock() {
+                            Ok(mut guard) => guard.take(),
+                            Err(_) => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((resp, new_cands)) = outcome {
+                        tab.search_response = Some(resp);
+                        tab.last_search_key = finished.key;
+                        tab.last_index_gen = finished.index_gen;
+                        tab.cached_candidates_raw = finished.raw_query;
+                        tab.cached_candidates_filter_key = finished.base_filter_key;
+                        tab.cached_candidates = Arc::new(new_cands);
+                        tab.cached_content_mode = tab.search_content_mode;
+                    } else if is_current {
+                        // Finished but produced no result (search panic or a
+                        // poisoned index lock). Mark the key as handled so
+                        // update_search_if_needed doesn't spawn a fresh thread
+                        // every frame; previous results stay on screen instead
+                        // of the UI spinning forever.
+                        tab.last_search_key = finished.key;
+                        tab.last_index_gen = finished.index_gen;
+                    }
                 }
             }
         }
@@ -2200,6 +2271,7 @@ impl eframe::App for VektorApp {
         if self.last_drive_refresh.elapsed() >= Duration::from_secs(3) {
             self.refresh_drives_and_check_ejected();
         }
+        self.poll_eject_result();
 
         if let Some((_, _, at)) = &self.status_notice
             && at.elapsed() >= Duration::from_secs(4)
@@ -3255,10 +3327,11 @@ impl VektorApp {
                             Vec2::splat(16.0),
                         );
                         icons::draw_drive_icon(ui.painter(), icon_rect, p, d.is_removable);
+                        let shown_name = truncate_text(&d.name, 24);
                         ui.painter().text(
                             rect.min + Vec2::new(28.0, 10.0),
                             egui::Align2::LEFT_CENTER,
-                            &d.name,
+                            &shown_name,
                             egui::FontId::proportional(12.5),
                             p.text_primary,
                         );
@@ -3278,9 +3351,24 @@ impl VektorApp {
                         ui.painter()
                             .rect_filled(bar_fill, CornerRadius::same(2), fill_col);
 
+                        let mount = d.mount_point.clone();
+                        let resp = resp.on_hover_text(&d.name);
                         if resp.clicked() {
-                            self.navigate_to(Location::Folder(d.mount_point));
+                            self.navigate_to(Location::Folder(mount.clone()));
                         }
+                        resp.context_menu(|ui| {
+                            apply_compact_menu_style(ui, p);
+                            if menu_btn(ui, p, self.tr("common-properties"), None, false) {
+                                self.modal = ModalState::DiskProperties(d.clone());
+                                ui.close();
+                            }
+                            if drives::drive_is_ejectable(&d)
+                                && menu_btn(ui, p, self.tr("ctx-eject"), None, false)
+                            {
+                                self.spawn_eject(mount.clone());
+                                ui.close();
+                            }
+                        });
                     }
                 });
                 ui.painter().vline(
@@ -5182,6 +5270,8 @@ impl VektorApp {
             let mut open_folder = None;
             let mut open_tab_folder = None;
             let mut unpin_folder = None;
+            let mut eject_drive = None;
+            let mut disk_props = None;
 
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::splat(12.0);
@@ -5268,6 +5358,16 @@ impl VektorApp {
                             false,
                         ) {
                             open_tab_folder = Some(d.mount_point.clone());
+                            ui.close();
+                        }
+                        if drives::drive_is_ejectable(d)
+                            && menu_btn(ui, p, i18n::tr(ui_lang, "ctx-eject"), None, false)
+                        {
+                            eject_drive = Some(d.mount_point.clone());
+                            ui.close();
+                        }
+                        if menu_btn(ui, p, i18n::tr(ui_lang, "common-properties"), None, false) {
+                            disk_props = Some(d.clone());
                             ui.close();
                         }
                     });
@@ -5372,6 +5472,12 @@ impl VektorApp {
             }
             if let Some(target) = unpin_folder {
                 self.toggle_pin(&target);
+            }
+            if let Some(target) = eject_drive {
+                self.spawn_eject(target);
+            }
+            if let Some(info) = disk_props {
+                self.modal = ModalState::DiskProperties(info);
             }
         });
     }
@@ -7323,6 +7429,62 @@ impl VektorApp {
 
                                 ui.label(i18n::tr(ui_lang, "modal-prop-permissions"));
                                 ui.label(&props.permissions_text);
+                                ui.end_row();
+                            });
+                        ui.add_space(8.0);
+                        if ui.button(i18n::tr(ui_lang, "common-close")).clicked() {
+                            next_modal = Some(ModalState::None);
+                        }
+                    });
+            }
+            ModalState::DiskProperties(info) => {
+                let mount = info.mount_point.to_string_lossy().into_owned();
+                egui::Window::new(i18n::tr(ui_lang, "common-properties"))
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .show(ctx, |ui| {
+                        egui::Grid::new("disk_props_grid")
+                            .num_columns(2)
+                            .spacing([14.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label(i18n::tr(ui_lang, "modal-prop-name"));
+                                ui.label(&info.name);
+                                ui.end_row();
+
+                                ui.label(i18n::tr(ui_lang, "modal-prop-path"));
+                                ui.label(&mount);
+                                ui.end_row();
+
+                                ui.label(i18n::tr(ui_lang, "modal-prop-filesystem"));
+                                ui.label(&info.fs_type);
+                                ui.end_row();
+
+                                ui.label(i18n::tr(ui_lang, "modal-prop-capacity"));
+                                ui.label(format_bytes_lang(info.total_bytes, ui_lang));
+                                ui.end_row();
+
+                                ui.label(i18n::tr(ui_lang, "modal-prop-used"));
+                                ui.label(format_bytes_lang(info.used_bytes(), ui_lang));
+                                ui.end_row();
+
+                                ui.label(i18n::tr(ui_lang, "modal-prop-free"));
+                                ui.label(format_bytes_lang(info.available_bytes, ui_lang));
+                                ui.end_row();
+
+                                ui.label(i18n::tr(ui_lang, "modal-prop-used-percent"));
+                                ui.label(format!(
+                                    "{}%",
+                                    (info.used_fraction() * 100.0).round() as u32
+                                ));
+                                ui.end_row();
+
+                                ui.label(i18n::tr(ui_lang, "modal-prop-removable"));
+                                ui.label(if info.is_removable {
+                                    i18n::tr(ui_lang, "common-yes")
+                                } else {
+                                    i18n::tr(ui_lang, "common-no")
+                                });
                                 ui.end_row();
                             });
                         ui.add_space(8.0);
@@ -9871,7 +10033,13 @@ fn reload_pane_dir(pane: &mut PaneState, settings: &AppSettings) {
             let done_c = Arc::clone(&done);
             let res_c = Arc::clone(&result);
             std::thread::spawn(move || {
-                let mapped = archive::list_archive_dir(&arc_c, &inner_c, sort_by, sort_asc, folders_first)
+                // Catch panics so `done` is always set: an uncaught panic in the
+                // archive parser would leave the pane stuck on "Loading..." and
+                // keep the UI in a 60fps repaint loop (same guard as folder reads).
+                let mapped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    archive::list_archive_dir(
+                        &arc_c, &inner_c, sort_by, sort_asc, folders_first,
+                    )
                     .map(|list| {
                         list.into_iter()
                             .map(|it| FileItem {
@@ -9886,7 +10054,9 @@ fn reload_pane_dir(pane: &mut PaneState, settings: &AppSettings) {
                                 extension: it.extension,
                             })
                             .collect()
-                    });
+                    })
+                }))
+                .unwrap_or_else(|_| Err(String::from("Failed to read the archive")));
                 if let Ok(mut g) = res_c.lock() {
                     *g = Some(mapped);
                 }

@@ -731,8 +731,10 @@ mod platform {
         };
         // Bare names are resolved to an absolute path that never consults the
         // current directory, so a planted binary in the CWD cannot be run
-        // instead of the real System32/PATH program.
-        let prog_path = crate::fs_ops::resolve_windows_program(prog);
+        // instead of the real System32/PATH program. An unresolvable name is
+        // an error rather than a fall back to the CWD.
+        let prog_path = crate::fs_ops::resolve_windows_program(prog)
+            .map_err(|e| format!("Failed to open with {app_target}: {e}"))?;
         Command::new(&prog_path)
             .args(args)
             .arg(&abs)
@@ -1646,6 +1648,47 @@ mod platform {
         false
     }
 
+    /// Runs `bin` with `args` and returns its stdout, but only if it finishes
+    /// within `timeout`. Clipboard tools like `xclip -o` block until they can
+    /// take ownership of the selection, so a stuck clipboard owner would
+    /// otherwise freeze the UI thread indefinitely; killing it on timeout turns
+    /// that into an empty result. The expected output (a URI list) is tiny, so
+    /// draining stdout after exit cannot deadlock on a full pipe.
+    fn run_clipboard_tool(
+        bin: &str,
+        args: &[&str],
+        timeout: std::time::Duration,
+    ) -> Option<Vec<u8>> {
+        let mut child = Command::new(bin)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    let mut out = Vec::new();
+                    if let Some(mut so) = child.stdout.take() {
+                        let _ = std::io::Read::read_to_end(&mut so, &mut out);
+                    }
+                    return Some(out);
+                }
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
     pub fn get_clipboard_files() -> Vec<PathBuf> {
         for (bin, args) in [
             ("wl-paste", vec!["--no-newline", "--type", "text/uri-list"]),
@@ -1654,10 +1697,13 @@ mod platform {
                 vec!["-selection", "clipboard", "-o", "-t", "text/uri-list"],
             ),
         ] {
-            if let Ok(out) = Command::new(bin).args(&args).output()
-                && out.status.success()
+            // A 2s cap keeps a hung clipboard owner from freezing the UI; a
+            // healthy clipboard returns in a few ms, so this never trips in
+            // practice.
+            if let Some(out) =
+                run_clipboard_tool(bin, &args, std::time::Duration::from_millis(2_000))
             {
-                let parsed = super::parse_file_uri_list(&String::from_utf8_lossy(&out.stdout));
+                let parsed = super::parse_file_uri_list(&String::from_utf8_lossy(&out));
                 if !parsed.is_empty() {
                     return parsed;
                 }

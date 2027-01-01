@@ -431,6 +431,10 @@ mod platform {
                 cg_img,
             );
             CGContextRelease(ctx);
+            // NOTE: `cg_img` comes from `CGImageForProposedRect:context:hints:`,
+            // which is `CF_RETURNS_NOT_RETAINED` — the caller must NOT release
+            // it (the current autorelease pool owns it). The owned `cs`/`ctx`
+            // above are released; `cg_img` deliberately is not.
 
             // Unpremultiply alpha cleanly for egui::ColorImage::from_rgba_unmultiplied.
             for px in rgba.as_chunks_mut::<4>().0 {

@@ -219,20 +219,38 @@ impl UpdateManager {
             if guard.applied_on_this_run {
                 return Ok(false);
             }
+            // Claim the updater before touching the staged payload. Without
+            // this, a concurrent check/download (which sees `in_flight == false`)
+            // could `remove_dir_all` the staged directory mid-install, wiping
+            // the payload out from under us. Bailing when a check is already
+            // in flight is safe: the user can retry once it finishes.
+            if guard.in_flight {
+                return Ok(false);
+            }
             let Some(staged) = guard.staged.take() else {
                 return Ok(false);
             };
             guard.applied_on_this_run = true;
+            guard.in_flight = true;
             staged
         };
 
         if !staged.payload_path.exists() {
+            let mut guard = lock_state(&self.shared);
+            guard.in_flight = false;
             return Err(String::from("Staged update payload is missing"));
         }
 
-        let res = install_staged_payload(&staged, &self.updates_dir, relaunch);
+        // Catch a panic so `in_flight` is always released; a stuck flag would
+        // silently disable all future update checks until restart.
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            install_staged_payload(&staged, &self.updates_dir, relaunch)
+        }))
+        .unwrap_or_else(|_| Err(String::from("Update installation failed unexpectedly")));
+
+        let mut guard = lock_state(&self.shared);
+        guard.in_flight = false;
         if res.is_err() {
-            let mut guard = lock_state(&self.shared);
             guard.applied_on_this_run = false;
             guard.staged = Some(staged);
         }

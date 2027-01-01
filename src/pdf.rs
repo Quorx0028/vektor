@@ -383,7 +383,14 @@ pub fn load_pdf_book(path: &Path, size_bytes: u64, cancel: &AtomicBool) -> Optio
 }
 
 fn run_page_worker(path: PathBuf, expected_gen: u64, shared: Arc<(Mutex<WorkerQueue>, Condvar)>) {
-    let renderer = platform::PageRenderer::open(&path);
+    // Catch a panic from opening the document too: an unwrapped panic here
+    // would kill the worker before the loop, leaving every page request
+    // unanswered (a 60fps "rendering" loop). On panic we degrade to a `None`
+    // renderer, so pages are still reported — just without images.
+    let renderer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        platform::PageRenderer::open(&path)
+    }))
+    .unwrap_or(None);
 
     loop {
         let next_page = {

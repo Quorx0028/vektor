@@ -245,11 +245,10 @@ pub(crate) fn validate_disk_space_budget(
     Ok(())
 }
 
-/// Checks free space on the destination volume before starting large writes so the OS disk never hits 0 bytes.
-pub(crate) fn check_dest_disk_space(dest_dir: &Path, required_bytes: u64) -> Result<(), String> {
-    if required_bytes <= RESERVE_ENFORCE_THRESHOLD_BYTES {
-        return Ok(());
-    }
+/// Returns the available bytes on the volume that contains `dest_dir`, if it can
+/// be determined. Walks up from `dest_dir` to the nearest existing ancestor,
+/// then picks the deepest matching mount point reported by sysinfo.
+pub(crate) fn available_space_for(dest_dir: &Path) -> Option<u64> {
     let mut probe = dest_dir;
     while !probe.exists() {
         let Some(parent) = probe.parent() else {
@@ -258,9 +257,7 @@ pub(crate) fn check_dest_disk_space(dest_dir: &Path, required_bytes: u64) -> Res
         probe = parent;
     }
     let canon = std::fs::canonicalize(probe).unwrap_or_else(|_| probe.to_path_buf());
-    let Ok(disks) = Disks::new_with_refreshed_list() else {
-        return Ok(());
-    };
+    let disks = Disks::new_with_refreshed_list().ok()?;
     let mut best_match: Option<(usize, u64)> = None;
     for d in disks.iter() {
         if d.total_space() == 0 {
@@ -275,10 +272,154 @@ pub(crate) fn check_dest_disk_space(dest_dir: &Path, required_bytes: u64) -> Res
             }
         }
     }
-    if let Some((_, avail)) = best_match {
+    best_match.map(|(_, avail)| avail)
+}
+
+/// Checks free space on the destination volume before starting large writes so the OS disk never hits 0 bytes.
+pub(crate) fn check_dest_disk_space(dest_dir: &Path, required_bytes: u64) -> Result<(), String> {
+    if required_bytes <= RESERVE_ENFORCE_THRESHOLD_BYTES {
+        return Ok(());
+    }
+    if let Some(avail) = available_space_for(dest_dir) {
         validate_disk_space_budget(avail, required_bytes)?;
     }
     Ok(())
+}
+
+/// Aborts if free space on the destination volume is at or below `min_free`.
+///
+/// Used by streaming extractors (TAR/TarGz) that cannot know the total payload
+/// size up front: instead of writing until the disk hits ENOSPC, extraction
+/// stops while a safety margin is still left. A `None` result from
+/// [`available_space_for`] (volume undeterminable) is treated as "ok" so this
+/// never blocks a legitimate extraction on an unusual setup.
+pub(crate) fn check_dest_min_free_space(dest_dir: &Path, min_free: u64) -> Result<(), String> {
+    if let Some(avail) = available_space_for(dest_dir)
+        && avail <= min_free
+    {
+        return Err(format!(
+            "Not enough free disk space: {} available, need more to continue extraction",
+            format_bytes(avail),
+        ));
+    }
+    Ok(())
+}
+
+/// Ejects a mounted volume by its mount point.
+///
+/// This is a blocking call (it shells out to the platform's eject tool), so
+/// callers must run it off the UI thread. macOS uses `diskutil eject` (works
+/// for external drives and mounted disk images); Linux tries `eject` first
+/// (unprivileged, handles USB/optical media) and falls back to `umount`;
+/// Windows asks the shell to eject and polls until the volume is really gone.
+/// The `Err` message is human-readable and safe to show directly to the user.
+pub fn eject_volume(mount: &Path) -> Result<(), String> {
+    let mp = mount.to_string_lossy().to_string();
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("/usr/sbin/diskutil")
+            .args(["eject"])
+            .arg(mount)
+            .output()
+            .map_err(|e| format!("Failed to run diskutil: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if err.is_empty() {
+                Err(format!("diskutil could not eject {mp}"))
+            } else {
+                Err(err)
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Prefer `eject`: it unmounts and pops removable/optical media and works
+        // without root for devices the user owns (via udisks). `umount` alone
+        // usually fails for ordinary users ("only root can unmount"), so it is
+        // only a fallback for systems without `eject`; its error is surfaced
+        // honestly rather than hidden.
+        let mut last_err = String::new();
+        for tool in ["eject", "umount"] {
+            match std::process::Command::new(tool).arg(mount).output() {
+                Ok(out) if out.status.success() => return Ok(()),
+                Ok(out) => {
+                    let e = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    if !e.is_empty() {
+                        last_err = e;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    last_err = format!("{tool} is not installed");
+                }
+                Err(e) => {
+                    last_err = format!("Failed to run {tool}: {e}");
+                }
+            }
+        }
+        if last_err.is_empty() {
+            last_err = format!("could not eject {mp}");
+        }
+        Err(last_err)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // sysinfo (0.40) reports drive mounts as "E:" with no trailing separator,
+        // so normalize to that form before handing it to the shell.
+        let drive = mp.trim_end_matches('\\');
+        let ps = crate::fs_ops::windows_system32_exe(r"WindowsPowerShell\v1.0\powershell.exe");
+        // Best-effort eject through the shell's "Eject" verb, then poll until the
+        // volume actually disappears. The verb name is localized, so on non-English
+        // Windows the verb may be a no-op; the disappearance check turns that into
+        // an honest error instead of a false success. Polling (rather than a fixed
+        // sleep) avoids false failures when a slow cache flush takes a moment.
+        let script = r"
+$ErrorActionPreference='Stop'
+$drv=$env:VEKTOR_EJECT_DRIVE
+try{
+  $s=New-Object -ComObject Shell.Application
+  $ns=$s.Namespace(0x11)
+  $item=$ns.ParseName($drv)
+  if(-not $item){foreach($i in $ns.Items()){if(($i.Path -replace '\\+$','') -eq ($drv -replace '\\+$','')){$item=$i;break}}}
+  if($item){$item.InvokeVerb('Eject')}
+}catch{}
+for($n=0;$n -lt 24;$n++){if(-not(Test-Path $drv)){exit 0};Start-Sleep -Milliseconds 250}
+if(Test-Path $drv){exit 1}else{exit 0}
+";
+        let status = std::process::Command::new(ps)
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("VEKTOR_EJECT_DRIVE", drive)
+            .status()
+            .map_err(|e| format!("Failed to run PowerShell: {e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("Windows could not eject {mp}"))
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = mp;
+        Err(String::from("Ejecting volumes is not supported on this OS"))
+    }
+}
+
+/// Whether a drive should offer an "Eject" action at all.
+///
+/// The root filesystem can never be unmounted/ejected, and on Windows only
+/// removable media is meaningfully ejectable — offering it elsewhere just
+/// guarantees a confusing error. On macOS/Linux everything except `/` stays
+/// ejectable (external drives, mounted disk images, …).
+pub fn drive_is_ejectable(d: &crate::drives::DriveInfo) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        d.is_removable
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        d.mount_point != std::path::Path::new("/")
+    }
 }
 
 #[cfg(test)]

@@ -589,7 +589,15 @@ impl IndexManager {
         std::thread::spawn(move || {
             let start_epoch = epoch_counter.load(Ordering::Acquire);
             let cache = index_cache_path();
-            if let Ok(loaded) = FileIndex::load_from_disk(&cache) {
+            // Catch a panic from cache loading so `loading_flag` is always
+            // cleared below; a stuck flag would make the UI think the index is
+            // still loading forever and drive a repaint loop.
+            let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                FileIndex::load_from_disk(&cache)
+            }))
+            .ok()
+            .and_then(|r| r.ok());
+            if let Some(loaded) = loaded {
                 if epoch_counter.load(Ordering::Acquire) == start_epoch
                     && !scanning_flag.load(Ordering::Acquire)
                 {
@@ -638,6 +646,11 @@ impl IndexManager {
                 }));
                 if scanned.is_err() {
                     scanning_flag.store(false, Ordering::SeqCst);
+                    // The scan may have panicked after buffering started but
+                    // before draining; reset the buffer so watcher events are
+                    // not stuck in it (they would be silently dropped until the
+                    // next successful scan).
+                    let _ = scan_events.drain();
                 }
             }
         });
@@ -702,6 +715,9 @@ impl IndexManager {
             }));
             if scanned.is_err() {
                 scanning_flag.store(false, Ordering::SeqCst);
+                // See the matching guard in `new`: unstick the event buffer if
+                // the scan panicked mid-flight so events aren't dropped.
+                let _ = scan_events.drain();
             }
         });
     }

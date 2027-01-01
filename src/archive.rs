@@ -16,6 +16,12 @@ const MAX_EXTRACT_ENTRY_BYTES: u64 = 256 * 1024 * 1024 * 1024;
 const MAX_TOTAL_EXTRACT_BYTES: u64 = 2 * 1024 * 1024 * 1024 * 1024;
 const STREAM_BUF_BYTES: usize = 128 * 1024;
 const DIRECT_COMPRESS_MEM_LIMIT: u64 = 16 * 1024 * 1024;
+/// How often (in extracted bytes) the TAR streaming path re-checks free space
+/// on the destination volume.
+const TAR_SPACE_CHECK_INTERVAL: u64 = 64 * 1024 * 1024;
+/// Stop TAR extraction once the destination volume drops to this little free
+/// space, so a tar bomb or an over-large archive cannot fill the disk.
+const TAR_MIN_FREE_FLOOR: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchiveKind {
@@ -966,13 +972,47 @@ pub fn extract_archive_with_progress(
     items_total: Option<&AtomicUsize>,
     cancelled: Option<&AtomicBool>,
 ) -> Result<Vec<PathBuf>, String> {
+    let mut top_created: Vec<PathBuf> = Vec::new();
+    let mut top_seen: HashSet<PathBuf> = HashSet::new();
+    if let Err(e) = extract_archive_inner(
+        archive_path,
+        dest_dir,
+        bytes_done,
+        bytes_total,
+        items_done,
+        items_total,
+        cancelled,
+        &mut top_created,
+        &mut top_seen,
+    ) {
+        // Roll back everything this run created so a failed extraction (tar
+        // bomb, ENOSPC, cancel, size limit) leaves no partial files behind.
+        // Only top-level entries created by this run are touched — avoid_clobber
+        // guarantees they did not exist before, so pre-existing data is safe.
+        for top in &top_created {
+            let _ = fs::remove_dir_all(top).or_else(|_| fs::remove_file(top));
+        }
+        return Err(e);
+    }
+    Ok(top_created)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_archive_inner(
+    archive_path: &Path,
+    dest_dir: &Path,
+    bytes_done: Option<&AtomicU64>,
+    bytes_total: Option<&AtomicU64>,
+    items_done: Option<&AtomicUsize>,
+    items_total: Option<&AtomicUsize>,
+    cancelled: Option<&AtomicBool>,
+    top_created: &mut Vec<PathBuf>,
+    top_seen: &mut HashSet<PathBuf>,
+) -> Result<(), String> {
     let kind = detect_archive_kind(archive_path)
         .ok_or_else(|| format!("Unsupported archive: {}", archive_path.display()))?;
     fs::create_dir_all(dest_dir)
         .map_err(|e| format!("Cannot create destination directory: {e}"))?;
-
-    let mut top_created: Vec<PathBuf> = Vec::new();
-    let mut top_seen: HashSet<PathBuf> = HashSet::new();
 
     match kind {
         ArchiveKind::Zip => {
@@ -1035,6 +1075,7 @@ pub fn extract_archive_with_progress(
             let buf = BufReader::new(file);
 
             let mut total_extracted_bytes = 0u64;
+            let mut last_space_check = 0u64;
             let mut extract_entry_count = 0usize;
             let mut extract_entry = |raw_name: &str,
                                      typeflag: u8,
@@ -1101,6 +1142,23 @@ pub fn extract_archive_with_progress(
                             let _ = fs::remove_file(&dest_path);
                             return Err(format!("TAR entry size limit exceeded in {clean}"));
                         }
+                        // TAR payloads are streamed, so the total size is unknown
+                        // up front and a pre-flight disk check (like ZIP's) is not
+                        // possible. Re-check periodically instead and stop while
+                        // there is still headroom, rather than writing until ENOSPC.
+                        if total_extracted_bytes.saturating_sub(last_space_check)
+                            >= TAR_SPACE_CHECK_INTERVAL
+                        {
+                            if let Err(e) = crate::drives::check_dest_min_free_space(
+                                dest_dir,
+                                TAR_MIN_FREE_FLOOR,
+                            ) {
+                                drop(out);
+                                let _ = fs::remove_file(&dest_path);
+                                return Err(e);
+                            }
+                            last_space_check = total_extracted_bytes;
+                        }
                         out.write_all(&chunk[..n])
                             .map_err(|e| format!("Write error: {e}"))?;
                         if let Some(bd) = bytes_done {
@@ -1129,7 +1187,7 @@ pub fn extract_archive_with_progress(
         }
     }
 
-    Ok(top_created)
+    Ok(())
 }
 
 struct ZipWriteEntryMeta {
