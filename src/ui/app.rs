@@ -411,6 +411,7 @@ enum ItemContextAction {
     CopyOrCut { op: ClipboardOp, path: PathBuf },
     Duplicate(PathBuf),
     CompressZip(PathBuf),
+    CompressZipEncrypted(PathBuf),
     ExtractArchive { archive: PathBuf, to_subdir: bool },
     ExtractArchiveEntry { archive: PathBuf, inner: String },
     CopyPaths(PathBuf),
@@ -420,6 +421,23 @@ enum ItemContextAction {
     Delete { path: PathBuf, permanent: bool },
     Properties(PathBuf),
 }
+
+#[derive(Debug, Clone)]
+enum PasswordAction {
+    Compress { sources: Vec<PathBuf>, dest: PathBuf },
+    Extract { archive: PathBuf, dest: PathBuf },
+    Open { archive: PathBuf },
+}
+
+/// What a background staging worker's result should do when delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StagePurpose {
+    Preview,
+    Open,
+}
+
+/// Result channel of a background archive-entry staging worker.
+type StageChannel = std::sync::mpsc::Receiver<Result<PathBuf, String>>;
 
 #[derive(Debug, Clone)]
 enum ModalState {
@@ -432,6 +450,7 @@ enum ModalState {
     ConfirmDelete { paths: Vec<PathBuf>, permanent: bool },
     Properties(ItemProperties),
     DiskProperties(DriveInfo),
+    Password { action: PasswordAction, input: String },
     Settings,
 }
 
@@ -461,6 +480,11 @@ pub struct VektorApp {
     clipboard: Option<FileClipboard>,
     clipboard_os_snapshot: Vec<PathBuf>,
     os_clipboard_has_files: bool,
+    /// OS clipboard paths already consumed by a cut-paste. The platform
+    /// clipboard cannot be cleared from here, so a second Cmd+V would
+    /// otherwise paste the (stale) paths as a copy and duplicate the
+    /// remainder; this list makes that retry a no-op.
+    os_clipboard_consumed: Vec<PathBuf>,
     was_window_focused: bool,
     editing_address: bool,
     address_input: String,
@@ -483,6 +507,18 @@ pub struct VektorApp {
     open_with_cache: Option<(PathBuf, Vec<AppChoice>)>,
     pending_open_with_picker: Option<PathBuf>,
     archive_temp_dir: PathBuf,
+    /// Passwords for archives unlocked during this session (keyed by archive
+    /// path). Memory-only; never persisted.
+    archive_passwords: HashMap<PathBuf, String>,
+    /// Memoized `archive::zip_is_encrypted` results keyed by
+    /// (mtime, length), so the preview panel does not re-parse the central
+    /// directory on every repaint and a replaced file is re-checked.
+    zip_encrypted_cache: HashMap<PathBuf, (u64, u64, bool)>,
+    /// In-flight background staging of an archive entry:
+    /// (generation, purpose, result receiver). Only the newest generation is
+    /// applied; see `spawn_stage_worker`.
+    pending_stage: Option<(u64, StagePurpose, StageChannel)>,
+    stage_generation: u64,
     pending_dirty_dirs: HashSet<PathBuf>,
     pending_dirty_overflow: bool,
     dirty_debounce_since: Option<Instant>,
@@ -613,6 +649,7 @@ impl VektorApp {
             clipboard: None,
             clipboard_os_snapshot: Vec::new(),
             os_clipboard_has_files: !initial_os_clip.is_empty(),
+            os_clipboard_consumed: Vec::new(),
             was_window_focused: true,
             editing_address: false,
             address_input,
@@ -637,6 +674,10 @@ impl VektorApp {
             archive_temp_dir: crate::settings::app_data_dir()
                 .join("tmp")
                 .join(format!("arc_{}", std::process::id())),
+            archive_passwords: HashMap::new(),
+            zip_encrypted_cache: HashMap::new(),
+            pending_stage: None,
+            stage_generation: 0,
             pending_dirty_dirs: HashSet::new(),
             pending_dirty_overflow: false,
             dirty_debounce_since: None,
@@ -1193,6 +1234,9 @@ impl VektorApp {
         if dnd::set_clipboard_files(&paths) {
             self.clipboard_os_snapshot = paths.clone();
             self.os_clipboard_has_files = true;
+            // A fresh Vektor copy/cut replaces whatever a previous
+            // cut-paste consumed.
+            self.os_clipboard_consumed.clear();
         } else {
             self.clipboard_os_snapshot.clear();
         }
@@ -1217,6 +1261,11 @@ impl VektorApp {
                 && self.clipboard_os_snapshot == os_files
             {
                 internal.clone()
+            } else if os_files == self.os_clipboard_consumed {
+                // These paths were already consumed by a cut-paste; the OS
+                // clipboard still lists them but there is nothing left to
+                // paste (retrying would duplicate the remainder).
+                return;
             } else {
                 FileClipboard {
                     op: ClipboardOp::Copy,
@@ -1230,10 +1279,15 @@ impl VektorApp {
         };
 
         let is_cut = clip.op == ClipboardOp::Cut;
+        let consumed_paths = clip.paths.clone();
         self.job_mgr.spawn_paste(clip, dest);
         if is_cut {
             self.clipboard = None;
             self.clipboard_os_snapshot.clear();
+            // Remember what the cut-paste consumed: the platform clipboard
+            // keeps the paths, so this stops a second Cmd+V from pasting the
+            // remainder as a copy.
+            self.os_clipboard_consumed = consumed_paths;
         }
     }
 
@@ -1401,12 +1455,49 @@ impl VektorApp {
                 | ModalState::NewFile { .. }
                 | ModalState::Rename { .. }
                 | ModalState::OpenWith { .. }
+                | ModalState::Password { .. }
         );
         self.modal = modal;
     }
 
     fn poll_background_work(&mut self, ctx: &Context) {
         let mut any_pending = false;
+
+        // Deliver a finished in-archive staging worker (see
+        // preview_archive_entry / open_archive_entry). Stale generations
+        // (the user moved on to another entry) are dropped silently.
+        let stage_ready = match self.pending_stage.as_ref() {
+            Some((generation, purpose, rx)) => match rx.try_recv() {
+                Ok(res) => Some((*generation, *purpose, Some(res))),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some((*generation, *purpose, None))
+                }
+            },
+            None => None,
+        };
+        if let Some((generation, purpose, res)) = stage_ready {
+            self.pending_stage = None;
+            if generation == self.stage_generation {
+                match res {
+                    Some(Ok(staged)) => match purpose {
+                        StagePurpose::Preview => self.preview.request_for(staged),
+                        StagePurpose::Open => {
+                            if let Err(e) = fs_ops::open_with_system(&staged) {
+                                self.set_notice(e, true);
+                            }
+                        }
+                    },
+                    Some(Err(e)) => self.set_notice(e, true),
+                    None => {}
+                }
+            }
+        }
+        if self.pending_stage.is_some() {
+            // Keep repainting so a finished worker is delivered promptly
+            // even when nothing else triggers a repaint.
+            any_pending = true;
+        }
 
         let mut any_changed = false;
         let mut any_unavailable = false;
@@ -2125,10 +2216,7 @@ impl VektorApp {
                 } else if target.is_dir() {
                     self.navigate_to(Location::Folder(target));
                 } else if archive::is_browsable_archive(&target) {
-                    self.navigate_to(Location::Archive {
-                        archive: target,
-                        inner: String::new(),
-                    });
+                    self.navigate_to_archive_or_unlock(target);
                 } else if let Err(e) = fs_ops::open_with_system(&target) {
                     self.set_notice(e, true);
                 }
@@ -2801,7 +2889,21 @@ impl VektorApp {
                 .clicked()
             {
                 let dest = archive::default_extract_subdir(archive);
-                self.job_mgr.spawn_extract(archive.clone(), dest);
+                if archive::zip_is_encrypted(archive).unwrap_or(false) {
+                    if let Some(pw) = self.archive_passwords.get(archive.as_path()).cloned() {
+                        self.job_mgr.spawn_extract(archive.clone(), dest, Some(pw));
+                    } else {
+                        self.open_modal(ModalState::Password {
+                            action: PasswordAction::Extract {
+                                archive: archive.clone(),
+                                dest,
+                            },
+                            input: String::new(),
+                        });
+                    }
+                } else {
+                    self.job_mgr.spawn_extract(archive.clone(), dest, None);
+                }
             }
             if ui
                 .button(i18n::tr(ui_lang, "action-open-with-os"))
@@ -3440,6 +3542,19 @@ impl VektorApp {
                 }
 
                 let meta_opt = self.preview.meta.clone();
+                // Computed here (before `data` borrows self.preview below):
+                // encrypted archives stay listed as "password-protected"
+                // until unlocked this session, so spacebar preview cannot be
+                // used to peek at entry names without the password. Archive
+                // previews are zip-only, so the extension gate keeps the
+                // stat/decrypt check away from every other preview kind.
+                let archive_locked = meta_opt.as_ref().is_some_and(|m| {
+                    m.path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+                        && self.zip_encrypted_cached(&m.path)
+                        && !self.archive_passwords.contains_key(&m.path)
+                });
                 let syntax_theme = crate::syntax::HighlightTheme::from_palette(
                     p,
                     matches!(self.settings.theme, ThemeMode::Dark),
@@ -3935,6 +4050,14 @@ impl VektorApp {
                         }
                     }
                     PreviewData::Archive(arch) => {
+                        if archive_locked {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(i18n::tr(ui_lang, "preview-archive-locked"))
+                                    .size(11.5)
+                                    .color(p.text_secondary),
+                            );
+                        } else {
                         ui.label(
                             RichText::new(format!(
                                 "{}: {}  |  {}: {}  |  {}",
@@ -3962,6 +4085,37 @@ impl VektorApp {
                             .show(ui, |ui| {
                                 for e in &arch.entries {
                                     ui.horizontal(|ui| {
+                                        // Leading icon: a folder glyph for directories,
+                                        // the native file-type icon (generic fallback
+                                        // while it loads) for files — same icon source
+                                        // as the list view, so a zip preview matches.
+                                        let icon_sz = Vec2::new(15.0, 15.0);
+                                        if e.is_dir {
+                                            let (rect, _) = ui.allocate_exact_size(
+                                                icon_sz,
+                                                egui::Sense::hover(),
+                                            );
+                                            icons::draw_folder_icon_colored(
+                                                ui.painter(), rect, p, false, None,
+                                            );
+                                        } else {
+                                            let (kind_label, ext) =
+                                                crate::fs_ops::classify_kind(&e.name, false);
+                                            let (rect, _) = ui.allocate_exact_size(
+                                                icon_sz,
+                                                egui::Sense::hover(),
+                                            );
+                                            paint_file_icon_cached(
+                                                &mut self.os_icons,
+                                                ui.painter(),
+                                                rect,
+                                                p,
+                                                &kind_label,
+                                                &ext,
+                                                false,
+                                            );
+                                        }
+                                        ui.add_space(5.0);
                                         let col = if e.is_dir {
                                             p.accent
                                         } else {
@@ -3990,6 +4144,7 @@ impl VektorApp {
                                     });
                                 }
                             });
+                        }
                         if let Some(ref meta) = meta_opt {
                             ui.add_space(6.0);
                             render_preview_path_footer(
@@ -5015,7 +5170,7 @@ impl VektorApp {
                     if !existing.is_empty()
                         && let Some(dest_zip) = shelf_zip_target(active_dir.as_deref(), &existing)
                     {
-                        self.job_mgr.spawn_compress(existing, dest_zip);
+                        self.job_mgr.spawn_compress(existing, dest_zip, None);
                     }
                 }
                 if clear_shelf && !self.settings.shelf_items.is_empty() {
@@ -6508,10 +6663,7 @@ impl VektorApp {
                 self.open_archive_entry(dir, &f.to_string_lossy());
             } else if archive::is_browsable_archive(&f) {
                 self.tabs[self.active_tab].active_pane = side;
-                self.navigate_to(Location::Archive {
-                    archive: f,
-                    inner: String::new(),
-                });
+                self.navigate_to_archive_or_unlock(f);
             } else if let Err(e) = fs_ops::open_with_system(&f) {
                 self.set_notice(e, true);
             }
@@ -6979,10 +7131,7 @@ impl VektorApp {
         }
         if let Some(f) = open_file {
             if archive::is_browsable_archive(&f) {
-                self.navigate_to(Location::Archive {
-                    archive: f,
-                    inner: String::new(),
-                });
+                self.navigate_to_archive_or_unlock(f);
             } else if let Err(e) = fs_ops::open_with_system(&f) {
                 self.set_notice(e, true);
             }
@@ -7003,7 +7152,8 @@ impl VektorApp {
                 egui::Window::new(i18n::tr(ui_lang, "modal-new-folder"))
                     .collapsible(false)
                     .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.viewport_rect().center())
                     .show(ctx, |ui| {
                         ui.label(format!(
                             "{}: {}",
@@ -7043,7 +7193,8 @@ impl VektorApp {
                 egui::Window::new(i18n::tr(ui_lang, "modal-new-file"))
                     .collapsible(false)
                     .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.viewport_rect().center())
                     .show(ctx, |ui| {
                         let resp = ui.text_edit_singleline(&mut name);
                         if self.focus_modal_next || ui.memory(|m| m.focused()).is_none() {
@@ -7078,7 +7229,8 @@ impl VektorApp {
                 egui::Window::new(i18n::tr(ui_lang, "common-rename"))
                     .collapsible(false)
                     .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.viewport_rect().center())
                     .show(ctx, |ui| {
                         let resp = ui.text_edit_singleline(&mut new_name);
                         if self.focus_modal_next || ui.memory(|m| m.focused()).is_none() {
@@ -7141,7 +7293,8 @@ impl VektorApp {
                 egui::Window::new(i18n::tr(ui_lang, "modal-batch-rename"))
                 .collapsible(false)
                 .default_width(560.0)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.viewport_rect().center())
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(i18n::tr(ui_lang, "modal-find"));
@@ -7299,7 +7452,8 @@ impl VektorApp {
                 egui::Window::new(i18n::tr(ui_lang, "modal-open-with"))
                     .collapsible(false)
                     .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.viewport_rect().center())
                     .show(ctx, |ui| {
                         let name = target
                             .file_name()
@@ -7348,7 +7502,8 @@ impl VektorApp {
                 egui::Window::new(title)
                     .collapsible(false)
                     .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.viewport_rect().center())
                     .show(ctx, |ui| {
                         ui.label(format!(
                             "{}: {}",
@@ -7382,10 +7537,12 @@ impl VektorApp {
                     });
             }
             ModalState::Properties(props) => {
+                let mut copy_req: Option<String> = None;
                 egui::Window::new(i18n::tr(ui_lang, "common-properties"))
                     .collapsible(false)
                     .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.viewport_rect().center())
                     .show(ctx, |ui| {
                         egui::Grid::new("props_grid")
                             .num_columns(2)
@@ -7396,7 +7553,18 @@ impl VektorApp {
                                 ui.end_row();
 
                                 ui.label(i18n::tr(ui_lang, "modal-prop-path"));
-                                ui.label(&props.full_path);
+                                // Copy button sits right next to the path so the
+                                // affordance is obvious without extra explanation.
+                                ui.horizontal(|ui| {
+                                    ui.label(&props.full_path);
+                                    if ui
+                                        .button(i18n::tr(ui_lang, "common-copy"))
+                                        .on_hover_text(i18n::tr(ui_lang, "ctx-copy-path"))
+                                        .clicked()
+                                    {
+                                        copy_req = Some(props.full_path.clone());
+                                    }
+                                });
                                 ui.end_row();
 
                                 ui.label(i18n::tr(ui_lang, "modal-prop-kind"));
@@ -7432,17 +7600,25 @@ impl VektorApp {
                                 ui.end_row();
                             });
                         ui.add_space(8.0);
-                        if ui.button(i18n::tr(ui_lang, "common-close")).clicked() {
-                            next_modal = Some(ModalState::None);
-                        }
+                        ui.horizontal(|ui| {
+                            if ui.button(i18n::tr(ui_lang, "common-close")).clicked() {
+                                next_modal = Some(ModalState::None);
+                            }
+                        });
                     });
+                if let Some(p) = copy_req {
+                    ctx.copy_text(p);
+                    self.set_notice(self.tr("notice-path-copied"), false);
+                }
             }
             ModalState::DiskProperties(info) => {
                 let mount = info.mount_point.to_string_lossy().into_owned();
+                let mut copy_req: Option<String> = None;
                 egui::Window::new(i18n::tr(ui_lang, "common-properties"))
                     .collapsible(false)
                     .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.viewport_rect().center())
                     .show(ctx, |ui| {
                         egui::Grid::new("disk_props_grid")
                             .num_columns(2)
@@ -7453,7 +7629,18 @@ impl VektorApp {
                                 ui.end_row();
 
                                 ui.label(i18n::tr(ui_lang, "modal-prop-path"));
-                                ui.label(&mount);
+                                // Copy button sits right next to the path so the
+                                // affordance is obvious without extra explanation.
+                                ui.horizontal(|ui| {
+                                    ui.label(&mount);
+                                    if ui
+                                        .button(i18n::tr(ui_lang, "common-copy"))
+                                        .on_hover_text(i18n::tr(ui_lang, "ctx-copy-path"))
+                                        .clicked()
+                                    {
+                                        copy_req = Some(mount.clone());
+                                    }
+                                });
                                 ui.end_row();
 
                                 ui.label(i18n::tr(ui_lang, "modal-prop-filesystem"));
@@ -7488,9 +7675,121 @@ impl VektorApp {
                                 ui.end_row();
                             });
                         ui.add_space(8.0);
-                        if ui.button(i18n::tr(ui_lang, "common-close")).clicked() {
-                            next_modal = Some(ModalState::None);
+                        ui.horizontal(|ui| {
+                            if ui.button(i18n::tr(ui_lang, "common-close")).clicked() {
+                                next_modal = Some(ModalState::None);
+                            }
+                        });
+                    });
+                if let Some(p) = copy_req {
+                    ctx.copy_text(p);
+                    self.set_notice(self.tr("notice-path-copied"), false);
+                }
+            }
+            ModalState::Password { action, mut input } => {
+                let (title, hint, confirm_lbl) = match &action {
+                    PasswordAction::Compress { .. } => (
+                        i18n::tr(ui_lang, "modal-password-compress"),
+                        i18n::tr(ui_lang, "modal-password-compress-hint"),
+                        i18n::tr(ui_lang, "common-create"),
+                    ),
+                    PasswordAction::Extract { .. } => (
+                        i18n::tr(ui_lang, "modal-password-extract"),
+                        i18n::tr(ui_lang, "modal-password-extract-hint"),
+                        i18n::tr(ui_lang, "common-open"),
+                    ),
+                    PasswordAction::Open { .. } => (
+                        i18n::tr(ui_lang, "modal-password-open"),
+                        i18n::tr(ui_lang, "modal-password-extract-hint"),
+                        i18n::tr(ui_lang, "common-open"),
+                    ),
+                };
+                egui::Window::new(title)
+                    .collapsible(false)
+                    .resizable(false)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.viewport_rect().center())
+                    .show(ctx, |ui| {
+                        ui.label(hint);
+                        let resp = ui.add(TextEdit::singleline(&mut input).password(true));
+                        if self.focus_modal_next || ui.memory(|m| m.focused()).is_none() {
+                            resp.request_focus();
+                            self.focus_modal_next = false;
                         }
+                        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        ui.horizontal(|ui| {
+                            if ui.button(confirm_lbl).clicked() || enter {
+                                if input.is_empty() {
+                                    self.set_notice(
+                                        i18n::tr(ui_lang, "modal-password-empty"),
+                                        true,
+                                    );
+                                    next_modal = Some(ModalState::Password { action, input });
+                                } else {
+                                    match action {
+                                        PasswordAction::Compress { sources, dest } => {
+                                            self.job_mgr
+                                                .spawn_compress(sources, dest, Some(input));
+                                            next_modal = Some(ModalState::None);
+                                        }
+                                        PasswordAction::Extract { archive, dest } => {
+                                            // Verify before spawning the job so a
+                                            // wrong password gets immediate feedback
+                                            // and a correct one is cached for later
+                                            // in-archive operations.
+                                            match archive::verify_zip_password(
+                                                &archive, &input,
+                                            ) {
+                                                Ok(()) => {
+                                                    self.archive_passwords
+                                                        .insert(archive.clone(), input.clone());
+                                                    self.job_mgr.spawn_extract(
+                                                        archive, dest, Some(input),
+                                                    );
+                                                    next_modal = Some(ModalState::None);
+                                                }
+                                                Err(e) => {
+                                                    self.set_notice(e, true);
+                                                    next_modal = Some(ModalState::Password {
+                                                        action: PasswordAction::Extract {
+                                                            archive,
+                                                            dest,
+                                                        },
+                                                        input,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        PasswordAction::Open { archive } => {
+                                            match archive::verify_zip_password(
+                                                &archive, &input,
+                                            ) {
+                                                Ok(()) => {
+                                                    self.archive_passwords
+                                                        .insert(archive.clone(), input.clone());
+                                                    self.navigate_to(Location::Archive {
+                                                        archive,
+                                                        inner: String::new(),
+                                                    });
+                                                    next_modal = Some(ModalState::None);
+                                                }
+                                                Err(e) => {
+                                                    self.set_notice(e, true);
+                                                    next_modal = Some(ModalState::Password {
+                                                        action: PasswordAction::Open { archive },
+                                                        input,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if ui.button(i18n::tr(ui_lang, "common-cancel")).clicked() {
+                                next_modal = Some(ModalState::None);
+                            } else {
+                                next_modal = Some(ModalState::Password { action, input });
+                            }
+                        });
                     });
             }
             ModalState::Settings => {
@@ -7502,7 +7801,8 @@ impl VektorApp {
                     .collapsible(false)
                     .resizable(false)
                     .fixed_size(Vec2::new(680.0, 520.0))
-                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.viewport_rect().center())
                     .show(ctx, |ui| {
                         let mut changed = false;
                         let footer_h = 38.0;
@@ -9026,37 +9326,132 @@ impl VektorApp {
 }
 
 impl VektorApp {
-    fn stage_archive_entry(&self, arc: &Path, inner: &str) -> Result<PathBuf, String> {
+    /// `archive::zip_is_encrypted` with a stat-keyed memo: the central
+    /// directory is re-parsed when the file's mtime or size changes, and
+    /// errors are never memoized — a transient read failure must not
+    /// permanently disable the password gate.
+    fn zip_encrypted_cached(&mut self, path: &Path) -> bool {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let len = meta.len();
+        if let Some(&(m, l, enc)) = self.zip_encrypted_cache.get(path)
+            && m == mtime
+            && l == len
+        {
+            return enc;
+        }
+        let Ok(enc) = archive::zip_is_encrypted(path) else {
+            return false;
+        };
+        self.zip_encrypted_cache.insert(path.to_path_buf(), (mtime, len, enc));
+        enc
+    }
+
+    /// Navigates into an archive, asking for the password first when the ZIP
+    /// is encrypted and not yet unlocked during this session.
+    fn navigate_to_archive_or_unlock(&mut self, archive: PathBuf) {
+        if self.archive_passwords.contains_key(&archive) {
+            // Re-verify before trusting the cache: the file at this path may
+            // have been replaced since it was unlocked, and a stale password
+            // must not slip past the gate.
+            let stale = self
+                .archive_passwords
+                .get(&archive)
+                .map(|pw| archive::verify_zip_password(&archive, pw).is_err())
+                .unwrap_or(false);
+            if !stale {
+                self.navigate_to(Location::Archive {
+                    archive,
+                    inner: String::new(),
+                });
+                return;
+            }
+            self.archive_passwords.remove(&archive);
+        }
+        if self.zip_encrypted_cached(&archive) {
+            self.open_modal(ModalState::Password {
+                action: PasswordAction::Open { archive },
+                input: String::new(),
+            });
+        } else {
+            self.navigate_to(Location::Archive {
+                archive,
+                inner: String::new(),
+            });
+        }
+    }
+
+    /// Stages a single archive entry into `temp_dir` (decrypting encrypted
+    /// ZIP entries with `password` when needed). Free of any `self` state so
+    /// the preview path can run it on a worker thread.
+    fn stage_entry_worker(
+        temp_dir: &Path,
+        arc: &Path,
+        inner: &str,
+        password: Option<String>,
+    ) -> Result<PathBuf, String> {
         let clean = archive::sanitize_rel_path(inner)
             .ok_or_else(|| String::from("Invalid archive entry path"))?;
-        let _ = crate::settings::ensure_private_dir(&self.archive_temp_dir);
+        let _ = crate::settings::ensure_private_dir(temp_dir);
+        // Hash the archive path together with the entry path: the same inner
+        // name in two different archives must not share one staged file
+        // (cross-archive mix-ups and write races).
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in arc.to_string_lossy().as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
         for b in clean.as_bytes() {
             h ^= u64::from(*b);
             h = h.wrapping_mul(0x0100_0000_01b3);
         }
         let fname = clean.rsplit('/').next().unwrap_or("entry");
-        let staged = self.archive_temp_dir.join(format!("{h:016x}_{fname}"));
-        archive::extract_single_to_path(arc, &clean, &staged)?;
+        let staged = temp_dir.join(format!("{h:016x}_{fname}"));
+        if archive::zip_is_encrypted(arc).unwrap_or(false) {
+            let pw = password
+                .ok_or_else(|| String::from("Archive is password-protected; unlock it first"))?;
+            archive::extract_single_to_path_encrypted(arc, &clean, &staged, &pw)?;
+        } else {
+            archive::extract_single_to_path(arc, &clean, &staged)?;
+        }
         Ok(staged)
     }
 
     fn open_archive_entry(&mut self, arc: &Path, inner: &str) {
-        match self.stage_archive_entry(arc, inner) {
-            Ok(staged) => {
-                if let Err(e) = fs_ops::open_with_system(&staged) {
-                    self.set_notice(e, true);
-                }
-            }
-            Err(e) => self.set_notice(e, true),
-        }
+        // Async like preview: quick-opening a tar entry must not freeze the
+        // UI while the archive is walked.
+        self.spawn_stage_worker(arc, inner, StagePurpose::Open);
     }
 
     fn preview_archive_entry(&mut self, arc: &Path, inner: &str) {
-        match self.stage_archive_entry(arc, inner) {
-            Ok(staged) => self.preview.request_for(staged),
-            Err(e) => self.set_notice(e, true),
-        }
+        self.spawn_stage_worker(arc, inner, StagePurpose::Preview);
+    }
+
+    /// Stages an archive entry on a worker thread and delivers the result
+    /// from `poll_background_work`. Staging a tar/tar.gz entry walks the
+    /// archive from byte 0, which would freeze the UI for seconds on big
+    /// archives. Each new request supersedes the previous one via the
+    /// generation stamp.
+    fn spawn_stage_worker(&mut self, arc: &Path, inner: &str, purpose: StagePurpose) {
+        let arc = arc.to_path_buf();
+        let inner = inner.to_string();
+        let temp_dir = self.archive_temp_dir.clone();
+        let password = self.archive_passwords.get(&arc).cloned();
+        self.stage_generation += 1;
+        let generation = self.stage_generation;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = Self::stage_entry_worker(&temp_dir, &arc, &inner, password);
+            let _ = tx.send(result);
+        });
+        self.pending_stage = Some((generation, purpose, rx));
     }
 
     fn is_dragging_files(&self, ctx: &Context) -> bool {
@@ -9129,10 +9524,7 @@ impl VektorApp {
                 } else if is_dir {
                     self.navigate_to(Location::Folder(path));
                 } else if archive::is_browsable_archive(&path) {
-                    self.navigate_to(Location::Archive {
-                        archive: path,
-                        inner: String::new(),
-                    });
+                    self.navigate_to_archive_or_unlock(path);
                 } else if let Err(e) = fs_ops::open_with_system(&path) {
                     self.set_notice(e, true);
                 }
@@ -9178,6 +9570,9 @@ impl VektorApp {
                 if dnd::set_clipboard_files(&paths) {
                     self.clipboard_os_snapshot = paths.clone();
                     self.os_clipboard_has_files = true;
+                    // A fresh Vektor copy/cut replaces whatever a previous
+                    // cut-paste consumed.
+                    self.os_clipboard_consumed.clear();
                 } else {
                     self.clipboard_os_snapshot.clear();
                 }
@@ -9192,7 +9587,19 @@ impl VektorApp {
             ItemContextAction::CompressZip(path) => {
                 let paths = self.selected_paths_for_target(side, &path);
                 if let Some(dest_zip) = archive::default_zip_target(&paths) {
-                    self.job_mgr.spawn_compress(paths, dest_zip);
+                    self.job_mgr.spawn_compress(paths, dest_zip, None);
+                }
+            }
+            ItemContextAction::CompressZipEncrypted(path) => {
+                let paths = self.selected_paths_for_target(side, &path);
+                if let Some(dest_zip) = archive::default_zip_target(&paths) {
+                    self.open_modal(ModalState::Password {
+                        action: PasswordAction::Compress {
+                            sources: paths,
+                            dest: dest_zip,
+                        },
+                        input: String::new(),
+                    });
                 }
             }
             ItemContextAction::ExtractArchive { archive, to_subdir } => {
@@ -9204,7 +9611,21 @@ impl VektorApp {
                         .map(Path::to_path_buf)
                         .unwrap_or_else(|| archive::default_extract_subdir(&archive))
                 };
-                self.job_mgr.spawn_extract(archive, dest_dir);
+                if archive::zip_is_encrypted(&archive).unwrap_or(false) {
+                    if let Some(pw) = self.archive_passwords.get(&archive).cloned() {
+                        self.job_mgr.spawn_extract(archive, dest_dir, Some(pw));
+                    } else {
+                        self.open_modal(ModalState::Password {
+                            action: PasswordAction::Extract {
+                                archive,
+                                dest: dest_dir,
+                            },
+                            input: String::new(),
+                        });
+                    }
+                } else {
+                    self.job_mgr.spawn_extract(archive, dest_dir, None);
+                }
             }
             ItemContextAction::ExtractArchiveEntry { archive, inner } => {
                 let Some(clean_inner) = archive::sanitize_rel_path(&inner) else {
@@ -9224,7 +9645,22 @@ impl VektorApp {
                 if std::fs::symlink_metadata(&target).is_ok() {
                     target = fs_ops::unique_target_path(&dest_dir, file_name);
                 }
-                match archive::extract_single_to_path(&archive, &clean_inner, &target) {
+                let extract_res = if archive::zip_is_encrypted(&archive).unwrap_or(false) {
+                    match self.archive_passwords.get(&archive) {
+                        Some(pw) => archive::extract_single_to_path_encrypted(
+                            &archive,
+                            &clean_inner,
+                            &target,
+                            pw,
+                        ),
+                        None => Err(String::from(
+                            "Archive is password-protected; unlock it first",
+                        )),
+                    }
+                } else {
+                    archive::extract_single_to_path(&archive, &clean_inner, &target)
+                };
+                match extract_res {
                     Ok(()) => {
                         self.refresh_all_folder_tabs();
                         let arc_name = target.file_name().unwrap_or_default().to_string_lossy();
@@ -12034,6 +12470,16 @@ fn render_item_context_menu(
     };
     if menu_btn(ui, p, zip_lbl, None, false) {
         action = Some(ItemContextAction::CompressZip(path.to_path_buf()));
+        ui.close();
+    }
+    if menu_btn(
+        ui,
+        p,
+        String::from(i18n::tr(ui_lang, "ctx-compress-zip-pw")),
+        None,
+        false,
+    ) {
+        action = Some(ItemContextAction::CompressZipEncrypted(path.to_path_buf()));
         ui.close();
     }
 

@@ -133,7 +133,12 @@ impl JobManager {
         id
     }
 
-    pub fn spawn_compress(&mut self, sources: Vec<PathBuf>, dest_zip: PathBuf) -> u64 {
+    pub fn spawn_compress(
+        &mut self,
+        sources: Vec<PathBuf>,
+        dest_zip: PathBuf,
+        password: Option<String>,
+    ) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
 
@@ -150,15 +155,28 @@ impl JobManager {
             // panic would otherwise leave the job stuck in the progress bar and
             // keep the UI in a repaint loop.
             let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                match archive::compress_to_zip_with_progress(
-                    &sources,
-                    &dest_zip,
-                    Some(&j.bytes_done),
-                    Some(&j.bytes_total),
-                    Some(&j.items_done),
-                    Some(&j.items_total),
-                    Some(&j.cancelled),
-                ) {
+                let result = match &password {
+                    Some(pw) => archive::compress_to_zip_encrypted_with_progress(
+                        &sources,
+                        &dest_zip,
+                        pw,
+                        Some(&j.bytes_done),
+                        Some(&j.bytes_total),
+                        Some(&j.items_done),
+                        Some(&j.items_total),
+                        Some(&j.cancelled),
+                    ),
+                    None => archive::compress_to_zip_with_progress(
+                        &sources,
+                        &dest_zip,
+                        Some(&j.bytes_done),
+                        Some(&j.bytes_total),
+                        Some(&j.items_done),
+                        Some(&j.items_total),
+                        Some(&j.cancelled),
+                    ),
+                };
+                match result {
                     Ok(()) => {
                         if let Ok(mut guard) = j.created_paths.lock() {
                             *guard = vec![dest_zip.clone()];
@@ -185,7 +203,12 @@ impl JobManager {
         id
     }
 
-    pub fn spawn_extract(&mut self, archive_path: PathBuf, dest_dir: PathBuf) -> u64 {
+    pub fn spawn_extract(
+        &mut self,
+        archive_path: PathBuf,
+        dest_dir: PathBuf,
+        password: Option<String>,
+    ) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
 
@@ -198,15 +221,28 @@ impl JobManager {
             // panic would otherwise leave the job stuck in the progress bar and
             // keep the UI in a repaint loop.
             let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                match archive::extract_archive_with_progress(
-                    &archive_path,
-                    &dest_dir,
-                    Some(&j.bytes_done),
-                    Some(&j.bytes_total),
-                    Some(&j.items_done),
-                    Some(&j.items_total),
-                    Some(&j.cancelled),
-                ) {
+                let result = match &password {
+                    Some(pw) => archive::extract_zip_encrypted_with_progress(
+                        &archive_path,
+                        &dest_dir,
+                        pw,
+                        Some(&j.bytes_done),
+                        Some(&j.bytes_total),
+                        Some(&j.items_done),
+                        Some(&j.items_total),
+                        Some(&j.cancelled),
+                    ),
+                    None => archive::extract_archive_with_progress(
+                        &archive_path,
+                        &dest_dir,
+                        Some(&j.bytes_done),
+                        Some(&j.bytes_total),
+                        Some(&j.items_done),
+                        Some(&j.items_total),
+                        Some(&j.cancelled),
+                    ),
+                };
+                match result {
                     Ok(created) => {
                         if let Ok(mut guard) = j.created_paths.lock() {
                             *guard = created;
@@ -254,27 +290,67 @@ impl JobManager {
                 j.items_total.store(paths.len(), Ordering::Relaxed);
                 let res = if permanent {
                     let mut err_msg = None;
+                    let mut ok = 0usize;
                     for p in &paths {
                         if j.cancelled.load(Ordering::Relaxed) {
                             err_msg = Some(String::from("Cancelled"));
                             break;
                         }
-                        if let Err(e) = fs_ops::delete_permanently(std::slice::from_ref(p)) {
-                            err_msg = Some(e);
-                            break;
+                        match fs_ops::delete_permanently(std::slice::from_ref(p)) {
+                            Ok(()) => {
+                                ok += 1;
+                                j.items_done.fetch_add(1, Ordering::Relaxed);
+                            }
+                            // Continue past a single failure so the remaining
+                            // items are still attempted; the report says how
+                            // many succeeded and what failed first.
+                            Err(e) => {
+                                if err_msg.is_none() {
+                                    err_msg = Some(e);
+                                }
+                            }
                         }
-                        j.items_done.fetch_add(1, Ordering::Relaxed);
                     }
-                    match err_msg {
-                        Some(e) => Err(e),
-                        None => Ok(()),
+                    if err_msg.as_deref() == Some("Cancelled") {
+                        Err(String::from("Cancelled"))
+                    } else if let Some(e) = err_msg {
+                        Err(format!(
+                            "Deleted {ok} of {} item(s); first error: {e}",
+                            paths.len()
+                        ))
+                    } else {
+                        Ok(())
                     }
                 } else {
-                    let r = fs_ops::move_to_trash(&paths);
-                    if r.is_ok() {
-                        j.items_done.store(paths.len(), Ordering::Relaxed);
+                    let mut err_msg = None;
+                    let mut ok = 0usize;
+                    for p in &paths {
+                        if j.cancelled.load(Ordering::Relaxed) {
+                            err_msg = Some(String::from("Cancelled"));
+                            break;
+                        }
+                        match fs_ops::move_to_trash_item(p) {
+                            Ok(()) => {
+                                ok += 1;
+                                j.items_done.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(e) => {
+                                if err_msg.is_none() {
+                                    err_msg = Some(e);
+                                }
+                            }
+                        }
                     }
-                    r
+                    if err_msg.as_deref() == Some("Cancelled") {
+                        Err(String::from("Cancelled"))
+                    } else if let Some(e) = err_msg {
+                        Err(format!(
+                            "Moved {ok} of {} item(s) to trash; first error: {e}",
+                            paths.len()
+                        ))
+                    } else {
+                        Ok(())
+                    }
                 };
 
                 if let Err(e) = res

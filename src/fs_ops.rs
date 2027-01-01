@@ -911,6 +911,19 @@ pub fn move_to_trash(paths: &[PathBuf]) -> Result<(), String> {
     trash::delete_all(paths).map_err(|e| format!("Failed to move to trash: {e}"))
 }
 
+/// Trashes a single path with the protected-path guard. Used by the delete
+/// job so a batch can report per-item results (how many succeeded, what
+/// failed first) instead of failing the whole batch on the first error.
+pub fn move_to_trash_item(p: &Path) -> Result<(), String> {
+    if is_protected_system_path(p) {
+        return Err(format!(
+            "Refusing to trash protected system path: {}",
+            p.display()
+        ));
+    }
+    trash::delete(p).map_err(|e| format!("Failed to move to trash: {e}"))
+}
+
 pub fn delete_permanently(paths: &[PathBuf]) -> Result<(), String> {
     for p in paths {
         if is_protected_system_path(p) {
@@ -1798,9 +1811,11 @@ mod tests {
             assert!(is_protected_system_path(&home));
             assert!(rename_item(&home, "hacked_home").is_err());
             assert!(move_to_trash(std::slice::from_ref(&home)).is_err());
+            assert!(move_to_trash_item(&home).is_err());
             assert!(delete_permanently(&[home]).is_err());
         }
         assert!(delete_permanently(std::slice::from_ref(&root)).is_err());
+        assert!(move_to_trash_item(&root).is_err());
         assert!(move_to_trash(&[root]).is_err());
     }
 
