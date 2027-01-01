@@ -8,6 +8,8 @@ use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use zip::write::SimpleFileOptions;
+use zip::{AesMode, CompressionMethod, ZipArchive, ZipWriter};
 
 const MAX_BROWSE_ENTRIES: usize = 60_000;
 const MAX_EXTRACT_ENTRIES: usize = 500_000;
@@ -15,6 +17,10 @@ const MAX_SINGLE_PREVIEW_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_EXTRACT_ENTRY_BYTES: u64 = 256 * 1024 * 1024 * 1024;
 const MAX_TOTAL_EXTRACT_BYTES: u64 = 2 * 1024 * 1024 * 1024 * 1024;
 const STREAM_BUF_BYTES: usize = 128 * 1024;
+/// How much of the first encrypted entry [`verify_zip_password`] decrypts:
+/// reaching EOF verifies the entry HMAC; larger entries fall back to the
+/// password-verifier check done at reader init.
+const VERIFY_PROBE_CAP_BYTES: u64 = 4 * 1024 * 1024;
 const DIRECT_COMPRESS_MEM_LIMIT: u64 = 16 * 1024 * 1024;
 /// How often (in extracted bytes) the TAR streaming path re-checks free space
 /// on the destination volume.
@@ -590,10 +596,19 @@ fn collect_records(archive_path: &Path) -> Result<(ArchiveKind, Vec<RawArchiveRe
             // names never trips MAX_BROWSE_ENTRIES and gets fully
             // decompressed through the skip loops with no way to cancel.
             let mut rejected = 0usize;
+            // Every header counts toward the stop condition, including
+            // special typeflags (symlinks, hardlinks, devices) that are
+            // skipped without being recorded: a hostile tar.gz of millions
+            // of such headers must not be fully decompressed without a cap.
+            let mut seen = 0usize;
             if kind == ArchiveKind::TarGz {
                 let mut gz = GzDecoder::new(buf);
                 for_each_tar_entry(&mut gz, None, |raw_name, typeflag, size, mtime, _| {
-                    if count >= MAX_BROWSE_ENTRIES || rejected >= MAX_BROWSE_ENTRIES {
+                    seen += 1;
+                    if count >= MAX_BROWSE_ENTRIES
+                        || rejected >= MAX_BROWSE_ENTRIES
+                        || seen >= MAX_BROWSE_ENTRIES * 2
+                    {
                         return Ok(false);
                     }
                     if !matches!(typeflag, 0 | b'0' | b'5') {
@@ -616,7 +631,11 @@ fn collect_records(archive_path: &Path) -> Result<(ArchiveKind, Vec<RawArchiveRe
             } else {
                 let mut r = buf;
                 for_each_tar_entry(&mut r, None, |raw_name, typeflag, size, mtime, _| {
-                    if count >= MAX_BROWSE_ENTRIES || rejected >= MAX_BROWSE_ENTRIES {
+                    seen += 1;
+                    if count >= MAX_BROWSE_ENTRIES
+                        || rejected >= MAX_BROWSE_ENTRIES
+                        || seen >= MAX_BROWSE_ENTRIES * 2
+                    {
                         return Ok(false);
                     }
                     if !matches!(typeflag, 0 | b'0' | b'5') {
@@ -1039,15 +1058,22 @@ fn extract_archive_inner(
                 if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
                     return Err(String::from("Cancelled"));
                 }
+                // Check top-level existence BEFORE safe_prepare_dest creates
+                // it, so rollback only removes folders this run created —
+                // never a pre-existing folder holding user data.
+                let mut top_candidate: Option<PathBuf> = None;
+                if let Some(first_seg) = entry.clean_path.split('/').next() {
+                    let top = dest_dir.join(first_seg);
+                    if top_seen.insert(top.clone()) && fs::symlink_metadata(&top).is_err() {
+                        top_candidate = Some(top);
+                    }
+                }
                 let dest_path = avoid_clobber(
                     safe_prepare_dest(dest_dir, &entry.clean_path, entry.is_dir)?,
                     entry.is_dir,
                 );
-                if let Some(first_seg) = entry.clean_path.split('/').next() {
-                    let top = dest_dir.join(first_seg);
-                    if top_seen.insert(top.clone()) {
-                        top_created.push(top);
-                    }
+                if let Some(top) = top_candidate {
+                    top_created.push(top);
                 }
                 if !entry.is_dir {
                     copy_zip_entry_to_file(
@@ -1107,12 +1133,19 @@ fn extract_archive_inner(
                 if !is_dir && size > MAX_EXTRACT_ENTRY_BYTES {
                     return Err(format!("{clean} exceeds maximum allowed extracted size"));
                 }
-                let dest_path = avoid_clobber(safe_prepare_dest(dest_dir, &clean, is_dir)?, is_dir);
+                // Existence checked before safe_prepare_dest creates it —
+                // rollback must never delete a pre-existing folder (see the
+                // zip branch above).
+                let mut top_candidate: Option<PathBuf> = None;
                 if let Some(first_seg) = clean.split('/').next() {
                     let top = dest_dir.join(first_seg);
-                    if top_seen.insert(top.clone()) {
-                        top_created.push(top);
+                    if top_seen.insert(top.clone()) && fs::symlink_metadata(&top).is_err() {
+                        top_candidate = Some(top);
                     }
+                }
+                let dest_path = avoid_clobber(safe_prepare_dest(dest_dir, &clean, is_dir)?, is_dir);
+                if let Some(top) = top_candidate {
+                    top_created.push(top);
                 }
                 if !is_dir {
                     let mut out = BufWriter::new(
@@ -1776,6 +1809,485 @@ pub fn default_extract_subdir(archive_path: &Path) -> PathBuf {
     }
 }
 
+/// Returns `true` when a ZIP archive contains at least one encrypted entry.
+/// Reading entry metadata (name/size/`encrypted`) does not need the password,
+/// so this works without one.
+pub fn zip_is_encrypted(zip_path: &Path) -> Result<bool, String> {
+    let file = File::open(zip_path).map_err(|e| format!("Cannot open archive: {e}"))?;
+    let mut archive =
+        ZipArchive::new(BufReader::new(file)).map_err(|e| format!("Cannot read archive: {e}"))?;
+    for i in 0..archive.len() {
+        // by_index_raw reads central-directory metadata (including the
+        // encryption flag) without needing a password; by_index would error
+        // with InvalidPassword on an encrypted entry.
+        let Ok(entry) = archive.by_index_raw(i) else {
+            continue;
+        };
+        if entry.encrypted() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Verifies `password` against `zip_path` by attempting to decrypt the first
+/// encrypted file entry. The zip crate checks the AES password verifier bytes
+/// when the reader initializes, so a wrong password is rejected right away;
+/// the probe then reads toward EOF (capped at [`VERIFY_PROBE_CAP_BYTES`]) so
+/// the entry HMAC is verified too for small entries. Archives without
+/// encrypted entries are accepted as-is (there is nothing to decrypt).
+pub fn verify_zip_password(zip_path: &Path, password: &str) -> Result<(), String> {
+    let file = File::open(zip_path).map_err(|e| format!("Cannot open archive: {e}"))?;
+    let mut archive =
+        ZipArchive::new(BufReader::new(file)).map_err(|e| format!("Cannot read archive: {e}"))?;
+    let mut encrypted_idx: Option<usize> = None;
+    for i in 0..archive.len() {
+        // Only file entries are probed: a directory entry carries no content
+        // (reading it would hit EOF even with the correct password), so
+        // probing one would wrongly lock the user out.
+        if let Ok(entry) = archive.by_index_raw(i)
+            && entry.encrypted()
+            && !entry.is_dir()
+        {
+            encrypted_idx = Some(i);
+            break;
+        }
+    }
+    let Some(idx) = encrypted_idx else {
+        return Ok(());
+    };
+    let mut entry = match archive.by_index_decrypt(idx, password.as_bytes()) {
+        Ok(entry) => entry,
+        Err(e) => {
+            // A wrong password fails the verifier check at reader init;
+            // surface it as a friendly message.
+            if format!("{e}").to_lowercase().contains("password") {
+                return Err(String::from("Wrong password"));
+            }
+            return Err(format!("Cannot open archive entry: {e}"));
+        }
+    };
+    // Probe by reading toward EOF (capped) so the entry HMAC is verified for
+    // small entries; a 0-byte encrypted entry legitimately returns Ok(0)
+    // immediately. For entries larger than the cap only the verifier (checked
+    // at init) stands between a wrong password and a false "verified".
+    let mut probe = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = match entry.read(&mut probe) {
+            Ok(n) => n,
+            Err(e) => {
+                if format!("{e}").to_lowercase().contains("password") {
+                    return Err(String::from("Wrong password"));
+                }
+                return Err(format!("Cannot decrypt archive entry: {e}"));
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total >= VERIFY_PROBE_CAP_BYTES {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Extracts a single entry from an AES-encrypted ZIP to `dest_file`,
+/// verifying `password`. Same limits and safety checks as
+/// [`extract_single_to_path`]; the zip crate validates the password verifier
+/// and the entry HMAC while reading, so a wrong password or tampered data
+/// fails instead of writing garbage.
+pub fn extract_single_to_path_encrypted(
+    archive_path: &Path,
+    inner_path: &str,
+    dest_file: &Path,
+    password: &str,
+) -> Result<(), String> {
+    let target_clean = sanitize_rel_path(inner_path)
+        .ok_or_else(|| String::from("Invalid archive entry path"))?;
+    if password.is_empty() {
+        return Err(String::from("Password must not be empty"));
+    }
+    if fs::symlink_metadata(dest_file).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(String::from("Refusing to write through destination symlink"));
+    }
+    let file = File::open(archive_path).map_err(|e| format!("Open error: {e}"))?;
+    let mut zip =
+        ZipArchive::new(BufReader::new(file)).map_err(|e| format!("Cannot read archive: {e}"))?;
+    let mut idx: Option<usize> = None;
+    let mut entry_size: u64 = 0;
+    for i in 0..zip.len() {
+        let raw = zip
+            .by_index_raw(i)
+            .map_err(|e| format!("Cannot read archive entry: {e}"))?;
+        if raw.is_dir() {
+            continue;
+        }
+        let name = raw.name().replace('\\', "/");
+        if sanitize_rel_path(&name).as_deref() == Some(target_clean.as_str()) {
+            entry_size = raw.size();
+            idx = Some(i);
+            break;
+        }
+    }
+    let Some(idx) = idx else {
+        return Err(format!("Entry not found: {target_clean}"));
+    };
+    if entry_size > MAX_SINGLE_PREVIEW_BYTES {
+        return Err(String::from(
+            "File inside archive exceeds 32 MB quick-open limit; extract the archive instead.",
+        ));
+    }
+    if let Some(parent) = dest_file.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Cannot create temp dir: {e}"))?;
+    }
+    // Re-check the symlink guard right before creating: the entry scan and
+    // decrypt setup above take time, and File::create follows symlinks.
+    if fs::symlink_metadata(dest_file).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(String::from("Refusing to write through destination symlink"));
+    }
+    let entry = zip
+        .by_index_decrypt(idx, password.as_bytes())
+        .map_err(|e| format!("Cannot open archive entry: {e}"))?;
+    let mut out = BufWriter::new(
+        File::create(dest_file)
+            .map_err(|e| format!("Cannot create {}: {e}", dest_file.display()))?,
+    );
+    // Reading to EOF makes the zip crate verify the entry HMAC; a wrong
+    // password or corrupted data fails here instead of writing garbage. The
+    // destination file is removed on any failure so no partial/empty file is
+    // left behind.
+    let copy_res: Result<(), String> = (|| {
+        let mut limited = entry.take(MAX_SINGLE_PREVIEW_BYTES + 1);
+        let mut buf = vec![0u8; STREAM_BUF_BYTES];
+        let mut total = 0u64;
+        loop {
+            let n = limited
+                .read(&mut buf)
+                .map_err(|e| format!("Decrypt error: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > MAX_SINGLE_PREVIEW_BYTES {
+                return Err(String::from(
+                    "Decrypted entry exceeds the quick-open size limit",
+                ));
+            }
+            out.write_all(&buf[..n])
+                .map_err(|e| format!("Write error: {e}"))?;
+        }
+        out.flush().map_err(|e| format!("Write error: {e}"))?;
+        Ok(())
+    })();
+    if let Err(e) = copy_res {
+        let _ = fs::remove_file(dest_file);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Creates an AES-256 (WinZIP AE-2) encrypted ZIP protected by `password`.
+///
+/// Uses the `zip` crate for the crypto (the plain path stays hand-rolled), and
+/// mirrors its safety checks: destination disk-space budget, symlink refusal,
+/// atomic temp-file + rename, per-entry size limit and cancellation. Directory
+/// entries are added unencrypted (`add_directory` forces that); file entries
+/// carry the AES extra field, password verifier and HMAC authentication code.
+#[allow(clippy::too_many_arguments)]
+pub fn compress_to_zip_encrypted_with_progress(
+    sources: &[PathBuf],
+    dest_zip: &Path,
+    password: &str,
+    bytes_done: Option<&AtomicU64>,
+    bytes_total: Option<&AtomicU64>,
+    items_done: Option<&AtomicUsize>,
+    items_total: Option<&AtomicUsize>,
+    cancelled: Option<&AtomicBool>,
+) -> Result<(), String> {
+    if password.is_empty() {
+        return Err(String::from("Password must not be empty"));
+    }
+    let (tree, total_b) = collect_source_tree(sources, cancelled)?;
+    if tree.is_empty() {
+        return Err(String::from("No files selected to compress"));
+    }
+    if let Some(bt) = bytes_total {
+        bt.store(total_b, Ordering::Relaxed);
+    }
+    if let Some(it) = items_total {
+        it.store(tree.len(), Ordering::Relaxed);
+    }
+
+    let parent = dest_zip.parent().unwrap_or_else(|| Path::new("."));
+    crate::drives::check_dest_disk_space(parent, total_b)?;
+    if fs::symlink_metadata(dest_zip).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!("Refusing to overwrite symlink: {}", dest_zip.display()));
+    }
+    let tmp_name = format!(
+        ".vektor_zip_tmp_{}_{}",
+        std::process::id(),
+        dest_zip
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| String::from("archive.zip")),
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    let result: Result<(), String> = (|| {
+        let file = File::create(&tmp_path)
+            .map_err(|e| format!("Cannot create archive {}: {e}", dest_zip.display()))?;
+        // Buffered like the plain path: the AES writer issues many small
+        // writes, and an unbuffered inner writer turns each into a syscall.
+        let mut writer = ZipWriter::new(BufWriter::new(file));
+        for (src_path, arch_name, is_dir, _sz) in &tree {
+            if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(String::from("Cancelled"));
+            }
+            if *is_dir {
+                writer
+                    .add_directory(arch_name.as_str(), SimpleFileOptions::default())
+                    .map_err(|e| format!("Cannot add directory {arch_name}: {e}"))?;
+            } else {
+                let opts = SimpleFileOptions::default()
+                    .compression_method(CompressionMethod::Deflated)
+                    .with_aes_encryption(AesMode::Aes256, password);
+                writer
+                    .start_file(arch_name.as_str(), opts)
+                    .map_err(|e| format!("Cannot add {arch_name}: {e}"))?;
+                let mut src = File::open(src_path)
+                    .map_err(|e| format!("Cannot read {}: {e}", src_path.display()))?;
+                let mut buf = vec![0u8; STREAM_BUF_BYTES];
+                let mut entry_written = 0u64;
+                loop {
+                    if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Err(String::from("Cancelled"));
+                    }
+                    let n = src
+                        .read(&mut buf)
+                        .map_err(|e| format!("Read error {}: {e}", src_path.display()))?;
+                    if n == 0 {
+                        break;
+                    }
+                    entry_written = entry_written.saturating_add(n as u64);
+                    if entry_written > MAX_EXTRACT_ENTRY_BYTES {
+                        return Err(format!("{arch_name} exceeds maximum allowed size"));
+                    }
+                    writer
+                        .write_all(&buf[..n])
+                        .map_err(|e| format!("Write error: {e}"))?;
+                    if let Some(bd) = bytes_done {
+                        bd.fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                }
+            }
+            if let Some(id) = items_done {
+                id.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let mut inner = writer
+            .finish()
+            .map_err(|e| format!("Cannot finalize archive: {e}"))?;
+        inner
+            .flush()
+            .map_err(|e| format!("Cannot flush archive: {e}"))?;
+        inner
+            .into_inner()
+            .map_err(|e| format!("Cannot flush archive: {e}"))?
+            .sync_all()
+            .map_err(|e| format!("Cannot flush archive: {e}"))?;
+        Ok(())
+    })();
+
+    match result {
+        Ok(()) => fs::rename(&tmp_path, dest_zip).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("Cannot finalize archive {}: {e}", dest_zip.display())
+        }),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(e)
+        }
+    }
+}
+
+/// Extracts an AES-256 encrypted ZIP with `password`, rolling back every file
+/// it created if anything fails (bad password, cancel, size/disk limit, IO).
+///
+/// Applies the same hardening as the plain ZIP path: entry-count and size
+/// limits, a destination disk-space budget, path sanitization (zip-slip), and
+/// clobber avoidance. A wrong password surfaces as an authentication error from
+/// the `zip` crate and triggers the rollback.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_zip_encrypted_with_progress(
+    zip_path: &Path,
+    dest_dir: &Path,
+    password: &str,
+    bytes_done: Option<&AtomicU64>,
+    bytes_total: Option<&AtomicU64>,
+    items_done: Option<&AtomicUsize>,
+    items_total: Option<&AtomicUsize>,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Vec<PathBuf>, String> {
+    let mut top_created: Vec<PathBuf> = Vec::new();
+    let mut top_seen: HashSet<PathBuf> = HashSet::new();
+    let res = extract_zip_encrypted_inner(
+        zip_path,
+        dest_dir,
+        password,
+        bytes_done,
+        bytes_total,
+        items_done,
+        items_total,
+        cancelled,
+        &mut top_created,
+        &mut top_seen,
+    );
+    match res {
+        Ok(()) => Ok(top_created),
+        Err(e) => {
+            for top in &top_created {
+                let _ = fs::remove_dir_all(top).or_else(|_| fs::remove_file(top));
+            }
+            Err(e)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_zip_encrypted_inner(
+    zip_path: &Path,
+    dest_dir: &Path,
+    password: &str,
+    bytes_done: Option<&AtomicU64>,
+    bytes_total: Option<&AtomicU64>,
+    items_done: Option<&AtomicUsize>,
+    items_total: Option<&AtomicUsize>,
+    cancelled: Option<&AtomicBool>,
+    top_created: &mut Vec<PathBuf>,
+    top_seen: &mut HashSet<PathBuf>,
+) -> Result<(), String> {
+    if password.is_empty() {
+        return Err(String::from("Password must not be empty"));
+    }
+    fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("Cannot create destination directory: {e}"))?;
+    let file = File::open(zip_path).map_err(|e| format!("Cannot open archive: {e}"))?;
+    let mut archive =
+        ZipArchive::new(BufReader::new(file)).map_err(|e| format!("Cannot read archive: {e}"))?;
+    if archive.len() > MAX_EXTRACT_ENTRIES {
+        return Err(format!(
+            "Archive exceeds the {MAX_EXTRACT_ENTRIES}-entry safety limit"
+        ));
+    }
+
+    // Pass 1 — metadata only (no decryption) for the disk-space budget and the
+    // size limits, so a bomb or an over-large archive is rejected before any
+    // byte is written.
+    let mut total_b = 0u64;
+    for i in 0..archive.len() {
+        // by_index_raw: metadata without a password (by_index would reject
+        // encrypted entries with InvalidPassword before we get to decrypt).
+        let entry = archive
+            .by_index_raw(i)
+            .map_err(|e| format!("Cannot read archive entry: {e}"))?;
+        if !entry.is_dir() {
+            let sz = entry.size();
+            if sz > MAX_EXTRACT_ENTRY_BYTES {
+                return Err(format!("{} exceeds maximum allowed size", entry.name()));
+            }
+            total_b = total_b.saturating_add(sz);
+        }
+    }
+    if total_b > MAX_TOTAL_EXTRACT_BYTES {
+        return Err(String::from("Archive extracted payload exceeds 2 TB safety limit"));
+    }
+    crate::drives::check_dest_disk_space(dest_dir, total_b)?;
+    if let Some(bt) = bytes_total {
+        bt.store(total_b, Ordering::Relaxed);
+    }
+    if let Some(it) = items_total {
+        it.store(archive.len(), Ordering::Relaxed);
+    }
+
+    // Pass 2 — decrypt and write each entry.
+    let mut total_extracted = 0u64;
+    for i in 0..archive.len() {
+        if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(String::from("Cancelled"));
+        }
+        let mut entry = archive
+            .by_index_decrypt(i, password.as_bytes())
+            .map_err(|e| format!("Cannot read archive entry: {e}"))?;
+        let raw_name = entry.name().to_string();
+        let is_dir = entry.is_dir();
+        // Unsafe / escaping paths are skipped, exactly like the plain path.
+        // The item still counts toward progress so the bar can complete.
+        let Some(clean) = sanitize_rel_path(&raw_name) else {
+            if let Some(id) = items_done {
+                id.fetch_add(1, Ordering::Relaxed);
+            }
+            continue;
+        };
+        // Existence checked before safe_prepare_dest creates it — rollback
+        // must never delete a pre-existing folder (see the plain zip path).
+        let mut top_candidate: Option<PathBuf> = None;
+        if let Some(first_seg) = clean.split('/').next() {
+            let top = dest_dir.join(first_seg);
+            if top_seen.insert(top.clone()) && fs::symlink_metadata(&top).is_err() {
+                top_candidate = Some(top);
+            }
+        }
+        let dest_path = avoid_clobber(safe_prepare_dest(dest_dir, &clean, is_dir)?, is_dir);
+        if let Some(top) = top_candidate {
+            top_created.push(top);
+        }
+        if !is_dir {
+            let mut out = BufWriter::new(
+                File::create(&dest_path)
+                    .map_err(|e| format!("Cannot create {}: {e}", dest_path.display()))?,
+            );
+            let mut entry_written = 0u64;
+            let mut buf = vec![0u8; STREAM_BUF_BYTES];
+            loop {
+                if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err(String::from("Cancelled"));
+                }
+                // A wrong password fails the AES HMAC check here (at end of
+                // data), surfacing as an error that triggers the rollback.
+                let n = entry
+                    .read(&mut buf)
+                    .map_err(|e| format!("Archive read/decrypt error: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                entry_written = entry_written.saturating_add(n as u64);
+                total_extracted = total_extracted.saturating_add(n as u64);
+                // Also refuse to write more than the central directory
+                // claims, so a lying CD cannot defeat the disk-space precheck.
+                if entry_written > MAX_EXTRACT_ENTRY_BYTES
+                    || entry_written > entry.size()
+                    || total_extracted > MAX_TOTAL_EXTRACT_BYTES
+                {
+                    return Err(format!("Archive entry size limit exceeded in {clean}"));
+                }
+                out.write_all(&buf[..n])
+                    .map_err(|e| format!("Write error: {e}"))?;
+                if let Some(bd) = bytes_done {
+                    bd.fetch_add(n as u64, Ordering::Relaxed);
+                }
+            }
+            out.flush().map_err(|e| format!("Flush error: {e}"))?;
+        }
+        if let Some(id) = items_done {
+            id.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1953,6 +2465,297 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn aes_zip_roundtrip_and_wrong_password() {
+        let dir = TempDirGuard::new("aes_zip");
+        let base = dir.path();
+        fs::create_dir_all(base.join("proj/sub")).unwrap();
+        fs::write(base.join("proj/hello.txt"), b"hello encrypted vektor").unwrap();
+        fs::write(base.join("proj/sub/nested.rs"), b"fn main() {}\n").unwrap();
+
+        let zip_path = base.join("secret.zip");
+        compress_to_zip_encrypted_with_progress(
+            &[base.join("proj")],
+            &zip_path,
+            "s3cret-pass",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        // The encrypted archive is recognised as such.
+        assert!(zip_is_encrypted(&zip_path).unwrap());
+
+        // The correct password restores folders and file contents.
+        let out = base.join("out");
+        let created = extract_zip_encrypted_with_progress(
+            &zip_path,
+            &out,
+            "s3cret-pass",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!created.is_empty());
+        assert_eq!(
+            fs::read(out.join("proj/hello.txt")).unwrap(),
+            b"hello encrypted vektor"
+        );
+        assert_eq!(
+            fs::read(out.join("proj/sub/nested.rs")).unwrap(),
+            b"fn main() {}\n"
+        );
+
+        // A wrong password must fail (password verifier / HMAC auth code) and
+        // roll back so no partial tree is left behind.
+        let out2 = base.join("out_wrong");
+        let err = extract_zip_encrypted_with_progress(
+            &zip_path,
+            &out2,
+            "WRONG-pass",
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(err.is_err(), "a wrong password must fail");
+        assert!(
+            !out2.join("proj").exists(),
+            "a failed extraction must roll back partial files"
+        );
+    }
+
+    #[test]
+    fn plain_zip_is_not_flagged_encrypted() {
+        let dir = TempDirGuard::new("aes_plain");
+        let base = dir.path();
+        fs::write(base.join("a.txt"), b"plain content").unwrap();
+        let zip_path = base.join("plain.zip");
+        compress_to_zip_with_progress(
+            &[base.join("a.txt")],
+            &zip_path,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!zip_is_encrypted(&zip_path).unwrap());
+    }
+
+    #[test]
+    fn verify_zip_password_accepts_empty_first_entry() {
+        let dir = TempDirGuard::new("aes_empty_first");
+        let base = dir.path();
+        // An empty file compresses to a 0-byte encrypted entry; if it lands
+        // first in the central directory, verification must not mistake the
+        // EOF for a wrong password.
+        fs::write(base.join("empty.txt"), b"").unwrap();
+        fs::write(base.join("real.txt"), b"content").unwrap();
+        let zip_path = base.join("secret.zip");
+        compress_to_zip_encrypted_with_progress(
+            &[base.join("empty.txt"), base.join("real.txt")],
+            &zip_path,
+            "pw",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(verify_zip_password(&zip_path, "pw").is_ok());
+        assert!(verify_zip_password(&zip_path, "wrong").is_err());
+    }
+
+    #[test]
+    fn verify_zip_password_accepts_correct_rejects_wrong() {
+        let dir = TempDirGuard::new("aes_verify");
+        let base = dir.path();
+        fs::write(base.join("a.txt"), b"verify me").unwrap();
+        let zip_path = base.join("secret.zip");
+        compress_to_zip_encrypted_with_progress(
+            &[base.join("a.txt")],
+            &zip_path,
+            "right-pass",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(verify_zip_password(&zip_path, "right-pass").is_ok());
+        let err = verify_zip_password(&zip_path, "wrong-pass").unwrap_err();
+        assert!(
+            err.to_lowercase().contains("password"),
+            "wrong password should be reported as such, got: {err}"
+        );
+    }
+
+    #[test]
+    fn encrypted_single_entry_extract_roundtrip_and_guards() {
+        let dir = TempDirGuard::new("aes_single");
+        let base = dir.path();
+        fs::create_dir_all(base.join("proj/sub")).unwrap();
+        fs::write(base.join("proj/hello.txt"), b"single entry secret").unwrap();
+        let zip_path = base.join("secret.zip");
+        compress_to_zip_encrypted_with_progress(
+            &[base.join("proj")],
+            &zip_path,
+            "s3cret-pass",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let out = base.join("out.txt");
+        extract_single_to_path_encrypted(&zip_path, "proj/hello.txt", &out, "s3cret-pass")
+            .unwrap();
+        assert_eq!(fs::read(&out).unwrap(), b"single entry secret");
+
+        // A wrong password must fail and leave no file behind.
+        let out2 = base.join("out_wrong.txt");
+        assert!(
+            extract_single_to_path_encrypted(&zip_path, "proj/hello.txt", &out2, "WRONG").is_err()
+        );
+        assert!(!out2.exists(), "a failed decrypt must not leave a file behind");
+
+        // The plain single-entry extractor also refuses encrypted entries.
+        let out3 = base.join("out_plain.txt");
+        assert!(extract_single_to_path(&zip_path, "proj/hello.txt", &out3).is_err());
+        assert!(!out3.exists());
+    }
+
+    #[test]
+    fn plain_extract_rejects_encrypted_zip() {
+        let dir = TempDirGuard::new("aes_plain_extract");
+        let base = dir.path();
+        fs::write(base.join("a.txt"), b"secret content").unwrap();
+        let zip_path = base.join("secret.zip");
+        compress_to_zip_encrypted_with_progress(
+            &[base.join("a.txt")],
+            &zip_path,
+            "s3cret-pass",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let out = base.join("out");
+        let err = extract_archive_with_progress(&zip_path, &out, None, None, None, None, None)
+            .unwrap_err();
+        assert!(
+            err.to_lowercase().contains("encrypted"),
+            "plain extraction must refuse encrypted entries, got: {err}"
+        );
+        assert!(!out.join("a.txt").exists());
+    }
+
+    #[test]
+    fn rollback_spares_preexisting_destination_data() {
+        let dir = TempDirGuard::new("rollback_preserve");
+        let base = dir.path();
+
+        // Two STORED entries: the first valid, the second with a bad CRC so
+        // bulk extraction fails right after the first file is written.
+        let name1: &[u8] = b"proj/ok.txt";
+        let data1: &[u8] = b"first file";
+        let mut crc1 = Crc::new();
+        crc1.update(data1);
+        let crc1 = crc1.sum();
+        let name2: &[u8] = b"proj/bad.txt";
+        let data2: &[u8] = b"second file";
+        let bad_crc2: u32 = 0xDEAD_BEEF;
+
+        let mut z: Vec<u8> = Vec::new();
+        // Local header: sig + version + flags + method(0=stored) + time + date.
+        let lh: [u8; 14] = [0x50, 0x4b, 0x03, 0x04, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let off1 = 0u32;
+        z.extend_from_slice(&lh);
+        z.extend_from_slice(&crc1.to_le_bytes());
+        z.extend_from_slice(&(data1.len() as u32).to_le_bytes());
+        z.extend_from_slice(&(data1.len() as u32).to_le_bytes());
+        z.extend_from_slice(&(name1.len() as u16).to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(name1);
+        z.extend_from_slice(data1);
+        let off2 = z.len() as u32;
+        z.extend_from_slice(&lh);
+        z.extend_from_slice(&bad_crc2.to_le_bytes());
+        z.extend_from_slice(&(data2.len() as u32).to_le_bytes());
+        z.extend_from_slice(&(data2.len() as u32).to_le_bytes());
+        z.extend_from_slice(&(name2.len() as u16).to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(name2);
+        z.extend_from_slice(data2);
+
+        let cd_off = z.len() as u32;
+        // CD header: sig + version-made + version-needed + flags + method +
+        // time + date = 16 bytes before the CRC.
+        let cdh: [u8; 16] = [0x50, 0x4b, 0x01, 0x02, 20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        for (name, crc, off, dlen) in [
+            (name1, crc1, off1, data1.len() as u32),
+            (name2, bad_crc2, off2, data2.len() as u32),
+        ] {
+            z.extend_from_slice(&cdh);
+            z.extend_from_slice(&crc.to_le_bytes());
+            z.extend_from_slice(&dlen.to_le_bytes());
+            z.extend_from_slice(&dlen.to_le_bytes());
+            z.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            z.extend_from_slice(&0u16.to_le_bytes());
+            z.extend_from_slice(&0u16.to_le_bytes());
+            z.extend_from_slice(&0u16.to_le_bytes());
+            z.extend_from_slice(&0u16.to_le_bytes());
+            z.extend_from_slice(&0u32.to_le_bytes());
+            z.extend_from_slice(&off.to_le_bytes());
+            z.extend_from_slice(name);
+        }
+        let cd_sz = (z.len() as u32) - cd_off;
+        z.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 2, 0, 2, 0]);
+        z.extend_from_slice(&cd_sz.to_le_bytes());
+        z.extend_from_slice(&cd_off.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        let zip_path = base.join("two.zip");
+        fs::write(&zip_path, z).unwrap();
+
+        // Case 1: the destination already holds proj/important.txt. The
+        // failed extraction must not delete the pre-existing folder or its
+        // contents.
+        let out = base.join("out");
+        fs::create_dir_all(out.join("proj")).unwrap();
+        fs::write(out.join("proj/important.txt"), b"user data").unwrap();
+        let err = extract_archive_with_progress(&zip_path, &out, None, None, None, None, None);
+        assert!(err.is_err(), "bad CRC on the second entry must fail the run");
+        assert!(
+            out.join("proj/important.txt").exists(),
+            "rollback must not delete pre-existing destination data"
+        );
+
+        // Case 2: a fresh destination — the failed run still rolls back the
+        // top-level folder it created.
+        let out2 = base.join("out2");
+        let err2 = extract_archive_with_progress(&zip_path, &out2, None, None, None, None, None);
+        assert!(err2.is_err());
+        assert!(
+            !out2.join("proj").exists(),
+            "a fresh top-level folder created by the run must be rolled back"
+        );
     }
 
     fn make_raw_tar_header(name: &str, typeflag: u8, size: u64) -> [u8; 512] {

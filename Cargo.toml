@@ -23,6 +23,10 @@ libc = "0.2"
 flate2 = "1.1"
 xml-rs = "0.8"
 raw-window-handle = "0.6"
+# AES-256 encrypted ZIP create+read (password-protected archives). The plain
+# (unencrypted) ZIP/TAR paths stay on the hardened hand-rolled implementation;
+# this crate is used only when a password is involved.
+zip = { version = "2", default-features = false, features = ["aes-crypto", "deflate", "time"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
