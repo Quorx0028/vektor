@@ -2,13 +2,13 @@
 
 <img src="VektorLogo.png" alt="Vektor" width="104" height="104" />
 
-# Vektor `v0.3.7`
+# Vektor `v0.3.9`
 
 **Fast, quiet cross-platform file manager powered by pure Assembly SIMD search.**  
 *Быстрый кроссплатформенный файловый менеджер с поиском на чистом Assembly SIMD.*
 
-[![Release v0.3.7](https://img.shields.io/badge/release-v0.3.7-3b82f6?style=for-the-badge)](https://github.com/Quorx0028/vektor/releases/tag/v0.3.7)
-[![Platforms](https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux-475569?style=for-the-badge)](https://github.com/Quorx0028/vektor/releases/tag/v0.3.7)
+[![Release v0.3.9](https://img.shields.io/badge/release-v0.3.9-3b82f6?style=for-the-badge)](https://github.com/Quorx0028/vektor/releases/tag/v0.3.9)
+[![Platforms](https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux-475569?style=for-the-badge)](https://github.com/Quorx0028/vektor/releases/tag/v0.3.9)
 [![Rust](https://img.shields.io/badge/Rust-2024-ea580c?style=for-the-badge)](https://www.rust-lang.org/)
 [![Tests](https://img.shields.io/badge/tests-281%20passed-16a34a?style=for-the-badge)](#build-from-source)
 [![i18n](https://img.shields.io/badge/i18n-25%20languages-8b5cf6?style=for-the-badge)](#english)
@@ -16,15 +16,15 @@
 
 <br/>
 
-**[English](#english)** &nbsp;·&nbsp; **[Русский](#%D1%80%D1%83%D1%81%D1%81%D0%BA%D0%B8%D0%B9)** &nbsp;·&nbsp; **[Download v0.3.7](https://github.com/Quorx0028/vektor/releases/tag/v0.3.7)**
+**[English](#english)** &nbsp;·&nbsp; **[Русский](#%D1%80%D1%83%D1%81%D1%81%D0%BA%D0%B8%D0%B9)** &nbsp;·&nbsp; **[Download v0.3.9](https://github.com/Quorx0028/vektor/releases/tag/v0.3.9)**
 
 <br/>
 
-<img src="assets/showcase-workspace.svg" alt="Vektor v0.3.7 Workspace Preview" width="880" />
+<img src="assets/showcase-workspace.svg" alt="Vektor v0.3.9 Workspace Preview" width="880" />
 
 <br/>
 
-<img src="assets/showcase-themes.svg" alt="Vektor v0.3.7 Customization and Hardening" width="880" />
+<img src="assets/showcase-themes.svg" alt="Vektor v0.3.9 Customization and Hardening" width="880" />
 
 </div>
 
@@ -32,16 +32,25 @@
 
 ## English
 
-### Download v0.3.7
+### Download v0.3.9
 
 | Platform | Installer / Package | Portable / Notes |
 |---|---|---|
-| **macOS** (Apple Silicon) | [`vektor-v0.3.7-macos-arm64.dmg`](https://github.com/Quorx0028/vektor/releases/download/v0.3.7/vektor-v0.3.7-macos-arm64.dmg) | [`vektor-v0.3.7-macos-arm64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.7/vektor-v0.3.7-macos-arm64.zip) |
-| **Windows** (`x86_64`) | [`vektor-v0.3.7-windows-x86_64-setup.exe`](https://github.com/Quorx0028/vektor/releases/download/v0.3.7/vektor-v0.3.7-windows-x86_64-setup.exe) | [`vektor-v0.3.7-windows-x86_64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.7/vektor-v0.3.7-windows-x86_64.zip) |
-| **Linux** (`x86_64`) | [`vektor-v0.3.7-linux-x86_64.tar.gz`](https://github.com/Quorx0028/vektor/releases/download/v0.3.7/vektor-v0.3.7-linux-x86_64.tar.gz) | Run `./install_default.sh` after extracting |
+| **macOS** (Apple Silicon) | [`vektor-v0.3.9-macos-arm64.dmg`](https://github.com/Quorx0028/vektor/releases/download/v0.3.9/vektor-v0.3.9-macos-arm64.dmg) | [`vektor-v0.3.9-macos-arm64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.9/vektor-v0.3.9-macos-arm64.zip) |
+| **Windows** (`x86_64`) | [`vektor-v0.3.9-windows-x86_64-setup.exe`](https://github.com/Quorx0028/vektor/releases/download/v0.3.9/vektor-v0.3.9-windows-x86_64-setup.exe) | [`vektor-v0.3.9-windows-x86_64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.9/vektor-v0.3.9-windows-x86_64.zip) |
+| **Linux** (`x86_64`) | [`vektor-v0.3.9-linux-x86_64.tar.gz`](https://github.com/Quorx0028/vektor/releases/download/v0.3.9/vektor-v0.3.9-linux-x86_64.tar.gz) | Run `./install_default.sh` after extracting |
 
 > [!TIP]
 > The built-in updater verifies **HTTPS origin + SHA-256** before staging releases. Dev pre-releases are off by default and can be toggled in **Settings -> Updates**.
+
+### What's New in v0.3.9
+
+- **Eject & inspect disks:** right-click any drive (sidebar or Home) for **Eject** or **Properties** — name, mount point, filesystem, capacity, used/free space, removable. Eject now runs on a background thread, so the UI never freezes (`diskutil` on macOS, `eject`/`umount` on Linux, a shell verb with a real completion check on Windows).
+- **No more frozen panes:** a corrupt archive that crashed the listing parser no longer leaves a panel stuck on "Loading…" forever — the panic guard now wraps every directory and archive read.
+- **TAR-bomb protection:** tar/tar.gz extraction checks free disk space while it streams (stopping before the disk fills) and rolls back partial files on any failure.
+- **Security hardening:** protected system paths are matched case-insensitively (no `/USERS` bypass on macOS), Windows "Open with" refuses to fall back to the current directory (closing a binary-planting vector), and a rename race no longer turns into silent duplicates.
+- **Updater reliability:** installing an update can no longer be raced by a concurrent check that wipes the staged payload mid-install.
+- **Leaks & hangs fixed:** macOS app icons no longer leak their bitmap on every fetch, PDF rendering survives a document-open panic, the file index recovers its flags after a crash, and Linux clipboard reads can't hang the UI on a stuck clipboard owner.
 
 ### What's New in v0.3.7
 
@@ -216,16 +225,25 @@ sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev 
 
 ## Русский
 
-### Скачать v0.3.7
+### Скачать v0.3.9
 
 | Платформа | Установщик / Архив | Портативная версия |
 |---|---|---|
-| **macOS** (Apple Silicon) | [`vektor-v0.3.7-macos-arm64.dmg`](https://github.com/Quorx0028/vektor/releases/download/v0.3.7/vektor-v0.3.7-macos-arm64.dmg) | [`vektor-v0.3.7-macos-arm64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.7/vektor-v0.3.7-macos-arm64.zip) |
-| **Windows** (`x86_64`) | [`vektor-v0.3.7-windows-x86_64-setup.exe`](https://github.com/Quorx0028/vektor/releases/download/v0.3.7/vektor-v0.3.7-windows-x86_64-setup.exe) | [`vektor-v0.3.7-windows-x86_64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.7/vektor-v0.3.7-windows-x86_64.zip) |
-| **Linux** (`x86_64`) | [`vektor-v0.3.7-linux-x86_64.tar.gz`](https://github.com/Quorx0028/vektor/releases/download/v0.3.7/vektor-v0.3.7-linux-x86_64.tar.gz) | `./install_default.sh` внутри архива |
+| **macOS** (Apple Silicon) | [`vektor-v0.3.9-macos-arm64.dmg`](https://github.com/Quorx0028/vektor/releases/download/v0.3.9/vektor-v0.3.9-macos-arm64.dmg) | [`vektor-v0.3.9-macos-arm64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.9/vektor-v0.3.9-macos-arm64.zip) |
+| **Windows** (`x86_64`) | [`vektor-v0.3.9-windows-x86_64-setup.exe`](https://github.com/Quorx0028/vektor/releases/download/v0.3.9/vektor-v0.3.9-windows-x86_64-setup.exe) | [`vektor-v0.3.9-windows-x86_64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.9/vektor-v0.3.9-windows-x86_64.zip) |
+| **Linux** (`x86_64`) | [`vektor-v0.3.9-linux-x86_64.tar.gz`](https://github.com/Quorx0028/vektor/releases/download/v0.3.9/vektor-v0.3.9-linux-x86_64.tar.gz) | `./install_default.sh` внутри архива |
 
 > [!TIP]
 > Встроенный апдейтер проверяет **домен HTTPS + SHA-256** перед установкой обновлений. Экспериментальный канал `-dev` выключен по умолчанию и включается в **Настройки -> Обновления**.
+
+### Что нового в v0.3.9
+
+- **Извлечение и свойства дисков:** ПКМ по любому диску (в сайдбаре или в «Главная») — **Извлечь** или **Свойства**: имя, точка монтирования, файловая система, объём, занято/свободно, съёмный. Извлечение теперь идёт в фоновом потоке — UI не зависает (`diskutil` на macOS, `eject`/`umount` на Linux, верб оболочки с проверкой результата на Windows).
+- **Панели больше не виснут:** повреждённый архив, ронявший парсер списка, больше не оставляет панель в бесконечном «Loading…» — защита от паник теперь оборачивает все чтения каталогов и архивов.
+- **Защита от TAR-bomb:** распаковка tar/tar.gz проверяет свободное место на лету (останавливается, прежде чем диск заполнится) и откатывает частичные файлы при любой ошибке.
+- **Усиление безопасности:** защищённые системные пути сверяются без учёта регистра (обхода через `/USERS` на macOS больше нет), Windows «Open with» отказывается падать в текущую директорию (закрыт вектор подмены бинарника), а гонка rename больше не плодит тихие дубликаты.
+- **Надёжность апдейтера:** установку обновления больше не может сорвать параллельная проверка, стирающая staged-payload посреди установки.
+- **Фиксы утечек и зависаний:** macOS-иконки приложений больше не утекают bitmap при каждой загрузке, рендер PDF переживает панику открытия документа, файловый индекс восстанавливает флаги после краша, а чтение буфера обмена на Linux не вешает UI при зависшем владельце.
 
 ### Что нового в v0.3.7
 
