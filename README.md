@@ -2,13 +2,13 @@
 
 <img src="VektorLogo.png" alt="Vektor" width="104" height="104" />
 
-# Vektor `v0.3.9`
+# Vektor `v0.4.0`
 
 **Fast, quiet cross-platform file manager powered by pure Assembly SIMD search.**  
 *Быстрый кроссплатформенный файловый менеджер с поиском на чистом Assembly SIMD.*
 
-[![Release v0.3.9](https://img.shields.io/badge/release-v0.3.9-3b82f6?style=for-the-badge)](https://github.com/Quorx0028/vektor/releases/tag/v0.3.9)
-[![Platforms](https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux-475569?style=for-the-badge)](https://github.com/Quorx0028/vektor/releases/tag/v0.3.9)
+[![Release v0.4.0](https://img.shields.io/badge/release-v0.4.0-3b82f6?style=for-the-badge)](https://github.com/Quorx0028/vektor/releases/tag/v0.4.0)
+[![Platforms](https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux-475569?style=for-the-badge)](https://github.com/Quorx0028/vektor/releases/tag/v0.4.0)
 [![Rust](https://img.shields.io/badge/Rust-2024-ea580c?style=for-the-badge)](https://www.rust-lang.org/)
 [![Tests](https://img.shields.io/badge/tests-281%20passed-16a34a?style=for-the-badge)](#build-from-source)
 [![i18n](https://img.shields.io/badge/i18n-25%20languages-8b5cf6?style=for-the-badge)](#english)
@@ -16,15 +16,15 @@
 
 <br/>
 
-**[English](#english)** &nbsp;·&nbsp; **[Русский](#%D1%80%D1%83%D1%81%D1%81%D0%BA%D0%B8%D0%B9)** &nbsp;·&nbsp; **[Download v0.3.9](https://github.com/Quorx0028/vektor/releases/tag/v0.3.9)**
+**[English](#english)** &nbsp;·&nbsp; **[Русский](#%D1%80%D1%83%D1%81%D1%81%D0%BA%D0%B8%D0%B9)** &nbsp;·&nbsp; **[Download v0.4.0](https://github.com/Quorx0028/vektor/releases/tag/v0.4.0)**
 
 <br/>
 
-<img src="assets/showcase-workspace.svg" alt="Vektor v0.3.9 Workspace Preview" width="880" />
+<img src="assets/showcase-workspace.svg" alt="Vektor v0.4.0 Workspace Preview" width="880" />
 
 <br/>
 
-<img src="assets/showcase-themes.svg" alt="Vektor v0.3.9 Customization and Hardening" width="880" />
+<img src="assets/showcase-themes.svg" alt="Vektor v0.4.0 Customization and Hardening" width="880" />
 
 </div>
 
@@ -32,16 +32,26 @@
 
 ## English
 
-### Download v0.3.9
+### Download v0.4.0
 
 | Platform | Installer / Package | Portable / Notes |
 |---|---|---|
-| **macOS** (Apple Silicon) | [`vektor-v0.3.9-macos-arm64.dmg`](https://github.com/Quorx0028/vektor/releases/download/v0.3.9/vektor-v0.3.9-macos-arm64.dmg) | [`vektor-v0.3.9-macos-arm64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.9/vektor-v0.3.9-macos-arm64.zip) |
-| **Windows** (`x86_64`) | [`vektor-v0.3.9-windows-x86_64-setup.exe`](https://github.com/Quorx0028/vektor/releases/download/v0.3.9/vektor-v0.3.9-windows-x86_64-setup.exe) | [`vektor-v0.3.9-windows-x86_64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.9/vektor-v0.3.9-windows-x86_64.zip) |
-| **Linux** (`x86_64`) | [`vektor-v0.3.9-linux-x86_64.tar.gz`](https://github.com/Quorx0028/vektor/releases/download/v0.3.9/vektor-v0.3.9-linux-x86_64.tar.gz) | Run `./install_default.sh` after extracting |
+| **macOS** (Apple Silicon) | [`vektor-v0.4.0-macos-arm64.dmg`](https://github.com/Quorx0028/vektor/releases/download/v0.4.0/vektor-v0.4.0-macos-arm64.dmg) | [`vektor-v0.4.0-macos-arm64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.4.0/vektor-v0.4.0-macos-arm64.zip) |
+| **Windows** (`x86_64`) | [`vektor-v0.4.0-windows-x86_64-setup.exe`](https://github.com/Quorx0028/vektor/releases/download/v0.4.0/vektor-v0.4.0-windows-x86_64-setup.exe) | [`vektor-v0.4.0-windows-x86_64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.4.0/vektor-v0.4.0-windows-x86_64.zip) |
+| **Linux** (`x86_64`) | [`vektor-v0.4.0-linux-x86_64.tar.gz`](https://github.com/Quorx0028/vektor/releases/download/v0.4.0/vektor-v0.4.0-linux-x86_64.tar.gz) | Run `./install_default.sh` after extracting |
 
 > [!TIP]
 > The built-in updater verifies **HTTPS origin + SHA-256** before staging releases. Dev pre-releases are off by default and can be toggled in **Settings -> Updates**.
+
+### What's New in v0.4.0
+
+- **Password-protected archives (AES-256):** right-click any file or folder for **Compress to ZIP with password** — archives are encrypted with WinZIP AES-256. Opening or extracting an encrypted archive asks for the password (verified against the archive before anything is written); a wrong password rolls back cleanly. Locked archives can't be peeked at: double-click and spacebar preview report them as protected until you unlock them. Unlocked passwords stay in memory for the session only.
+- **No more UI freezes on big archives:** previewing or quick-opening an entry inside a tar/tar.gz now stages on a background thread instead of walking the whole archive on the UI thread.
+- **Safer extraction rollback:** a failed or cancelled extraction now only deletes the folders it actually created — pre-existing data in the destination folder is never touched.
+- **Honest delete reporting:** batch delete/trash no longer stops at the first error — it continues and reports "Deleted X of Y; first error: …".
+- **Copy path in Properties:** the path row has an explicit **Copy** button right next to it.
+- **Polish:** folder/file icons in the ZIP preview list, draggable (and still centered) modals, and a fix so a second paste after a failed cut can't duplicate files.
+- **Hardening from a fresh audit:** hostile tar.gz headers are capped while browsing, encrypted entries are size-cross-checked against the archive's own records, and symlink guards are re-checked right before writing.
 
 ### What's New in v0.3.9
 
@@ -225,16 +235,26 @@ sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev 
 
 ## Русский
 
-### Скачать v0.3.9
+### Скачать v0.4.0
 
 | Платформа | Установщик / Архив | Портативная версия |
 |---|---|---|
-| **macOS** (Apple Silicon) | [`vektor-v0.3.9-macos-arm64.dmg`](https://github.com/Quorx0028/vektor/releases/download/v0.3.9/vektor-v0.3.9-macos-arm64.dmg) | [`vektor-v0.3.9-macos-arm64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.9/vektor-v0.3.9-macos-arm64.zip) |
-| **Windows** (`x86_64`) | [`vektor-v0.3.9-windows-x86_64-setup.exe`](https://github.com/Quorx0028/vektor/releases/download/v0.3.9/vektor-v0.3.9-windows-x86_64-setup.exe) | [`vektor-v0.3.9-windows-x86_64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.3.9/vektor-v0.3.9-windows-x86_64.zip) |
-| **Linux** (`x86_64`) | [`vektor-v0.3.9-linux-x86_64.tar.gz`](https://github.com/Quorx0028/vektor/releases/download/v0.3.9/vektor-v0.3.9-linux-x86_64.tar.gz) | `./install_default.sh` внутри архива |
+| **macOS** (Apple Silicon) | [`vektor-v0.4.0-macos-arm64.dmg`](https://github.com/Quorx0028/vektor/releases/download/v0.4.0/vektor-v0.4.0-macos-arm64.dmg) | [`vektor-v0.4.0-macos-arm64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.4.0/vektor-v0.4.0-macos-arm64.zip) |
+| **Windows** (`x86_64`) | [`vektor-v0.4.0-windows-x86_64-setup.exe`](https://github.com/Quorx0028/vektor/releases/download/v0.4.0/vektor-v0.4.0-windows-x86_64-setup.exe) | [`vektor-v0.4.0-windows-x86_64.zip`](https://github.com/Quorx0028/vektor/releases/download/v0.4.0/vektor-v0.4.0-windows-x86_64.zip) |
+| **Linux** (`x86_64`) | [`vektor-v0.4.0-linux-x86_64.tar.gz`](https://github.com/Quorx0028/vektor/releases/download/v0.4.0/vektor-v0.4.0-linux-x86_64.tar.gz) | `./install_default.sh` внутри архива |
 
 > [!TIP]
 > Встроенный апдейтер проверяет **домен HTTPS + SHA-256** перед установкой обновлений. Экспериментальный канал `-dev` выключен по умолчанию и включается в **Настройки -> Обновления**.
+
+### Что нового в v0.4.0
+
+- **Архивы с паролем (AES-256):** ПКМ по любому файлу или папке — **Сжать в ZIP с паролем...**, архивы шифруются WinZIP AES-256. Открытие и извлечение запароленного архива запрашивают пароль (проверяется по архиву до записи на диск); при неверном пароле всё откатывается. Заглянуть в запароленный архив без пароля не получится: двойной клик и превью пробелом показывают, что архив защищён, пока не введён пароль. Пароль хранится только в памяти до закрытия приложения.
+- **UI больше не зависает на больших архивах:** превью и быстрое открытие записи внутри tar/tar.gz выполняется в фоновом потоке, а не обходом всего архива в UI-потоке.
+- **Безопасный откат извлечения:** сбой или отмена извлечения удаляет только те папки, которые были созданы этим извлечением — уже существовавшие данные в папке назначения не трогаются.
+- **Честное сообщение об удалении:** пакетное удаление/корзина не останавливается на первой ошибке — продолжает и пишет «Удалено X из Y; первая ошибка: …».
+- **Копировать путь в свойствах:** рядом с путём появилась явная кнопка **Копировать**.
+- **Мелочи:** иконки папок/файлов в списке ZIP-превью, перетаскиваемые (и по-прежнему по центру) модалки, фикс: второй Cmd+V после неудачного вырезания больше не дублирует файлы.
+- **Усиление из свежего аудита:** лимит на враждебные заголовки tar.gz при просмотре, сверка размера зашифрованных записей с данными архива, повторная проверка symlink прямо перед записью.
 
 ### Что нового в v0.3.9
 
